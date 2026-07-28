@@ -103,6 +103,51 @@ pub const OPENAI_STT_MODELS: &[SttModel] = &[
     },
 ];
 
+/// The user-facing latency/cost choice (§8.2's Transcription tab).
+///
+/// Presented as a single checkbox — "transcribe while I speak" — because that is the
+/// tradeoff the user actually cares about, and because §8.2 already keeps a separate
+/// advanced model picker for anyone who wants to choose an exact entry from the table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TranscriptionSpeed {
+    /// Transcribe after the key is released. Cheaper, and the post-release wait grows
+    /// with how long the user spoke — Whispr's structural problem (§4.1).
+    #[default]
+    Standard,
+    /// Transcribe while the user is still speaking (§5.1), so only the tail remains on
+    /// release. This is what makes G1's budget reachable, and it costs more per minute.
+    Live,
+}
+
+/// The model for a given speed preference.
+///
+/// Selection is by *capability*, never by id: if the table changes, this keeps working,
+/// and no code outside this module learns a model name (invariant 7).
+#[must_use]
+pub fn model_for(speed: TranscriptionSpeed) -> SttModel {
+    match speed {
+        TranscriptionSpeed::Standard => default_stt_model(),
+        TranscriptionSpeed::Live => OPENAI_STT_MODELS
+            .iter()
+            .filter(|m| m.streaming == Streaming::Live)
+            .min_by(|a, b| a.price_per_minute_usd.total_cmp(&b.price_per_minute_usd))
+            .copied()
+            // The table is asserted to contain a Live model by a test in this module, so
+            // this only fires if that test was deleted along with the last such entry.
+            .unwrap_or_else(default_stt_model),
+    }
+}
+
+/// How much more the live path costs, for the checkbox's own label.
+///
+/// The settings UI should state this rather than making the user divide two numbers —
+/// "about 4x the cost" is the information the choice actually turns on.
+#[must_use]
+pub fn live_cost_multiple() -> f64 {
+    model_for(TranscriptionSpeed::Live).price_per_minute_usd
+        / model_for(TranscriptionSpeed::Standard).price_per_minute_usd
+}
+
 /// The model used when the user has not chosen one.
 ///
 /// Nothing may hardcode this id — read it from here.
@@ -171,6 +216,45 @@ mod tests {
         // against, on the default model.
         let cost = default_stt_model().cost_usd(15.0);
         assert!(cost < 0.002, "15 s should cost a tenth of a cent, got ${cost}");
+    }
+
+    #[test]
+    fn the_speed_toggle_picks_a_live_model_when_ticked() {
+        assert_eq!(model_for(TranscriptionSpeed::Live).streaming, Streaming::Live);
+    }
+
+    #[test]
+    fn the_toggle_defaults_to_the_cheaper_standard_path() {
+        assert_eq!(TranscriptionSpeed::default(), TranscriptionSpeed::Standard);
+        let standard = model_for(TranscriptionSpeed::Standard);
+        assert_ne!(standard.streaming, Streaming::Live);
+        assert!(
+            standard.price_per_minute_usd < model_for(TranscriptionSpeed::Live).price_per_minute_usd,
+            "the unticked default must be the cheaper of the two"
+        );
+    }
+
+    #[test]
+    fn the_live_model_chosen_is_the_cheapest_one_available() {
+        // If a pricier live model is ever added, this must not silently start selecting it.
+        let chosen = model_for(TranscriptionSpeed::Live);
+        for m in OPENAI_STT_MODELS.iter().filter(|m| m.streaming == Streaming::Live) {
+            assert!(chosen.price_per_minute_usd <= m.price_per_minute_usd);
+        }
+    }
+
+    #[test]
+    fn the_cost_multiple_is_reportable_to_the_user() {
+        let x = live_cost_multiple();
+        assert!(x > 1.0, "live must cost more, or the toggle has no downside to explain");
+        assert!(x < 100.0, "an implausible multiple suggests a units error in the table");
+    }
+
+    #[test]
+    fn a_fifteen_second_dictation_is_affordable_either_way() {
+        // The numbers behind the checkbox's label.
+        assert!(model_for(TranscriptionSpeed::Standard).cost_usd(15.0) < 0.002);
+        assert!(model_for(TranscriptionSpeed::Live).cost_usd(15.0) < 0.006);
     }
 
     #[test]

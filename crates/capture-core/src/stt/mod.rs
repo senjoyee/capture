@@ -28,7 +28,7 @@ mod openai;
 #[cfg(feature = "cloud-stt")]
 pub use openai::OpenAiTranscriber;
 
-pub use models::{SttModel, Streaming};
+pub use models::{SttModel, Streaming, TranscriptionSpeed, live_cost_multiple, model_for};
 
 use crate::audio::DeviceFormat;
 
