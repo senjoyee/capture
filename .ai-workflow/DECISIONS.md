@@ -398,3 +398,46 @@ one struct with a two-method surface.
 Applies To:
 - `capture-core::audio::resample`
 - `PRODUCT.md` §4.1, §9.1; Phase 2
+
+---
+
+### 2026-07-28 - Cloud transcription from Phase 1; supersedes local-by-default
+
+Decision:
+Cloud speech-to-text is the default and the path built first. Local on-device STT moves behind the
+same `StreamingTranscriber` trait as the opt-in alternative, to be implemented in a later phase.
+This reverses the ordering — not the architecture — of the local-first decision of 2026-07-28.
+
+Reason:
+The user's call, on their own cost and privacy judgement: usage is expected to be light, and at
+$0.0045 per minute of audio the running cost is cents per month. §10 already names cloud as the
+faster path to stand up for Phase 1, so this also removes a model download, a several-hundred-
+megabyte install decision, and an engine-selection measurement (§9.1) from the critical path to a
+working product.
+
+What does not change: the trait seam stays exactly as designed, and local remains in scope. G4
+requires that "a fully local mode exists and is a first-class path, not a degraded one", and that
+is now a debt to be paid in a later phase rather than a property of the first working build. If
+local is ever dropped entirely, G4 has to be restated, and that would be a separate decision.
+
+Alternatives Considered:
+- Local first as previously decided: better privacy posture out of the gate and no key to manage,
+  at the cost of a model download, engine selection, and slower time to a working product. The
+  reason it was chosen originally — that English-only makes local engines strongest — still holds
+  and still argues for building it.
+- Cloud only, dropping local: would leave `StreamingTranscriber` with one implementation, which the
+  decision of 2026-07-28 argues is an untested abstraction, and would contradict G4 as written.
+
+Tradeoff:
+Dictated audio leaves the machine by default, which makes §5.2's disclosure, §7.7's per-app history
+exclusion, and the eventual local path more important rather than less. An API key must be handled
+from Phase 1, so invariant 11 applies immediately: Phase 1 reads the key from the process
+environment and never writes it anywhere, with Windows Credential Manager storage landing in
+Phase 6 as planned. The 25 MB request limit caps a single dictation at roughly 13 minutes of
+16 kHz mono PCM, which is far beyond the 15-second utterance G1 is specified against.
+
+Applies To:
+- `capture-core::stt`, Phase 1 and Phase 2
+- Supersedes the ordering in "Local-first transcription is a supported path, not a fallback"
+  (2026-07-28) and in "Local by default, cloud behind the traits" (2026-07-28)
+- `PRODUCT.md` §5.6, §9.1, §9.2, §9.3

@@ -8,9 +8,18 @@ publish = false
 
 # INVARIANT 15: no UI dependency. No tauri, no webview, no window-framework types
 # in the public API. If you are about to add one here, you are in the wrong crate.
+[features]
+default = ["cloud-stt"]
+# The network path is a feature so a fully local build can exclude it entirely — G4 asks
+# for a local mode enforced by architecture, and "the HTTP client is not compiled in" is
+# the strongest form of that.
+cloud-stt = ["dep:ureq", "dep:serde_json"]
+
 [dependencies]
 cpal = "0.18"
+serde_json = { version = "1", optional = true }
 thiserror.workspace = true
+ureq = { version = "3", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

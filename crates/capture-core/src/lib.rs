@@ -26,6 +26,7 @@ pub mod audio;
 pub mod hotkey;
 pub mod inject;
 pub mod ptt;
+pub mod stt;
 pub mod target;
 pub mod time;
 

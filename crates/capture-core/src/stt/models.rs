@@ -1,0 +1,182 @@
+//! **The one config table.**
+//!
+//! Charter invariant 7: no model ID, endpoint URL, or price appears anywhere else in this
+//! codebase or its documentation. Every entry here was checked against the provider's own
+//! documentation on the date below — not written from recall, and not copied from a blog
+//! or a search summary.
+//!
+//! Whispr is the cautionary case. Its README documents `gpt-4o-mini`; `store.rs:35`
+//! defaults to `gpt-5.4-mini`. Its README documents `Ctrl+Alt+Space`; `lib.rs:105`
+//! registers `Ctrl+Shift+W`. Drift is the default state, not an accident, and it happened
+//! inside one small project.
+//!
+//! ## Rules for editing this file
+//!
+//! 1. Open the provider's current documentation and read the value. Do not write one you
+//!    remember, and do not trust a search result summarising the docs.
+//! 2. Update [`VERIFIED_ON`].
+//! 3. Nothing outside this module may branch on a specific model ID. Code depends on
+//!    [`SttModel`]'s *capabilities* — [`SttModel::streaming`], [`SttModel::price_per_minute_usd`]
+//!    — never on its name.
+
+/// The date every value in this file was last checked against provider documentation.
+///
+/// Surfaced in diagnostics (§8.2). A stale date is the signal to re-check, since model
+/// availability and price change faster than anyone updates prose.
+pub const VERIFIED_ON: &str = "2026-07-28";
+
+/// A transcription model offered by a provider.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SttModel {
+    /// The identifier sent to the API. Opaque to the rest of the codebase.
+    pub id: &'static str,
+    /// Human-readable name for the settings UI (§8.2).
+    pub label: &'static str,
+    /// USD per minute of audio.
+    pub price_per_minute_usd: f64,
+    /// Whether the model can return partial transcripts as audio arrives, which is what
+    /// §5.1 needs to make G1's budget reachable.
+    pub streaming: Streaming,
+}
+
+/// What kind of streaming a model supports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Streaming {
+    /// Batch only: the whole file is uploaded, then transcribed.
+    None,
+    /// Transcript deltas are returned while a *completed* recording is processed. Helps
+    /// perceived latency but does not overlap transcription with speech.
+    OverUpload,
+    /// A live session that accepts audio as it is captured. This is the one §5.1 and §7.3
+    /// are designed around.
+    Live,
+}
+
+/// Transcription endpoint for completed recordings.
+pub const OPENAI_TRANSCRIPTIONS_URL: &str = "https://api.openai.com/v1/audio/transcriptions";
+
+/// Maximum upload accepted by the transcription endpoint.
+///
+/// At 16 kHz mono 16-bit PCM this is roughly 13 minutes of audio, far beyond the
+/// 15-second utterance G1 is specified against — but a locked recording (§7.8) has no
+/// upper bound, so the limit is enforced rather than assumed.
+pub const OPENAI_MAX_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
+
+/// Environment variable Phase 1 reads the API key from.
+///
+/// Invariant 11: secrets never touch plaintext storage. Reading the process environment
+/// is not storage — Capture never writes this value anywhere. Windows Credential Manager
+/// storage arrives in Phase 6 (§7.7), and this constant is the single place that changes.
+pub const OPENAI_KEY_ENV: &str = "CAPTURE_OPENAI_API_KEY";
+
+/// Models available for transcription, in the order the settings UI should present them.
+pub const OPENAI_STT_MODELS: &[SttModel] = &[
+    SttModel {
+        id: "gpt-transcribe",
+        label: "GPT Transcribe (recommended)",
+        price_per_minute_usd: 0.0045,
+        streaming: Streaming::OverUpload,
+    },
+    SttModel {
+        id: "gpt-4o-mini-transcribe",
+        label: "GPT-4o mini Transcribe (cheapest)",
+        price_per_minute_usd: 0.003,
+        streaming: Streaming::OverUpload,
+    },
+    SttModel {
+        id: "gpt-4o-transcribe",
+        label: "GPT-4o Transcribe",
+        price_per_minute_usd: 0.006,
+        streaming: Streaming::OverUpload,
+    },
+    SttModel {
+        id: "gpt-live-transcribe",
+        label: "GPT Live Transcribe (real-time sessions)",
+        price_per_minute_usd: 0.017,
+        streaming: Streaming::Live,
+    },
+    SttModel {
+        id: "whisper-1",
+        label: "Whisper v1 (legacy)",
+        price_per_minute_usd: 0.006,
+        streaming: Streaming::None,
+    },
+];
+
+/// The model used when the user has not chosen one.
+///
+/// Nothing may hardcode this id — read it from here.
+#[must_use]
+pub fn default_stt_model() -> SttModel {
+    OPENAI_STT_MODELS[0]
+}
+
+/// Look up a model by id, for settings that persisted a choice.
+#[must_use]
+pub fn stt_model_by_id(id: &str) -> Option<SttModel> {
+    OPENAI_STT_MODELS.iter().copied().find(|m| m.id == id)
+}
+
+impl SttModel {
+    /// Cost of one dictation of `seconds`, for the diagnostics pane (§8.2).
+    #[must_use]
+    pub fn cost_usd(&self, seconds: f64) -> f64 {
+        self.price_per_minute_usd * seconds / 60.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_default_model_is_in_the_table() {
+        assert!(stt_model_by_id(default_stt_model().id).is_some());
+    }
+
+    #[test]
+    fn model_ids_are_unique() {
+        for (i, a) in OPENAI_STT_MODELS.iter().enumerate() {
+            for b in &OPENAI_STT_MODELS[i + 1..] {
+                assert_ne!(a.id, b.id, "duplicate model id {}", a.id);
+            }
+        }
+    }
+
+    #[test]
+    fn every_model_has_a_plausible_price() {
+        for m in OPENAI_STT_MODELS {
+            assert!(
+                m.price_per_minute_usd > 0.0 && m.price_per_minute_usd < 1.0,
+                "{} has an implausible price of {}",
+                m.id,
+                m.price_per_minute_usd
+            );
+        }
+    }
+
+    #[test]
+    fn a_live_streaming_model_exists_for_phase_2() {
+        // §5.1 needs one. If a future edit to this table removes the last Live model,
+        // Phase 2's design premise is gone and this should fail loudly.
+        assert!(
+            OPENAI_STT_MODELS.iter().any(|m| m.streaming == Streaming::Live),
+            "no live-streaming model available; §5.1 and G1's budget depend on one"
+        );
+    }
+
+    #[test]
+    fn a_typical_dictation_costs_almost_nothing() {
+        // Sanity on the units. A 15-second utterance, which is what G1 is specified
+        // against, on the default model.
+        let cost = default_stt_model().cost_usd(15.0);
+        assert!(cost < 0.002, "15 s should cost a tenth of a cent, got ${cost}");
+    }
+
+    #[test]
+    fn the_verification_date_is_present() {
+        // Not a freshness check — nothing here can know today's date at compile time.
+        // It exists so the constant cannot be quietly deleted when someone edits a price.
+        assert_eq!(VERIFIED_ON.len(), "YYYY-MM-DD".len());
+    }
+}

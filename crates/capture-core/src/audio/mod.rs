@@ -21,6 +21,7 @@ pub mod preroll;
 pub mod resample;
 pub mod ring;
 pub mod sink;
+pub mod wav;
 
 pub use device::DefaultInputDevice;
 pub use engine::{AudioEngine, EngineError, FinishedRecording};
