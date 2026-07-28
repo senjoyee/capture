@@ -23,12 +23,20 @@
 pub mod models;
 
 #[cfg(feature = "cloud-stt")]
+mod azure;
+#[cfg(feature = "cloud-stt")]
 mod openai;
+#[cfg(feature = "cloud-stt")]
+mod wire;
 
+#[cfg(feature = "cloud-stt")]
+pub use azure::AzureTranscriber;
 #[cfg(feature = "cloud-stt")]
 pub use openai::OpenAiTranscriber;
 
-pub use models::{SttModel, Streaming, TranscriptionSpeed, live_cost_multiple, model_for};
+pub use models::{
+    AzureDeployment, SttModel, Streaming, TranscriptionSpeed, live_cost_multiple, model_for,
+};
 
 use crate::audio::DeviceFormat;
 

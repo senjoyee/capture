@@ -1,0 +1,164 @@
+//! Phase 1's deliverable: hold a key, speak, and text appears in the window you were in.
+//!
+//! Console-only feedback, per §10's Phase 1 description. It exists to demonstrate the
+//! exit criterion, which is **G2, not G1**: speech reaches the right window, or it does
+//! not land at all. Latency is knowingly poor here — transcription cannot start until you
+//! stop speaking, which is Whispr's structural problem (§4.1) and the whole point of
+//! Phase 2.
+//!
+//! Run: `cargo run -p capture-core --example dictate`
+
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::{Duration, Instant};
+
+use capture_core::audio::sink::SinkProbe;
+use capture_core::audio::{
+    AudioEngine, DEFAULT_PREROLL, DefaultInputDevice, Outcome, Resampler, resample,
+};
+use capture_core::hotkey::{Binding, HotkeyHook};
+use capture_core::inject::{Injection, Method, inject};
+use capture_core::ptt::Action;
+use capture_core::stt::{AzureTranscriber, Transcriber};
+use capture_core::target::TargetIdentity;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let transcriber = AzureTranscriber::from_env()?;
+    let binding = Binding::dictate_default();
+
+    let mut engine = AudioEngine::start(Box::new(DefaultInputDevice::new()), DEFAULT_PREROLL)?;
+    let format = engine.format();
+    let (_hook, actions) = HotkeyHook::install(binding)?;
+
+    println!("Capture — Phase 1 harness");
+    println!("  device      {} Hz, {} channels", format.sample_rate, format.channels);
+    println!("  transcriber Azure deployment `{}`", transcriber.name());
+    println!("  hold        {binding}   (double-tap to lock, Esc while held to cancel)");
+    println!("  quit        Ctrl+C\n");
+    println!("Click into the window you want text to land in, then hold the key and speak.");
+
+    // Bound at hotkey-down and re-verified before injection. Holding it here, rather than
+    // re-reading focus at the end, is the whole of G2 (§4.2).
+    let mut target: Option<TargetIdentity> = None;
+    let mut probe: Option<SinkProbe> = None;
+    let mut started: Option<Instant> = None;
+
+    loop {
+        let action = match actions.recv_timeout(Duration::from_millis(250)) {
+            Ok(a) => a,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+
+        match action {
+            Action::StartCapture => {
+                // §7.3 t+0: bind the target's identity *now*, not after transcription.
+                match TargetIdentity::capture() {
+                    Ok(t) => {
+                        println!("\n▶ recording — target: {} ({})", t.exe, truncate(&t.title, 48));
+                        target = Some(t);
+                    }
+                    Err(e) => {
+                        println!("\n▶ recording — target unknown: {e}");
+                        target = None;
+                    }
+                }
+                let p = SinkProbe::new();
+                engine.begin(vec![p.sink()])?;
+                probe = Some(p);
+                started = Some(Instant::now());
+            }
+
+            Action::Discard => {
+                engine.end(Outcome::Discard).ok();
+                probe = None;
+                target = None;
+                println!("✗ cancelled — nothing injected");
+            }
+
+            Action::StopAndProcess => {
+                let finished = engine.end(Outcome::Process)?;
+                let spoke_for = started.take().map(|s| s.elapsed()).unwrap_or_default();
+                let Some(p) = probe.take() else { continue };
+
+                let native = p.log().frames;
+                let seconds = native.len() as f64 / format.samples_per_second() as f64;
+                println!(
+                    "■ captured {:.1}s ({} samples, {} sink errors)",
+                    seconds,
+                    finished.samples,
+                    finished.errors.len()
+                );
+
+                // Downmix and resample on this thread, not the audio thread (invariant 1).
+                let mut mono = Vec::new();
+                Resampler::new(format).process(&native, &mut mono);
+
+                let t0 = Instant::now();
+                let text = match transcriber.transcribe(&mono, resample::output_format()) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        // G3 in Phase 1 is only partly honoured: the audio is still in
+                        // memory but there is no spool yet, so a failure here does lose
+                        // it. That is Phase 5's job, and this message says so plainly
+                        // rather than pretending otherwise.
+                        println!("✗ transcription failed: {e}");
+                        println!("  (audio is lost — the durable queue is Phase 5)");
+                        target = None;
+                        continue;
+                    }
+                };
+                let stt_ms = t0.elapsed().as_millis();
+
+                let text = text.trim();
+                if text.is_empty() {
+                    println!("✗ empty transcript — nothing to inject");
+                    target = None;
+                    continue;
+                }
+                println!("  transcript ({stt_ms} ms): {text}");
+
+                let Some(t) = target.take() else {
+                    println!("✗ no bound target — refusing to inject");
+                    continue;
+                };
+
+                match inject(text, &t, Method::SendInputUnicode) {
+                    Ok(Injection::Inserted { chars, .. }) => {
+                        println!("✓ inserted {chars} chars into {}", t.exe);
+                        println!(
+                            "  spoke {:.1}s, waited {stt_ms} ms after release",
+                            spoke_for.as_secs_f64()
+                        );
+                    }
+                    Ok(Injection::Blocked { current }) => {
+                        // G2 holding, visibly. §7.6 says hold the text and offer
+                        // paste-anyway; the overlay that does that is Phase 3.
+                        let now = current.map(|c| c.exe).unwrap_or_else(|| "nothing".into());
+                        println!("✗ BLOCKED — {} is no longer focused ({now} is)", t.exe);
+                        println!("  text held, not injected: {text}");
+                    }
+                    Err(e) => println!("✗ injection failed: {e}"),
+                }
+            }
+
+            Action::CloseAudioStream => {
+                engine.pause()?;
+                println!("⏸ paused — microphone closed");
+            }
+            Action::OpenAudioStream => {
+                engine.resume()?;
+                println!("▶ resumed — microphone open");
+            }
+            Action::ArmTapTimer(_) => unreachable!("the hook thread owns its own timer"),
+        }
+    }
+
+    Ok(())
+}
+
+fn truncate(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        return s.to_owned();
+    }
+    s.chars().take(n.saturating_sub(1)).collect::<String>() + "…"
+}

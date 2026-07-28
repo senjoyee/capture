@@ -103,6 +103,56 @@ pub const OPENAI_STT_MODELS: &[SttModel] = &[
     },
 ];
 
+// ---------------------------------------------------------------------------
+// Azure OpenAI
+// ---------------------------------------------------------------------------
+//
+// Values below come from the user's own resource configuration
+// (`C:\GenAI\meeting-scribe\config.yaml`), which records them as verified against the
+// live endpoint on 2026-07-28. Deployment names are chosen by whoever created them and
+// need not match any published model id, so they cannot be inferred — they must be read
+// from the resource.
+
+/// Resource base URL. The `/openai/deployments/...` path is built in code.
+pub const AZURE_ENDPOINT: &str = "https://ai-joyeesen-5297.cognitiveservices.azure.com";
+
+/// API version pinned for the transcription endpoint.
+pub const AZURE_API_VERSION: &str = "2024-06-01";
+
+/// Environment variable the Azure key is read from.
+///
+/// Deliberately the same name the user's other project uses, so one already-set variable
+/// serves both. Invariant 11 applies unchanged: Capture reads it and never writes it.
+pub const AZURE_KEY_ENV: &str = "AZURE_API_KEY";
+
+/// An audio model deployed on the Azure resource.
+///
+/// Carries no price: Azure bills against the subscription at its own rates, and quoting a
+/// number from the OpenAI table would be worse than quoting none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AzureDeployment {
+    /// The deployment name as created on the resource — this goes in the URL path.
+    pub name: &'static str,
+    pub label: &'static str,
+}
+
+/// Audio deployments present on the resource.
+pub const AZURE_AUDIO_DEPLOYMENTS: &[AzureDeployment] = &[
+    AzureDeployment { name: "whisper", label: "Whisper" },
+    AzureDeployment { name: "gpt-4o-transcribe", label: "GPT-4o Transcribe" },
+];
+
+/// The audio deployment used unless the user picks another.
+///
+/// `whisper` because it is the one the user's other project verified against this
+/// resource. Its note there — that the gpt-4o-transcribe family rejects
+/// `response_format=verbose_json` — does not apply to Capture, which needs plain text and
+/// never asks for segment timestamps.
+#[must_use]
+pub fn default_azure_deployment() -> AzureDeployment {
+    AZURE_AUDIO_DEPLOYMENTS[0]
+}
+
 /// The user-facing latency/cost choice (§8.2's Transcription tab).
 ///
 /// Presented as a single checkbox — "transcribe while I speak" — because that is the
