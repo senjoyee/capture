@@ -18,12 +18,14 @@
 pub mod device;
 pub mod engine;
 pub mod preroll;
+pub mod resample;
 pub mod ring;
 pub mod sink;
 
 pub use device::DefaultInputDevice;
 pub use engine::{AudioEngine, EngineError, FinishedRecording};
 pub use preroll::{DEFAULT_PREROLL, PreRoll};
+pub use resample::{Resampler, TARGET_RATE};
 pub use sink::{FrameSink, Outcome, SinkError};
 
 /// The format the device actually opened with.

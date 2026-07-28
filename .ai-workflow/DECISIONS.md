@@ -346,3 +346,55 @@ Applies To:
 - `capture-core::stt`, `capture-core::transform`
 - Phase 1 (local STT), Phase 2 (streaming, cloud STT), Phase 4 (refiner), Phase 6 (credentials)
 - `PRODUCT.md` §5.6, §5.7, §5.9, §7.4.3, §7.5, §9.1, §9.2
+
+---
+
+### 2026-07-28 - Hand-written downmix and resampler rather than a resampler crate
+
+Decision:
+Implement downmix-to-mono and rate conversion to 16 kHz in `capture-core::audio::resample`
+as a windowed-sinc FIR anti-aliasing filter followed by linear interpolation, rather than
+depending on `rubato`. Revisit in Phase 2 against measured recognition accuracy.
+
+Reason:
+`rubato` was the intended dependency and is the established Rust resampler. Its 4.0 release
+restructured the API around a second crate (`audioadapter`), replaced the fixed-chunk types this
+code would have used, and moved to capability traits and an `Indexing` parameter. That is a larger
+integration than the problem warrants: the requirement here is one fixed output rate, one output
+channel, mono speech, and an input that is nearly always 48 kHz or 44.1 kHz.
+
+Against that narrowness, the part that genuinely needs care is anti-aliasing, and it is directly
+testable. Decimating 48 kHz to 16 kHz without a low-pass does not discard the energy above 8 kHz —
+it folds it back into the speech band, so a 12 kHz component reappears at 4 kHz as sound that was
+never spoken. That damage presents as transcription errors and gets misattributed to the model. The
+test suite asserts the rejection directly (a 12 kHz tone attenuated below 0.02 RMS), asserts unit
+gain in the speech band, asserts DC gain of exactly 1.0, and asserts that chunking the input does
+not change the output — the last because state that fails to carry across calls produces a click at
+every buffer boundary.
+
+Linear interpolation for the rate conversion is only defensible *because* the anti-aliasing stage
+has already removed the energy near Nyquist. On a raw signal it would be poor, and that dependency
+between the two stages is why they are documented together.
+
+Alternatives Considered:
+- `rubato` 4.0: correct DSP by people who do this properly, at the cost of two dependencies on the
+  latency path and an API learned from scratch. Still the right answer if measurement says the
+  hand-written version costs accuracy.
+- Pin `rubato` 3.x for its simpler planar API: works, but pinning to a superseded major version to
+  avoid learning the current one is a poor reason to carry a dependency.
+- Integer decimation only (48 kHz / 3): simpler, and wrong for 44.1 kHz, whose ratio to 16 kHz is
+  2.75625.
+- No resampling, letting the STT engine handle it: leaves the spool holding native-format audio,
+  which §5.5 needs to be re-transcribable, and leaves §4.1's 6-12x upload size unaddressed for the
+  cloud path.
+
+Tradeoff:
+This is a competent implementation, not a specialist one. Its stopband attenuation and passband
+ripple have not been measured against a reference, and its quality claim rests on the tests above
+rather than on a filter-design tool. §9.1's Phase 2 evaluation — real accuracy on the user's own
+vocabulary, on target hardware — is what decides whether it stays. If it is replaced, the seam is
+one struct with a two-method surface.
+
+Applies To:
+- `capture-core::audio::resample`
+- `PRODUCT.md` §4.1, §9.1; Phase 2
