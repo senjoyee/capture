@@ -1,0 +1,255 @@
+# Decisions
+
+Dated architectural decisions with reasoning, alternatives, and tradeoffs. Format carried
+forward from the Whispr repo, which had no git history and for which this file was the only
+design record.
+
+---
+
+### 2026-07-28 - Rebuild as Capture; Whispr is evidence, not a starting point
+
+Decision:
+Build a new product, Capture, at `C:\GenAI\capture`. Treat the Whispr prototype at
+`C:\GenAI\whispr` as requirements evidence and a defect catalogue. Carry forward no code except
+the push-to-talk state machine in `hotkey.rs`, which is ported with a `Cancel` state added.
+
+Reason:
+Whispr's feature list is right and its architecture is wrong in ways that are structural rather
+than incremental. The pipeline is entirely serial and starts only after the user stops speaking,
+so post-release latency scales with utterance length. Focus is captured after release and never
+re-verified before injection. There is no abort path. A task is leaked on every recording. The
+API key is stored in plaintext. None of these are fixed by refactoring; the first three require
+a different pipeline shape and the product competes primarily on exactly those axes.
+
+Alternatives Considered:
+- Refactor Whispr in place: the serial-pipeline and focus-verification problems reach into every
+  module; the result would be a rewrite wearing the old repo's structure.
+- Keep the Rust backend, replace only the pipeline: closer, but the audio layer violates realtime
+  discipline (locks and allocation in the cpal callback) and the store layer needs replacing for
+  secrets anyway. Little survives.
+
+Tradeoff:
+Discards working code, including a competent Win32 overlay implementation and a complete React
+settings UI (~1,150 lines) that is genuinely good reference material. Phase 6 should read it
+rather than reinvent the form layouts.
+
+Applies To:
+- All work in `C:\GenAI\capture`
+- The status of `C:\GenAI\whispr` (reference only, not maintained)
+
+---
+
+### 2026-07-28 - Rust core, native Win32 overlay, Tauri for settings only
+
+Decision:
+Split into `capture-core` (Rust library, no UI dependency), a native Win32 layered-window
+overlay, and a Tauri 2 + React settings window created lazily on first open.
+
+Reason:
+Nothing on the latency-critical path benefits from a webview — audio capture, keyboard hooking,
+HWND work and `SendInput` are all Win32 and better expressed directly in Rust. Whispr renders a
+280×48 status pill as a full WebView2 instance, which puts a browser engine on the critical path
+and makes WebView2 a hard dependency for the latency-sensitive UI. The settings window is forms
+and tables, is not on any hot path, and has a working React reference implementation; rewriting
+it in an immediate-mode GUI would cost productivity for no user-visible gain.
+
+Alternatives Considered:
+- Tauri for everything (Whispr's shape): see above.
+- Fully native, including settings in egui or raw Win32: removes the WebView2 dependency entirely
+  and yields one small binary. Rejected on settings-UI productivity. Revisit if WebView2 turns
+  out to be a real deployment blocker in the target environment.
+- .NET 8 + WinUI 3: best-in-class UI Automation and DPAPI bindings and a faster settings UI in
+  C#. Rejected because GC pauses in a realtime audio capture path are a poor fit and it discards
+  the good Rust audio and PTT work.
+- Electron: wrong on every axis for a latency-critical tray utility.
+
+Tradeoff:
+A hand-rolled layered window means owning per-monitor DPI awareness, scaling, redraw and
+invalidation, font rendering, and theme changes — all of which WebView2 currently provides
+correctly, for free, across a display-configuration matrix (mixed-DPI multi-monitor, hotplug,
+RDP) that is genuinely awkward on Windows. This is a deliberate cost, not a free win. Budget
+real time for Phase 3.
+
+Applies To:
+- Repository and crate layout
+- Phase 3 (overlay) and Phase 6 (settings UI)
+
+---
+
+### 2026-07-28 - No model IDs outside a single verified config table
+
+Decision:
+No model identifier, endpoint URL, or price appears anywhere in the codebase or documentation
+except one config table, populated by checking current provider documentation at the time it is
+written. STT and text refinement sit behind traits; no code path may depend on a specific model.
+
+Reason:
+Whispr already demonstrates the failure mode. Its README documents `gpt-4o-mini` and
+`Ctrl+Alt+Space`; the code defaults to `gpt-5.4-mini` (`store.rs:35`) and registers
+`Ctrl+Shift+W` (`lib.rs:105`). Model IDs, streaming support and pricing change faster than
+documentation gets updated, and faster than any model's training data. Writing them from recall
+guarantees they are wrong at some point and makes it unclear when.
+
+Alternatives Considered:
+- Document current models inline and keep them updated: this is what Whispr attempted; it drifted
+  within a single project.
+
+Tradeoff:
+One extra indirection when adding a provider, and a hard requirement to check documentation
+before implementation rather than writing plausible-looking identifiers immediately.
+
+Applies To:
+- `capture-core::stt`, `capture-core::transform`
+- `PRODUCT.md` §7.5, `CLAUDE.md` invariant 7
+
+---
+
+### 2026-07-28 - Local-first transcription is a supported path, not a fallback
+
+Decision:
+On-device speech-to-text is a first-class path with cloud as an opt-in accuracy upgrade, rather
+than cloud-only with no local option.
+
+Reason:
+Whispr's README targets corporate laptops while sending every dictated word to a third-party API
+and storing the key in plaintext. That combination is not defensible in the environment it
+claims to serve. A local path also removes per-dictation cost, works offline, and for short
+utterances is likely to beat a network round trip on latency, which serves the primary
+competitive axis.
+
+Alternatives Considered:
+- Cloud-only (Whispr's approach): simpler, better accuracy ceiling, unacceptable privacy posture
+  for the stated target user.
+- Local-only: removes the accuracy ceiling that cloud models provide for difficult audio and
+  unusual vocabulary.
+
+Tradeoff:
+Model files to ship or download, hardware variability to handle, and an accuracy floor below the
+best cloud models. Engine selection is deferred to implementation and must be decided on measured
+latency and accuracy on the user's own vocabulary and hardware, not reputation.
+
+Applies To:
+- Phase 1 and Phase 2
+- `PRODUCT.md` §5.6, §9.1
+
+---
+
+### 2026-07-17 - iOS as separate keyboard product (not Tauri mobile)
+
+*Carried forward from the Whispr repo. Still current, still deferred.*
+
+Decision:
+Ship phone "dictate into other apps" as a new iOS custom-keyboard product inspired by Whispr. Do
+not enable iOS/mobile targets in the existing Tauri Windows app.
+
+Reason:
+Whispr's Windows value is system-wide hotkey + inject into the focused app. iOS cannot mirror
+that via Tauri; the closest legal UX is a keyboard extension that inserts text into the current
+field. Keeping a separate product avoids fighting the platform and keeps the desktop app focused.
+
+Alternatives Considered:
+- Tauri mobile / wrap existing app: does not provide global hotkey or cross-app inject; wrong
+  abstraction.
+- Standalone iOS dictation app (copy/paste only): simpler, but farther from "type into
+  Slack/Notes for me."
+- PWA: cannot be a system keyboard or insert into other apps.
+
+Tradeoff:
+Requires a separate Swift codebase, Mac + Apple Developer account, Full Access + mic permissions,
+and one-time user keyboard setup. Shared reuse is concepts (cleanup, dictionary, snippets), not
+the Tauri binary.
+
+Applies To:
+- Future iOS / mobile work
+- Scope of the Capture desktop repo (remains desktop-only)
+- MVP path: keyboard insert first; cleanup / dictionary later
+
+Status as of 2026-07-28:
+Deferred, not cancelled. Capture's architecture should neither assume nor preclude it. The
+deterministic transform layer (`PRODUCT.md` §7.4.2) is the piece most reusable across products,
+since it is pure logic with no platform dependency.
+
+---
+
+### 2026-07-28 - The PTT state machine is pure; Esc is a query, not an event
+
+Decision:
+Port Whispr's `hotkey.rs` as a pure state machine: `Ptt::handle(Event, Millis) -> Actions`, with
+no mutex, no async, no audio recorder and no app handle. Time enters as `Millis(u64)` rather than
+`Instant`. `Cancelled` is a real state. Whether `Esc` is swallowed is exposed as a separate query,
+`Ptt::consumes_escape()`, rather than being an event the machine handles.
+
+Reason:
+Whispr's version is correct, but its correctness lives in a `tokio::Mutex` and a generation counter
+that only a running async runtime exercises, so none of it is testable. Three consequences follow
+from making it pure:
+
+- `Instant` cannot be constructed at an arbitrary value, only offset from the clock. §10.1 requires
+  property tests over random press/release sequences including the timing-dependent double-tap
+  window; those need synthesised timelines. With `Millis`, ten simulated minutes of transitions cost
+  under a millisecond of wall clock and nothing sleeps.
+- `Cancelled` has to be a state rather than a return to `Idle`, because after `Esc` the dictate key
+  is still physically down and keyboard auto-repeat delivers further `KeyDown` events. From `Idle`
+  the next one starts a fresh recording the user did not ask for. `Cancelled` waits for the release.
+- §7.8 requires `Esc` to be intercepted *only* while the dictate key is held — in locked mode the
+  user's hands are free and they need `Esc` for dialogs, menus and vim. Modelling it as an ordinary
+  event leaves the keyboard hook no way to decide pass-through, so the requirement would break
+  silently with every test still passing. As a query the hook asks first, then swallows or forwards.
+
+The generation counter carries over unchanged in spirit: the caller echoes the token back on
+`TapTimerFired`, and the machine drops the event if it is stale. Same guard, made explicit.
+
+Alternatives Considered:
+- Port it as-is with the mutex: keeps the async ergonomics, keeps it untestable. §10.1 names this as
+  one of the two components most worth testing.
+- `Esc` as an ordinary event: simpler surface, silently violates §7.8.
+- Pause as a side channel rather than a transition: it can arrive mid-recording, so it races.
+
+Tradeoff:
+The caller now owns the timer, the clock conversion, and performing the returned actions — roughly
+40 lines of glue in the hook layer that Whispr did not need. In exchange every transition, including
+the double-tap race, is a unit test.
+
+Applies To:
+- `capture-core::ptt`, `capture-core::time`
+- `PRODUCT.md` §7.8, §10.1; `CLAUDE.md` invariant 6
+
+---
+
+### 2026-07-28 - One consumer thread for the engine's lifetime; zero per recording
+
+Decision:
+`AudioEngine` owns exactly one consumer thread, started when the device opens and joined on
+shutdown. A recording is a `begin`/`end` pair carrying a list of sinks — it spawns no thread and no
+task. Level metering is computed on that same thread. Sinks are an unordered list, each fed the same
+frames independently; one returning an error is dropped and recorded while the others carry on.
+
+Reason:
+§4.4 is the archetype the charter calls out: Whispr spawned a 15 Hz level-meter task per recording
+with no shutdown path, so every dictation left one behind forever, emitting IPC on the same runtime
+that services the latency-critical path. Invariant 3 requires every spawned task to own a
+cancellation path. Spawning nothing is strictly stronger than cancelling correctly — there is no
+path to get wrong, and the leak test passes trivially rather than by vigilance.
+
+The sink list is a list rather than a tee because §5.5 requires the disk spool to be independent of
+the STT session "existing, succeeding, or having been opened at all". Building the consumer with
+only the STT sink attached and hanging a spool off it in Phase 5 is the mistake that paragraph
+exists to prevent; with a list, Phase 2 adds the spool by registration rather than surgery.
+
+Alternatives Considered:
+- A task per recording with a cancellation token: satisfies invariant 3 literally, but keeps a class
+  of bug alive that structure can eliminate outright.
+- Spool as a tee off the STT sink: fewer moving parts, and exactly the coupling G3 forbids.
+- Sinks in a fixed struct rather than a list: type-safe, but makes adding the Phase 2 spool an edit
+  to the consumer loop instead of a call site.
+
+Tradeoff:
+The consumer thread polls the ring on a 2 ms idle timer rather than being woken by the producer,
+which costs a negligible amount of idle CPU and bounds the sink-feed latency. A condvar would remove
+the poll but reintroduce a blocking primitive adjacent to the audio path. Revisit if the 2 ms shows
+up in the Phase 2 latency instrumentation.
+
+Applies To:
+- `capture-core::audio`
+- `PRODUCT.md` §4.4, §5.5, §7.3; `CLAUDE.md` invariants 1 and 3
+- Phase 2 (streaming STT sink) and Phase 5 (spool sink)

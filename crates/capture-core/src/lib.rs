@@ -1,0 +1,30 @@
+//! `capture-core` — the headless core of Capture.
+//!
+//! Read `PRODUCT.md` for what Capture is and `CLAUDE.md` for the invariants this crate is
+//! built to. The short version: hold a key, speak, and polished text appears at the cursor
+//! in whatever application already has focus.
+//!
+//! **Charter invariant 15: this crate has no UI dependency.** No Tauri, no webview, no
+//! window-handle types in its public API. Everything here is testable headlessly, and both
+//! front ends — the native Win32 overlay and the Tauri settings window — are consumers of
+//! it. A window handle crosses the boundary as a plain `isize` ([`target::TargetIdentity`])
+//! for exactly this reason.
+//!
+//! ## Phase 0 (current)
+//!
+//! - [`time`] — monotonic milliseconds, so the state machine is testable without sleeping.
+//! - [`ptt`] — the push-to-talk state machine, pure, with `Cancel` as a real state.
+//! - [`audio`] — lock-free ring, pre-roll buffer, and the single consumer thread.
+//! - [`target`] — window identity capture and re-verification (G2).
+//!
+//! Still to come: `stt` (Phase 1–2), `transform` (Phase 4), `inject` (Phase 1),
+//! `queue` (Phase 5), `store` (Phase 6), `metrics` (Phase 2).
+
+pub mod audio;
+pub mod ptt;
+pub mod target;
+pub mod time;
+
+pub use ptt::{Action, Event, Ptt, State};
+pub use target::{TargetIdentity, Verification};
+pub use time::{Clock, Millis};

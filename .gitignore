@@ -1,0 +1,7 @@
+/target
+**/*.rs.bk
+*.pdb
+
+# Spooled audio and local state must never be committed (G3/G4).
+/spool
+/local

@@ -1,0 +1,14 @@
+[workspace]
+resolver = "3"
+members = ["crates/capture-core"]
+
+# capture-overlay (Phase 3) and capture-settings (Phase 6) join this list when
+# they exist. capture-core must remain buildable and testable without either.
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.90"
+license = "UNLICENSED"
+
+[workspace.dependencies]
+thiserror = "2"
