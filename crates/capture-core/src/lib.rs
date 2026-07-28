@@ -16,6 +16,7 @@
 //! - [`ptt`] — the push-to-talk state machine, pure, with `Cancel` as a real state.
 //! - [`audio`] — lock-free ring, pre-roll buffer, and the single consumer thread.
 //! - [`hotkey`] — the WH_KEYBOARD_LL hook. The audit surface; read its module docs.
+//! - [`inject`] — text injection, and the re-verification gate that guards it (G2).
 //! - [`target`] — window identity capture and re-verification (G2).
 //!
 //! Still to come: `stt` (Phase 1–2), `transform` (Phase 4), `inject` (Phase 1),
@@ -23,10 +24,12 @@
 
 pub mod audio;
 pub mod hotkey;
+pub mod inject;
 pub mod ptt;
 pub mod target;
 pub mod time;
 
 pub use ptt::{Action, Event, Ptt, State};
+pub use inject::{Injection, inject};
 pub use target::{TargetIdentity, Verification};
 pub use time::{Clock, Millis};
