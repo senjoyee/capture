@@ -9,6 +9,7 @@ publish = false
 # INVARIANT 15: no UI dependency. No tauri, no webview, no window-framework types
 # in the public API. If you are about to add one here, you are in the wrong crate.
 [dependencies]
+cpal = "0.18"
 thiserror.workspace = true
 
 [target.'cfg(windows)'.dependencies]

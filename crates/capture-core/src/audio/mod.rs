@@ -15,11 +15,13 @@
 //! single recording, forever — is made structurally impossible rather than merely
 //! cancelled correctly.
 
+pub mod device;
 pub mod engine;
 pub mod preroll;
 pub mod ring;
 pub mod sink;
 
+pub use device::DefaultInputDevice;
 pub use engine::{AudioEngine, EngineError, FinishedRecording};
 pub use preroll::{DEFAULT_PREROLL, PreRoll};
 pub use sink::{FrameSink, Outcome, SinkError};
