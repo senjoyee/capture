@@ -15,12 +15,14 @@
 //! - [`time`] — monotonic milliseconds, so the state machine is testable without sleeping.
 //! - [`ptt`] — the push-to-talk state machine, pure, with `Cancel` as a real state.
 //! - [`audio`] — lock-free ring, pre-roll buffer, and the single consumer thread.
+//! - [`hotkey`] — the WH_KEYBOARD_LL hook. The audit surface; read its module docs.
 //! - [`target`] — window identity capture and re-verification (G2).
 //!
 //! Still to come: `stt` (Phase 1–2), `transform` (Phase 4), `inject` (Phase 1),
 //! `queue` (Phase 5), `store` (Phase 6), `metrics` (Phase 2).
 
 pub mod audio;
+pub mod hotkey;
 pub mod ptt;
 pub mod target;
 pub mod time;

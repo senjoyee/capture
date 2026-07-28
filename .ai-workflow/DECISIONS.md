@@ -253,3 +253,96 @@ Applies To:
 - `capture-core::audio`
 - `PRODUCT.md` §4.4, §5.5, §7.3; `CLAUDE.md` invariants 1 and 3
 - Phase 2 (streaming STT sink) and Phase 5 (spool sink)
+
+---
+
+### 2026-07-28 - English-only dictation; §9.8 resolved, local/cloud stays a single global setting
+
+Decision:
+Capture targets English dictation only. The local-versus-cloud transcription choice is therefore a
+single global setting, not a per-language routing decision, and language auto-detect is not needed
+to drive engine selection.
+
+Reason:
+`PRODUCT.md` §9.8 held this open as the one place where §5.6's local-first recommendation could make
+the product *worse* than the prototype: Whispr inherited broad multilingual support for free from
+cloud Whisper, local engines generally do not match it, and a bilingual user routed to a local
+engine would silently lose their second language. The user dictates in English only, so the failure
+mode does not exist and the machinery to avoid it — per-language engine routing, auto-detect
+reliable enough to drive it — is not needed.
+
+This also strengthens the local-first decision of 2026-07-28: English is the language local engines
+are strongest in, so the accuracy gap that decision names as its tradeoff is at its narrowest here.
+
+Alternatives Considered:
+- Build per-language routing anyway, in case a second language is added later: speculative
+  complexity on the latency path, and §9.8 asks for a decision now rather than a mechanism.
+- Keep multilingual support because cloud Whisper offers it free: it is not free once local is a
+  first-class path, and it is not being used.
+
+Tradeoff:
+Adding a second dictation language later reopens §9.8 rather than being a settings change. Engine
+selection in Phase 1 may legitimately pick an English-only engine, which would make that reopening
+an engine swap. Language coverage stops being a criterion in the Phase 1 evaluation, which is a
+narrowing of scope, deliberately taken.
+
+Applies To:
+- Phase 1 (engine selection), Phase 2
+- `PRODUCT.md` §5.6, §9.1, §9.8; supersedes the §3 multilingual row's "treat as a constraint on
+  §5.6"
+
+---
+
+### 2026-07-28 - Local by default, cloud behind the traits; build option 2's structure, ship option 3's defaults
+
+Decision:
+Local on-device STT is the default and only enabled transcription path. Cloud STT and a cloud text
+refiner are implemented behind the `StreamingTranscriber` and `TextRefiner` traits (§7.5) as opt-in
+upgrades, both off by default. The conditional LLM pass (§7.4.3) stays off for short clean text, so
+day-to-day operation sends nothing off the machine.
+
+Reason:
+Three things decided this.
+
+First, measurement of the actual constraint. The LLM pass is the only stage that threatens G1's
+p50 < 600 ms, and that is true whether it runs locally or in the cloud: cloud costs a network round
+trip, and local costs inference on a machine with no CUDA. §7.4.4 requires the *complete* output
+before the validation gate, so it cannot be streamed into the injector to hide the latency. Going
+local does not buy latency here; it buys privacy and predictability, at the cost of resident memory
+in a tray utility. So the latency answer is not local-versus-cloud at all — it is §5.7's, that the
+deterministic pass does the work and the LLM pass is rare.
+
+Second, the target hardware. Intel Core Ultra 7 258V (Lunar Lake), Arc 140V iGPU plus NPU, 32 GB
+RAM, no CUDA. That is a good chip for local STT and an awkward one for a resident local LLM, which
+makes cloud the more sensible home for the rare refine pass while local remains right for
+transcription.
+
+Third, and the reason for keeping cloud in at all: a trait with one implementation is an untested
+abstraction. §7.5 is the seam the entire local-first story rests on, and the cheapest time to find
+out it is shaped wrong is while there are two implementations exercising it, not in a later phase
+when a provider has to be added under pressure.
+
+Alternatives Considered:
+- Fully local, no cloud path (option 3): G4 becomes a fact rather than a policy, since no egress
+  path exists, and there is no credential to store. Rejected because §5.9's follow-up edit — "make
+  that shorter", "more formal" — cannot be done deterministically, and §5.9 is what converts
+  dictation from transcription into drafting. Most other cleanup is deterministic or nearly so:
+  filler removal is a word list, and punctuation, numbers, dates and whitespace are already
+  invariant 9's territory.
+- Cloud LLM only, no cloud STT (option 1): the lightest option that still has a cleanup ceiling.
+  Rejected only because it leaves `StreamingTranscriber` with a single implementation, and because
+  it gives Phase 2 no baseline against which to test §5.6's claim that local beats the network for
+  short utterances.
+- Cloud-first, as Whispr did: rejected by the local-first decision of 2026-07-28 and by G4.
+
+Tradeoff:
+One credential to store in Phase 6, which is invariant 11 work — Windows Credential Manager or DPAPI
+— that would be wanted regardless but is now unavoidable. Two provider implementations to maintain
+per trait rather than one. §9.2 (which cloud providers genuinely stream, at what latency and price)
+becomes a live question for Phase 2 rather than a deferred one, and every model ID and endpoint it
+produces goes in the single verified config table per invariant 7.
+
+Applies To:
+- `capture-core::stt`, `capture-core::transform`
+- Phase 1 (local STT), Phase 2 (streaming, cloud STT), Phase 4 (refiner), Phase 6 (credentials)
+- `PRODUCT.md` §5.6, §5.7, §5.9, §7.4.3, §7.5, §9.1, §9.2
