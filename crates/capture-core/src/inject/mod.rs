@@ -43,8 +43,6 @@ mod sendinput;
 
 pub use method::Method;
 
-pub use crate::target::Verification;
-
 use crate::target::{TargetError, TargetIdentity};
 
 #[derive(Debug, thiserror::Error)]

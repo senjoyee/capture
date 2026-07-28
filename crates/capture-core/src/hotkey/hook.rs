@@ -57,6 +57,17 @@ struct HookState {
     /// Whether the dictate key is physically down, so auto-repeat can be told from a
     /// fresh press.
     key_down: bool,
+    /// Ignore the bound key entirely until it is next released.
+    ///
+    /// Set when the hook starts observing a key that is *already* held — at install, and
+    /// on resume from pause. Without it, resuming while the user still happens to be
+    /// holding the binding starts a recording they never asked for: the machine is back
+    /// in `Idle`, and the next keyboard auto-repeat looks exactly like a fresh press.
+    ///
+    /// This is a hook-layer concern rather than a state-machine one. The machine is pure
+    /// and reasons about logical press and release; only the hook knows that a physical
+    /// key was already down before it started paying attention.
+    suppress_until_release: bool,
     /// The tap timer currently armed, if any: its `SetTimer` id and the generation to
     /// echo back.
     timer: Option<(usize, Generation)>,
@@ -121,6 +132,11 @@ impl HookState {
             let swallow = !self.binding.is_modifier_only();
 
             if pressed {
+                if self.suppress_until_release {
+                    // Held over from before the hook started watching. Swallow it so it
+                    // does not leak to the focused application, but drive nothing.
+                    return swallow;
+                }
                 if !self.key_down && !self.modifiers_held() {
                     // The bound key went down without its modifiers — this is an ordinary
                     // press of that key and none of our business.
@@ -129,6 +145,11 @@ impl HookState {
                 self.key_down = true;
                 self.dispatch(Event::KeyDown);
             } else {
+                if self.suppress_until_release {
+                    self.suppress_until_release = false;
+                    self.key_down = false;
+                    return swallow;
+                }
                 if !self.key_down {
                     return false;
                 }
@@ -148,6 +169,15 @@ impl HookState {
         }
 
         false
+    }
+
+    /// Re-align with physical reality after the machine returns to `Idle` from a state
+    /// that ignores the keyboard.
+    fn resync_to_physical_key(&mut self) {
+        if (self.key_state)(self.binding.key.0) {
+            self.suppress_until_release = true;
+            self.key_down = false;
+        }
     }
 
     fn modifiers_held(&self) -> bool {
@@ -301,9 +331,16 @@ fn hook_thread(
             clock: Clock::new(),
             actions,
             key_down: false,
+            suppress_until_release: false,
             timer: None,
             key_state: key_is_down,
         });
+    });
+
+    STATE.with(|s| {
+        if let Some(state) = s.borrow_mut().as_mut() {
+            state.resync_to_physical_key();
+        }
     });
 
     // SAFETY: no preconditions.
@@ -361,6 +398,12 @@ fn run_message_loop() {
                 STATE.with(|s| {
                     if let Some(state) = s.borrow_mut().as_mut() {
                         state.dispatch(event);
+                        if matches!(event, Event::Resume) {
+                            // The machine is back in Idle. If the binding is still
+                            // physically held, do not let its auto-repeat look like a
+                            // fresh press.
+                            state.resync_to_physical_key();
+                        }
                     }
                 });
             }
@@ -376,7 +419,55 @@ fn run_message_loop() {
 }
 
 #[cfg(test)]
+mod tests_support {
+    use super::*;
+    use std::sync::mpsc::Receiver;
+
+    fn all_down(_: u32) -> bool {
+        true
+    }
+    fn none_down(_: u32) -> bool {
+        false
+    }
+
+    pub(super) fn build(
+        binding: Binding,
+        key_state: fn(u32) -> bool,
+    ) -> (HookState, Receiver<Action>) {
+        let (actions, rx) = channel();
+        let state = HookState {
+            ptt: Ptt::new(),
+            binding,
+            clock: Clock::new(),
+            actions,
+            key_down: false,
+            suppress_until_release: false,
+            timer: None,
+            key_state,
+        };
+        (state, rx)
+    }
+
+    pub(super) fn state_all_modifiers_down() -> (HookState, Receiver<Action>) {
+        build(Binding::dictate_default(), all_down)
+    }
+
+    pub(super) fn state_no_modifiers_down() -> (HookState, Receiver<Action>) {
+        build(Binding::dictate_default(), none_down)
+    }
+
+    pub(super) fn modifier_probe(down: bool) -> fn(u32) -> bool {
+        if down { all_down } else { none_down }
+    }
+
+    pub(super) fn drain(rx: &Receiver<Action>) {
+        while rx.try_recv().is_ok() {}
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::tests_support::*;
     use super::*;
     use crate::hotkey::binding::{Key, Modifiers};
     use crate::ptt::State;
@@ -385,27 +476,8 @@ mod tests {
     /// The tests that matter here are about what the hook swallows. Timer arming is a
     /// `SetTimer` call, which needs the message loop; these drive `on_key` directly and
     /// assert on decisions and on emitted actions.
-    fn state_with(
-        binding: Binding,
-        modifiers_down: bool,
-    ) -> (HookState, Receiver<Action>) {
-        fn all_down(_: u32) -> bool {
-            true
-        }
-        fn none_down(_: u32) -> bool {
-            false
-        }
-        let (actions, rx) = channel();
-        let state = HookState {
-            ptt: Ptt::new(),
-            binding,
-            clock: Clock::new(),
-            actions,
-            key_down: false,
-            timer: None,
-            key_state: if modifiers_down { all_down } else { none_down },
-        };
-        (state, rx)
+    fn state_with(binding: Binding, modifiers_down: bool) -> (HookState, Receiver<Action>) {
+        build(binding, modifier_probe(modifiers_down))
     }
 
     fn default_state() -> (HookState, Receiver<Action>) {
@@ -538,5 +610,64 @@ mod tests {
             "ArmTapTimer is the hook thread's business, not the application's"
         );
         assert_eq!(s.ptt.state(), State::PendingLock);
+    }
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::tests_support::*;
+    use super::*;
+    use crate::hotkey::binding::Key;
+    use crate::ptt::State;
+
+    #[test]
+    fn resuming_while_the_binding_is_still_held_does_not_start_a_recording() {
+        // The defect this guards: pause from the tray while holding the key, then resume.
+        // The machine is back in Idle and the key is still physically down, so the next
+        // auto-repeat looks exactly like a fresh press — and the user gets a recording
+        // they never asked for, immediately after asking to stop listening.
+        let (mut s, rx) = state_all_modifiers_down();
+
+        s.on_key(Key::SPACE.0, true);
+        assert_eq!(rx.try_recv(), Ok(Action::StartCapture));
+
+        s.dispatch(Event::Pause);
+        drain(&rx);
+        assert_eq!(s.ptt.state(), State::Paused);
+
+        s.dispatch(Event::Resume);
+        drain(&rx);
+        s.resync_to_physical_key(); // the key is still down, per the probe
+        assert_eq!(s.ptt.state(), State::Idle);
+
+        for _ in 0..10 {
+            assert!(s.on_key(Key::SPACE.0, true), "still swallowed, so it cannot leak");
+        }
+        assert!(rx.try_recv().is_err(), "but must not start a recording");
+        assert_eq!(s.ptt.state(), State::Idle);
+    }
+
+    #[test]
+    fn the_binding_works_again_after_it_is_released() {
+        let (mut s, rx) = state_all_modifiers_down();
+        s.resync_to_physical_key(); // as if held at install time
+        drain(&rx);
+
+        assert!(s.on_key(Key::SPACE.0, true));
+        assert!(rx.try_recv().is_err(), "the held-over press drives nothing");
+
+        assert!(s.on_key(Key::SPACE.0, false), "the release clears the suppression");
+        assert!(rx.try_recv().is_err(), "and is not a logical KeyUp either");
+
+        assert!(s.on_key(Key::SPACE.0, true), "a genuine fresh press");
+        assert_eq!(rx.try_recv(), Ok(Action::StartCapture));
+    }
+
+    #[test]
+    fn a_key_that_is_not_held_at_install_needs_no_suppression() {
+        let (mut s, rx) = state_no_modifiers_down();
+        s.resync_to_physical_key();
+        assert!(!s.suppress_until_release);
+        drain(&rx);
     }
 }
