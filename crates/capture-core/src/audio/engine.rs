@@ -19,7 +19,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use super::sink::{FrameSink, Outcome, SinkError};
-use super::{CaptureSource, DeviceFormat, PreRoll, StreamHandle, preroll, ring};
+use super::{CaptureSource, DeviceFormat, PreRoll, StreamHandle, ring};
 
 /// How long the consumer thread sleeps when the ring is empty.
 ///
@@ -40,11 +40,17 @@ pub enum EngineError {
     AlreadyRecording,
     #[error("no recording is in progress")]
     NotRecording,
+    #[error("listening is paused; there is no open microphone to record from")]
+    Paused,
 }
 
 enum Command {
     Begin { sinks: Vec<Box<dyn FrameSink>> },
     End { outcome: Outcome, reply: Sender<FinishedRecording> },
+    /// The device has been closed. Discard any recording and drop the pre-roll.
+    Pause,
+    /// A new device is open; take its ring and format.
+    Rebind { consumer: ring::Consumer, format: DeviceFormat },
     Shutdown,
 }
 
@@ -62,11 +68,22 @@ pub struct FinishedRecording {
     pub outcome: Outcome,
 }
 
-/// Owns the capture stream and the single consumer thread.
+/// Ring capacity in samples.
+///
+/// It only has to cover the consumer thread's scheduling jitter, and it costs one
+/// allocation per device open. Two seconds at 48 kHz stereo is well under a megabyte.
+const RING_CAPACITY: usize = 48_000 * 2 * 2;
+
+/// Owns the capture source, the capture stream, and the single consumer thread.
 #[derive(Debug)]
 pub struct AudioEngine {
     tx: Sender<Command>,
     thread: Option<JoinHandle<()>>,
+    /// The source is retained, not just the stream: [`AudioEngine::resume`] has to reopen
+    /// the device after a pause, and doing that by rebuilding the whole engine would
+    /// throw away the consumer thread, the pre-roll, and the level handle.
+    source: Box<dyn CaptureSource>,
+    /// `None` while paused. Dropping the handle closes the device.
     stream: Option<Box<dyn StreamHandle>>,
     format: DeviceFormat,
     level: Arc<AtomicU32>,
@@ -79,13 +96,10 @@ impl AudioEngine {
     /// Invariant 2: this happens at application start, not on hotkey press. From this
     /// moment the pre-roll buffer is filling continuously.
     pub fn start(
-        source: &mut dyn CaptureSource,
+        mut source: Box<dyn CaptureSource>,
         preroll_window: Duration,
     ) -> Result<Self, EngineError> {
-        // Size the ring generously: it only has to cover the consumer's scheduling
-        // jitter, and its cost is one allocation at startup. Two seconds at 48 kHz
-        // stereo is well under a megabyte.
-        let (producer, consumer) = ring::ring(48_000 * 2 * 2);
+        let (producer, consumer) = ring::ring(RING_CAPACITY);
         let opened = source.open(producer)?;
         let format = opened.format;
 
@@ -101,6 +115,7 @@ impl AudioEngine {
         Ok(Self {
             tx,
             thread: Some(thread),
+            source,
             stream: Some(opened.handle),
             format,
             level,
@@ -128,6 +143,12 @@ impl AudioEngine {
         if self.recording {
             return Err(EngineError::AlreadyRecording);
         }
+        if self.is_paused() {
+            // There is no open microphone to record from. The PTT machine already refuses
+            // the hotkey while paused; this is the engine refusing independently, so a
+            // caller that skips the state machine cannot start a silent recording.
+            return Err(EngineError::Paused);
+        }
         self.tx.send(Command::Begin { sinks }).map_err(|_| EngineError::ThreadGone)?;
         self.recording = true;
         Ok(())
@@ -147,6 +168,52 @@ impl AudioEngine {
     #[must_use]
     pub fn is_recording(&self) -> bool {
         self.recording
+    }
+
+    #[must_use]
+    pub fn is_paused(&self) -> bool {
+        self.stream.is_none()
+    }
+
+    /// Stop listening: close the device, discard any recording in flight, and drop the
+    /// pre-roll. Performs [`crate::ptt::Action::CloseAudioStream`]. Idempotent.
+    ///
+    /// §7.8: pause is a real control, not a stub. Whispr's tray menu had a "Pause
+    /// dictation" item wired to nothing (`lib.rs:141`). Under invariant 2 the microphone
+    /// is open at idle, which makes "stop listening" the first control a privacy-conscious
+    /// user reaches for, and its absence would undercut §5.2's disclosure obligation.
+    ///
+    /// The pre-roll is dropped rather than kept, so that resuming cannot splice audio
+    /// recorded before the pause into a later dictation. That would be a recording the
+    /// user believed was not happening.
+    pub fn pause(&mut self) -> Result<(), EngineError> {
+        if self.is_paused() {
+            return Ok(());
+        }
+        // Order matters: close the device first so no further samples are produced, then
+        // tell the consumer to drop what it still holds.
+        self.stream = None;
+        self.recording = false;
+        self.tx.send(Command::Pause).map_err(|_| EngineError::ThreadGone)
+    }
+
+    /// Resume listening: reopen the device and start filling the pre-roll again.
+    /// Performs [`crate::ptt::Action::OpenAudioStream`]. Idempotent.
+    ///
+    /// The device is re-queried rather than assumed: the default input may have changed
+    /// while paused, so the format is read from the newly opened stream and the pre-roll
+    /// is resized to match it.
+    pub fn resume(&mut self) -> Result<(), EngineError> {
+        if !self.is_paused() {
+            return Ok(());
+        }
+        let (producer, consumer) = ring::ring(RING_CAPACITY);
+        let opened = self.source.open(producer)?;
+        self.format = opened.format;
+        self.stream = Some(opened.handle);
+        self.tx
+            .send(Command::Rebind { consumer, format: self.format })
+            .map_err(|_| EngineError::ThreadGone)
     }
 
     /// Stop the consumer thread and close the device. Idempotent.
@@ -210,10 +277,11 @@ impl Active {
 fn consumer_loop(
     mut consumer: ring::Consumer,
     rx: Receiver<Command>,
-    format: DeviceFormat,
+    initial_format: DeviceFormat,
     preroll_window: Duration,
     level: Arc<AtomicU32>,
 ) {
+    let mut format = initial_format;
     let mut preroll = PreRoll::for_format(format.sample_rate, format.channels, preroll_window);
     let mut scratch = vec![0.0f32; DRAIN_CHUNK];
     let mut active: Option<Active> = None;
@@ -260,6 +328,30 @@ fn consumer_loop(
             Ok(Command::End { outcome, reply }) => {
                 if let Some(a) = active.take() {
                     let _ = reply.send(a.finish(outcome));
+                }
+            }
+            Ok(Command::Pause) => {
+                // A recording in flight when the microphone closes is discarded, never
+                // half-processed: the audio stops mid-utterance and injecting a truncated
+                // sentence is worse than injecting nothing.
+                if let Some(a) = active.take() {
+                    let _ = a.finish(Outcome::Discard);
+                }
+                level.store(0.0f32.to_bits(), Ordering::Relaxed);
+                // Resuming must not be able to splice in audio from before the pause.
+                preroll.clear();
+            }
+            Ok(Command::Rebind { consumer: next, format: next_format }) => {
+                consumer = next;
+                if next_format != format {
+                    // The default input device may have changed while paused. Sizing the
+                    // pre-roll from a stale format is how it silently ends up too short
+                    // (§5.2).
+                    format = next_format;
+                    preroll =
+                        PreRoll::for_format(format.sample_rate, format.channels, preroll_window);
+                } else {
+                    preroll.clear();
                 }
             }
             Ok(Command::Shutdown) => {
@@ -356,9 +448,4 @@ impl CaptureSource for FakeSource {
             handle: Box::new(FakeHandle { stop, thread: Some(thread) }),
         })
     }
-}
-
-#[allow(dead_code)]
-fn _preroll_default_is_used() {
-    let _ = preroll::DEFAULT_PREROLL;
 }

@@ -33,11 +33,11 @@ fn exclusive() -> MutexGuard<'static, ()> {
 
 fn engine() -> AudioEngine {
     AudioEngine::start(
-        &mut FakeSource {
+        Box::new(FakeSource {
             format: DeviceFormat::new(48_000, 2),
             samples: vec![0.25; 2_048],
             repeat: true,
-        },
+        }),
         Duration::from_millis(750),
     )
     .expect("the fake source always opens")

@@ -19,7 +19,7 @@ fn source() -> FakeSource {
 }
 
 fn engine() -> AudioEngine {
-    AudioEngine::start(&mut source(), Duration::from_millis(750))
+    AudioEngine::start(Box::new(source()), Duration::from_millis(750))
         .expect("the fake source always opens")
 }
 
@@ -67,11 +67,11 @@ fn a_recording_begins_with_audio_captured_before_the_keypress() {
 #[test]
 fn sinks_receive_the_device_format_not_an_assumed_one() {
     let mut engine = AudioEngine::start(
-        &mut FakeSource {
+        Box::new(FakeSource {
             format: DeviceFormat::new(44_100, 1),
             samples: vec![0.5; 512],
             repeat: true,
-        },
+        }),
         Duration::from_millis(750),
     )
     .unwrap();
@@ -122,11 +122,11 @@ fn a_discarded_recording_tells_its_sinks_so() {
 #[test]
 fn frames_arrive_in_order_and_only_while_recording() {
     let mut engine = AudioEngine::start(
-        &mut FakeSource {
+        Box::new(FakeSource {
             format: DeviceFormat::new(16_000, 1),
             samples: (0..256).map(|i| i as f32).collect(),
             repeat: true,
-        },
+        }),
         Duration::from_millis(10),
     )
     .unwrap();
@@ -181,4 +181,167 @@ fn shutdown_is_idempotent() {
     let mut engine = engine();
     engine.shutdown();
     engine.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// Pause and resume — §7.8, and the performers for the PTT machine's
+// CloseAudioStream / OpenAudioStream actions.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pausing_closes_the_stream_and_refuses_to_record() {
+    let mut engine = engine();
+    settle();
+    assert!(!engine.is_paused());
+
+    engine.pause().unwrap();
+    assert!(engine.is_paused());
+
+    // The PTT machine already refuses the hotkey while paused; the engine refuses
+    // independently, so a caller that bypasses the state machine cannot start a
+    // recording with no microphone open.
+    assert!(matches!(engine.begin(vec![]), Err(EngineError::Paused)));
+
+    engine.resume().unwrap();
+    assert!(!engine.is_paused());
+    engine.begin(vec![]).unwrap();
+    engine.end(Outcome::Process).unwrap();
+}
+
+#[test]
+fn pausing_mid_recording_discards_it() {
+    let mut engine = engine();
+    settle();
+
+    let probe = SinkProbe::new();
+    engine.begin(vec![probe.sink()]).unwrap();
+    settle();
+    engine.pause().unwrap();
+    settle();
+
+    // Never half-processed: the audio stops mid-utterance, and injecting a truncated
+    // sentence is worse than injecting nothing.
+    assert_eq!(probe.log().outcome, Some(Outcome::Discard));
+    assert!(!engine.is_recording());
+}
+
+#[test]
+fn resuming_cannot_splice_in_audio_from_before_the_pause() {
+    // The privacy point behind §7.8: while paused the user believes nothing is being
+    // recorded, so no sample captured before the pause may reach a later dictation.
+    //
+    // Asserted on content rather than on sample count, because the reopened device starts
+    // producing immediately and a count-based assertion would race it.
+    #[derive(Debug)]
+    struct MarkedSource {
+        opens: usize,
+    }
+
+    const BEFORE_PAUSE: f32 = 1.0;
+    const AFTER_RESUME: f32 = -1.0;
+
+    impl capture_core::audio::CaptureSource for MarkedSource {
+        fn open(
+            &mut self,
+            producer: capture_core::audio::ring::Producer,
+        ) -> Result<capture_core::audio::OpenStream, EngineError> {
+            self.opens += 1;
+            let value = if self.opens == 1 { BEFORE_PAUSE } else { AFTER_RESUME };
+            let mut inner = FakeSource {
+                format: DeviceFormat::new(16_000, 1),
+                samples: vec![value; 512],
+                repeat: true,
+            };
+            capture_core::audio::CaptureSource::open(&mut inner, producer)
+        }
+    }
+
+    let mut engine =
+        AudioEngine::start(Box::new(MarkedSource { opens: 0 }), Duration::from_millis(750))
+            .unwrap();
+    settle(); // pre-roll fills with BEFORE_PAUSE audio
+
+    engine.pause().unwrap();
+    settle();
+    engine.resume().unwrap();
+    settle();
+
+    let probe = SinkProbe::new();
+    engine.begin(vec![probe.sink()]).unwrap();
+    settle();
+    engine.end(Outcome::Process).unwrap();
+
+    let frames = probe.log().frames;
+    assert!(!frames.is_empty(), "the resumed device must actually be capturing");
+    assert!(
+        frames.iter().all(|s| *s == AFTER_RESUME),
+        "audio captured before the pause must have been dropped, not carried across it"
+    );
+}
+
+#[test]
+fn resuming_resizes_the_preroll_when_the_device_changed() {
+    // The default input may have been switched while paused. Sizing the pre-roll from the
+    // stale format is how it silently ends up too short (§5.2).
+    #[derive(Debug)]
+    struct SwitchingSource {
+        opens: usize,
+    }
+
+    impl capture_core::audio::CaptureSource for SwitchingSource {
+        fn open(
+            &mut self,
+            producer: capture_core::audio::ring::Producer,
+        ) -> Result<capture_core::audio::OpenStream, EngineError> {
+            self.opens += 1;
+            let format = if self.opens == 1 {
+                DeviceFormat::new(16_000, 1)
+            } else {
+                DeviceFormat::new(48_000, 2)
+            };
+            let mut inner = FakeSource { format, samples: vec![0.1; 512], repeat: true };
+            capture_core::audio::CaptureSource::open(&mut inner, producer)
+        }
+    }
+
+    let mut engine =
+        AudioEngine::start(Box::new(SwitchingSource { opens: 0 }), Duration::from_millis(750))
+            .unwrap();
+    assert_eq!(engine.format(), DeviceFormat::new(16_000, 1));
+
+    engine.pause().unwrap();
+    engine.resume().unwrap();
+    assert_eq!(engine.format(), DeviceFormat::new(48_000, 2));
+
+    settle();
+    let probe = SinkProbe::new();
+    engine.begin(vec![probe.sink()]).unwrap();
+    engine.end(Outcome::Process).unwrap();
+    assert_eq!(
+        probe.log().format,
+        Some(DeviceFormat::new(48_000, 2)),
+        "sinks must be told the format the device actually reopened with"
+    );
+}
+
+#[test]
+fn pause_and_resume_are_idempotent() {
+    let mut engine = engine();
+    engine.pause().unwrap();
+    engine.pause().unwrap();
+    assert!(engine.is_paused());
+    engine.resume().unwrap();
+    engine.resume().unwrap();
+    assert!(!engine.is_paused());
+}
+
+#[test]
+fn the_level_meter_reads_zero_while_paused() {
+    let mut engine = engine();
+    settle();
+    assert!(engine.level() > 0.0, "the fake device produces a non-silent signal");
+
+    engine.pause().unwrap();
+    settle();
+    assert_eq!(engine.level(), 0.0, "a paused microphone must not show input");
 }

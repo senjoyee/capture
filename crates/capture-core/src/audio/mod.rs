@@ -68,6 +68,8 @@ pub trait StreamHandle: Send + std::fmt::Debug {}
 /// A trait so that Phase 0's tests drive a deterministic fake and never open a real
 /// device: the leak and ordering tests must not depend on there being a microphone, and
 /// cpal must not appear anywhere in the Phase 0 test path.
-pub trait CaptureSource {
+/// `Send` because the engine may be moved between threads; `Debug` so the engine that
+/// owns it can derive it.
+pub trait CaptureSource: Send + std::fmt::Debug {
     fn open(&mut self, producer: ring::Producer) -> Result<OpenStream, EngineError>;
 }
