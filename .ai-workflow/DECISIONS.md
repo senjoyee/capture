@@ -880,3 +880,66 @@ Carried into Phase 3, unchanged from Phase 1's exit note:
 
 Applies To:
 - `PRODUCT.md` §2 (G1), §10 Phase 2; §9.1 and Phase 4 for the accuracy observation
+
+---
+
+### 2026-07-29 - Phase 3 begins: native overlay, WIC render target, per-state click-through
+
+Decision: `capture-overlay` is a new crate. It renders `OverlayState::Recording` — level meter,
+elapsed time, lock indicator, "Esc to cancel" — as a `WS_EX_LAYERED` popup window, drawn with
+Direct2D onto a WIC bitmap and pushed via `UpdateLayeredWindow`. It has its own thread, its own
+message loop, and its own shutdown path (invariant 3), matching `hotkey`'s shape.
+
+Three choices worth recording because they were not forced by §8.1 and each has a wrong answer
+that compiles and looks right on a single monitor at 100% scaling:
+
+**Render via a WIC bitmap render target, not `ID2D1DCRenderTarget::BindDC`.** BindDC is the
+obvious route — draw Direct2D straight onto a GDI DC, no copy. Rejected: its alpha handling once
+the result reaches `UpdateLayeredWindow` is genuinely awkward, and the failure mode is a pill with
+a black box around it, which reads as a compositing bug and sends debugging in the wrong
+direction. The WIC path states every stage's pixel format explicitly (32bpp PBGRA throughout) and
+costs one ~100 KB copy per frame at 33 Hz, which is nothing against this workload.
+
+**The monitor is chosen from the foreground window with `MONITOR_DEFAULTTONEAREST`, not
+`MONITOR_DEFAULTTOPRIMARY`.** Whispr's `overlay_win.rs:45` used the primary-monitor default,
+which parks the overlay on display 1 regardless of which screen the user is actually looking at —
+invisible on a single-monitor laptop, wrong on every multi-monitor desk. §9.6 is where this gets
+exercised for real; the fix is one enum variant and is taken now rather than discovered then.
+
+**Click-through is a property of the state, not a fixed window style.** §8.1 says the overlay is
+click-through, and Whispr's implementation, and every state built so far, agrees. But `Preview`
+(§5.4: accept/discard/edit) and `Blocked` (paste-anyway) both need clicks, and `WS_EX_TRANSPARENT`
+is a window-level style. Deciding this now — `OverlayState::click_through()`, toggled in
+`window::apply` — costs one method. Discovering it after building those two states as
+permanently click-through would cost a window rewrite, which is exactly the kind of decision
+`PRODUCT.md` §7.2 already flagged as a real cost of this crate rather than a free one.
+
+**DPI awareness is process-wide and is set in `main`, before the hotkey hook creates its own
+window** — not inside the overlay's own init. Getting this backwards produces a correctly-scaled
+overlay and a silently wrong everything-else, because the first window created fixes the process's
+awareness for good. A manifest is the more robust mechanism for a shipped binary (Phase 7); an
+`example` target has no manifest, so `capture_overlay::set_process_dpi_aware()` is what exists.
+
+**What is deliberately not built**, and why each is absence rather than a stub:
+- `Transcribing`'s rolling partial transcript needs streaming STT (§5.1), which no deployment on
+  the configured Azure resource offers (see the G1 revision entries above). The harness hides the
+  overlay at key-up rather than showing a state that would report nothing.
+- `Preview` and `Blocked` need the click-through decision above to already exist, which it now
+  does, but still need their own controls built.
+- `Refining` belongs to Phase 4, which has no transform pass yet.
+
+`OverlayState` lives in `capture-overlay`, not `capture-core`, despite both front ends eventually
+consuming it — see that module's own docs for the invariant-15 reasoning. The core's outputs
+(`ptt::Action`, `Injection`, `SttError`, `metrics::Timeline`) are what happens; mapping them onto
+§8.1's display rows is this crate's job, not the core's.
+
+One core change fell out of wiring this up: `ptt::Action` gained a `Locked` variant, emitted on
+the `PendingLock -> Locked` transition. It was a real gap, not overlay-specific — the state
+machine could latch into `Locked` with nothing outside it able to observe that the key no longer
+needed to be held. Purely informational (capture is already running), asserted so in the property
+test: `Action::Locked` may only fire while a capture is active.
+
+Applies To:
+- `capture-overlay` (new crate); `PRODUCT.md` §7.2, §8.1, §9.6
+- `capture-core::ptt::Action::Locked`
+- `CLAUDE.md`'s Structure section

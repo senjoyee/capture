@@ -75,6 +75,15 @@ pub enum Action {
     /// Arm a timer for [`DOUBLE_TAP_WINDOW`], to fire [`Event::TapTimerFired`] with this
     /// token.
     ArmTapTimer(Generation),
+    /// Recording has latched on: the double-tap completed and the user's hands are free.
+    ///
+    /// Purely informational — capture is already running, so nothing about the audio
+    /// changes. It exists because §8.1's Locked row is a distinct thing to display, and
+    /// without this the transition into [`State::Locked`] was invisible outside the state
+    /// machine: a consumer could see that recording had started and that it had stopped,
+    /// but not that the key no longer had to be held. Found while wiring the Phase 3
+    /// overlay, which needed exactly this and could not get it.
+    Locked,
     /// Close the microphone stream entirely (pause).
     CloseAudioStream,
     /// Reopen the microphone stream and resume filling the pre-roll buffer.
@@ -265,7 +274,7 @@ impl Ptt {
                 // armed timer so it cannot later finalise this recording.
                 self.bump();
                 self.state = S::Locked;
-                Actions::none()
+                Actions::one(Action::Locked)
             }
             (S::PendingLock, E::TapTimerFired(g)) => {
                 if g != self.generation {

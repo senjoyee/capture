@@ -88,7 +88,11 @@ fn a_second_tap_inside_the_window_locks_recording_on() {
     let stale = armed_generation(&a);
 
     let a = ptt.handle(Event::KeyDown, at(200));
-    assert!(a.is_empty(), "locking starts no new capture; the first one continues");
+    assert!(
+        !a.contains(Action::StartCapture),
+        "locking starts no new capture; the first one continues"
+    );
+    assert!(a.contains(Action::Locked), "the transition into Locked must be observable");
     assert_eq!(ptt.state(), State::Locked);
 
     // The timer armed by the first tap now fires. If it were honoured it would end a
@@ -327,6 +331,16 @@ fn capture_start_and_end_always_alternate() {
                             "seed {seed} step {step}: ended a capture that never started"
                         );
                         capturing = false;
+                    }
+                    Action::Locked => {
+                        // Latching is a change of how the recording is held open, never a
+                        // way to start one. If this ever fires outside a capture, the
+                        // overlay would show a locked recording that is not recording.
+                        assert!(
+                            capturing,
+                            "seed {seed} step {step}: latched a recording that was not \
+                             running"
+                        );
                     }
                     Action::ArmTapTimer(g) => latest = Some(g),
                     Action::CloseAudioStream | Action::OpenAudioStream => {}

@@ -12,11 +12,10 @@ invariant turns out to be wrong, change it deliberately and record why in
 
 ## Structure
 
-Phases 0 and 1. Phases are `PRODUCT.md` §10.
+Phases 0 through 3 (overlay in progress). Phases are `PRODUCT.md` §10.
 
 ```
-Cargo.toml                      workspace; capture-overlay and capture-settings join at
-                                phases 3 and 6
+Cargo.toml                      workspace; capture-settings joins at phase 6
 crates/capture-core/            the headless core — invariant 15, no UI dependency
   src/time.rs                   Millis + Clock. The state machine takes Millis so property
                                 tests synthesise timelines without sleeping.
@@ -42,10 +41,21 @@ crates/capture-core/            the headless core — invariant 15, no UI depend
                                 always re-verifies. Clipboard is the default method.
   src/stt/models.rs             THE config table (invariant 7). Nothing else names a model.
   src/stt/                      Transcriber trait + Azure and OpenAI implementations.
-  examples/dictate.rs           Phase 1's deliverable: hold, speak, text appears.
   tests/ptt.rs                  transitions, the double-tap race, property tests.
   tests/audio_engine.rs         pre-roll inclusion, sink independence, ordering.
   tests/leaks.rs                the §4.4 guard. Own binary: it counts process threads.
+crates/capture-overlay/         native Win32 layered window (§8.1, invariant 16). No webview.
+  src/window.rs                 the window, its own thread + message loop, WM_DPICHANGED.
+                                Monitor chosen from the foreground window, not the primary
+                                (Whispr's overlay_win.rs bug) — see module docs.
+  src/render.rs                 Direct2D onto a WIC bitmap, copied into a DIB for
+                                UpdateLayeredWindow. Not ID2D1DCRenderTarget — see module
+                                docs for why BindDC's alpha handling was rejected.
+  src/state.rs                  OverlayState: a *display* taxonomy, deliberately not in
+                                capture-core (invariant 15) — see module docs. click_through()
+                                is per-state because Preview/Blocked will need clicks.
+  examples/dictate.rs           the end-to-end harness, moved here from capture-core when
+                                showing the overlay meant depending on this crate.
 ```
 
 Where the next things go: `transform` (phase 4), `queue` (phase 5), `store` (phase 6) — all

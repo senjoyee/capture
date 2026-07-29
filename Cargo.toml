@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/capture-core"]
+members = ["crates/capture-core", "crates/capture-overlay"]
 
 # capture-overlay (Phase 3) and capture-settings (Phase 6) join this list when
 # they exist. capture-core must remain buildable and testable without either.

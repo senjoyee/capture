@@ -1,28 +1,35 @@
-//! Phase 1's deliverable: hold a key, speak, and text appears in the window you were in.
+//! The end-to-end harness: hold a key, speak, and text appears in the window you were in.
 //!
-//! Console-only feedback, per §10's Phase 1 description. It exists to demonstrate the
-//! exit criterion, which is **G2, not G1**: speech reaches the right window, or it does
-//! not land at all.
+//! Phase 1's deliverable, which each phase since has extended. It demonstrated G2 (speech
+//! reaches the right window or does not land at all), then produced the measurement behind
+//! §2's latency revision of 2026-07-29, and now drives the Phase 3 overlay.
 //!
-//! Phase 2 has since made it the latency harness too, and it is what produced the
-//! measurement behind §2's revision of 2026-07-29. Capture, resample and inject are all
-//! off the critical path; transcription is not, because it cannot start until you stop
-//! speaking. That is Whispr's structural problem (§4.1) and what §5.1's streaming would
-//! fix if a realtime deployment existed.
+//! ## Why this lives in `capture-overlay` and not in `capture-core`
 //!
-//! Run it in **release**. A debug build's resampling and encoding are an order of
-//! magnitude slower than shipped code, so debug latency figures do not describe anything
-//! a user would experience:
+//! It was in `capture-core/examples` until Phase 3. Showing the overlay means depending on
+//! this crate, and `capture-core` depending on a UI crate is exactly what invariant 15
+//! forbids — so the harness moved to the consumer rather than the dependency being
+//! inverted. It was moved rather than copied: two harnesses would drift, and drift is the
+//! failure mode `CLAUDE.md` opens by warning about.
+//!
+//! `capture-core` keeps its own smaller examples (`mic_check`, `stt_check`, `keyprobe`),
+//! which is what still demonstrates that the core is usable with no UI present.
+//!
+//! ## Running it
+//!
+//! In **release**. A debug build's resampling and encoding are an order of magnitude
+//! slower than shipped code, so debug latency figures describe nothing a user would
+//! experience:
 //!
 //! ```text
-//! cargo run --release -p capture-core --example dictate
+//! cargo run --release -p capture-overlay --example dictate
 //! ```
 //!
-//! An optional argument names an audio deployment from [`capture_core::stt::models`],
-//! so the ones on the resource can be compared without a rebuild:
+//! An optional argument names an audio deployment from `capture_core::stt::models`, so the
+//! ones on the resource can be compared without a rebuild:
 //!
 //! ```text
-//! cargo run --release -p capture-core --example dictate -- whisper
+//! cargo run --release -p capture-overlay --example dictate -- whisper
 //! ```
 
 use std::sync::mpsc::RecvTimeoutError;
@@ -35,8 +42,21 @@ use capture_core::metrics::{Latencies, Stage, Timeline};
 use capture_core::ptt::Action;
 use capture_core::stt::{AzureTranscriber, Transcriber};
 use capture_core::target::TargetIdentity;
+use capture_overlay::{Overlay, OverlayState};
+
+/// How long the harness waits for a hotkey action before looping.
+///
+/// Short, because the loop is also what feeds the overlay's level meter. At 250 ms the
+/// meter updated four times a second and looked broken; the window redraws itself at
+/// ~33 Hz and wants fresh numbers at about that rate.
+const POLL: Duration = Duration::from_millis(25);
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Before any window exists, including the hotkey hook's. DPI awareness is a
+    // process-wide property fixed by the first thing that depends on it, so doing this
+    // later would leave the overlay correctly scaled and everything else silently wrong.
+    capture_overlay::set_process_dpi_aware();
+
     // An optional deployment name, so the two audio deployments on the resource can be
     // compared without a rebuild. The name is resolved against the config table rather
     // than passed through, so an unknown one fails here instead of as a 404 per dictation.
@@ -57,11 +77,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut engine = AudioEngine::start(Box::new(DefaultInputDevice::new()), DEFAULT_PREROLL)?;
     let format = engine.format();
     let (_hook, actions) = HotkeyHook::install(binding)?;
+    let overlay = Overlay::spawn()?;
 
-    println!("Capture — Phase 1 harness");
+    println!("Capture — Phase 3 harness");
     println!("  device      {} Hz, {} channels", format.sample_rate, format.channels);
     println!("  transcriber Azure deployment `{}`", transcriber.name());
     println!("  hold        {binding}   (double-tap to lock, Esc while held to cancel)");
+    println!("  overlay     bottom-centre of the focused monitor, while recording");
     println!("  quit        Ctrl+C\n");
     println!("Click into the window you want text to land in, then hold the key and speak.");
 
@@ -82,9 +104,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut last_finished: Option<Instant> = None;
 
     loop {
-        let action = match actions.recv_timeout(Duration::from_millis(250)) {
+        let action = match actions.recv_timeout(POLL) {
             Ok(a) => a,
-            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Timeout) => {
+                // The timeout is the level meter's heartbeat. The overlay redraws on its
+                // own timer and reads whatever the latest value is, so a missed tick shows
+                // a slightly stale level rather than stalling anything.
+                if engine.is_recording() {
+                    overlay.set_level(engine.level());
+                }
+                continue;
+            }
             Err(RecvTimeoutError::Disconnected) => break,
         };
 
@@ -104,13 +134,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let a = MonoAudio::new();
                 engine.begin(vec![a.sink()])?;
                 audio = Some(a);
-                started = Some(Instant::now());
+                let now = Instant::now();
+                started = Some(now);
+                // The overlay is told when recording began rather than starting its own
+                // clock, so the elapsed counter matches the audio and not the moment a
+                // message happened to be delivered.
+                overlay.show(OverlayState::Recording { since: now, locked: false });
+            }
+
+            Action::Locked => {
+                // The double-tap latched recording on; the key no longer has to be held.
+                // Purely a display change — capture is already running — so `since` is
+                // carried over rather than reset, and the elapsed counter does not jump.
+                let since = started.unwrap_or_else(Instant::now);
+                overlay.show(OverlayState::Recording { since, locked: true });
+                println!("  (locked — hands free; press the key again or Esc to stop)");
             }
 
             Action::Discard => {
                 engine.end(Outcome::Discard).ok();
                 audio = None;
                 target = None;
+                overlay.hide();
                 println!("✗ cancelled — nothing injected");
             }
 
@@ -118,6 +163,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // G1's clock starts at key release, not at the start of speaking: time
                 // spent talking is the user's, not Capture's.
                 let mut timeline = Timeline::start();
+                // Hidden the moment the key comes up. §8.1 has a Transcribing row that
+                // would take over here, showing a rolling partial transcript — it needs
+                // streaming, which no deployment on this resource offers, so the honest
+                // behaviour for now is to get out of the way rather than to show a
+                // spinner that reports nothing.
+                overlay.hide();
                 let finished = engine.end(Outcome::Process)?;
                 timeline.mark(Stage::Capture);
                 let spoke_for = started.take().map(|s| s.elapsed()).unwrap_or_default();
@@ -226,7 +277,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         );
                         latencies.record(&timeline);
                         println!("  {}", timeline.summary());
-                        if latencies.count() % 5 == 0 {
+                        if latencies.count().is_multiple_of(5) {
                             print!(
                                 "
 {}",

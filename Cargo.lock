@@ -81,6 +81,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "capture-overlay"
+version = "0.0.0"
+dependencies = [
+ "capture-core",
+ "thiserror 2.0.19",
+ "windows",
+ "windows-numerics",
+]
+
+[[package]]
 name = "cc"
 version = "1.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
