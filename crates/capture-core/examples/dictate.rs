@@ -154,12 +154,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     target = None;
                     continue;
                 }
+                // Attempts above 1 mean a request failed and was silently recovered, at a
+                // cost of the failed attempt plus at least 200 ms of backoff. Invisible in
+                // the transcript and invisible in the error log, because it succeeded —
+                // which is how it hid a second of latency until now.
+                let retried = match transcriber.last_attempts() {
+                    0 | 1 => String::new(),
+                    n => format!(", {n} attempts"),
+                };
                 match gap {
                     Some(g) => println!(
-                        "  transcript ({stt_ms} ms, {:.0}s since the last one): {text}",
+                        "  transcript ({stt_ms} ms{retried}, {:.0}s since the last one): {text}",
                         g.as_secs_f64()
                     ),
-                    None => println!("  transcript ({stt_ms} ms, first of this run): {text}"),
+                    None => {
+                        println!("  transcript ({stt_ms} ms{retried}, first of this run): {text}")
+                    }
                 }
 
                 let Some(t) = target.take() else {

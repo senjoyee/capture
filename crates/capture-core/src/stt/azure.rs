@@ -15,6 +15,8 @@
 //! The multipart body and the response shape are identical, so both providers share
 //! [`super::wire`].
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use super::models::{AZURE_API_VERSION, AZURE_ENDPOINT, AZURE_KEY_ENV, AzureDeployment};
@@ -41,6 +43,8 @@ pub struct AzureTranscriber {
     /// Built once, so the connection pool survives between dictations rather than a proxy
     /// tunnel and TLS handshake being paid on every one. See [`wire::agent`].
     agent: ureq::Agent,
+    /// Attempts the most recent transcription needed. See [`AzureTranscriber::last_attempts`].
+    attempts: Arc<AtomicU32>,
 }
 
 impl AzureTranscriber {
@@ -58,12 +62,24 @@ impl AzureTranscriber {
             api_version: AZURE_API_VERSION.to_owned(),
             deployment,
             agent: wire::agent(TIMEOUT),
+            attempts: Arc::new(AtomicU32::new(0)),
         })
     }
 
     #[must_use]
     pub fn deployment(&self) -> AzureDeployment {
         self.deployment
+    }
+
+    /// How many attempts the most recent [`Transcriber::transcribe`] call needed.
+    ///
+    /// 1 means it worked first time. Anything higher means a request failed and was
+    /// retried, which costs the failed attempt plus at least 200 ms of backoff — invisible
+    /// in the transcript and invisible in the error log, because it succeeded. §8.2 wants
+    /// this in diagnostics for exactly that reason.
+    #[must_use]
+    pub fn last_attempts(&self) -> u32 {
+        self.attempts.load(Ordering::Relaxed)
     }
 
     fn url(&self) -> String {
@@ -91,7 +107,7 @@ impl Transcriber for AzureTranscriber {
         // Azure takes the model from the URL path, so the body carries no `model` field.
         let body = wire::multipart_body_no_model(&boundary, &audio);
 
-        wire::with_retry(|| {
+        wire::with_retry(&self.attempts, || {
         let response = self
             .agent
             .post(self.url())
@@ -133,6 +149,7 @@ mod tests {
             api_version: "2024-06-01".into(),
             deployment: AzureDeployment { name: "whisper", label: "Whisper" },
             agent: wire::agent(TIMEOUT),
+            attempts: Arc::new(AtomicU32::new(0)),
         }
     }
 

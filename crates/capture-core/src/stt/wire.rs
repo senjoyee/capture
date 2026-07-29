@@ -4,6 +4,8 @@
 //! multipart body and the response shape are the same. Keeping that in one place means a
 //! fix to either applies to both.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use super::SttError;
 
 /// Build the HTTP agent used by every cloud provider.
@@ -42,9 +44,25 @@ pub(super) fn agent(timeout: std::time::Duration) -> ureq::Agent {
         ureq::config::Config::builder()
             .timeout_global(Some(timeout))
             .proxy(ureq::Proxy::try_from_env())
+            .max_idle_age(POOL_IDLE)
             .build(),
     )
 }
+
+/// How long a pooled connection stays reusable.
+///
+/// ureq's default is 15 seconds, which is shorter than the gap between two dictations in
+/// ordinary use. Measured on this machine: a dictation 3–4 seconds after the previous one
+/// transcribed in ~560 ms, one 128 seconds later took 732 ms — the difference being a
+/// fresh proxy tunnel and TLS handshake, because the pooled connection had already been
+/// discarded.
+///
+/// 60 seconds rather than something longer: a connection the server or proxy has already
+/// closed is *worse* than no pooled connection, because reusing it costs a reset plus the
+/// retry backoff before a new one is opened. [`super::AzureTranscriber::last_attempts`] is
+/// the instrument that would show that happening — if attempts climb above 1 on dictations
+/// spaced under a minute apart, this is too long.
+const POOL_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Attempts per transcription, including the first.
 const ATTEMPTS: usize = 4;
@@ -63,7 +81,8 @@ fn worth_retrying(e: &SttError) -> bool {
     }
 }
 
-/// Run `attempt` until it succeeds or the retries run out.
+/// Run `attempt` until it succeeds or the retries run out, recording how many tries it
+/// took into `used`.
 ///
 /// This exists because of measured behaviour, not caution. Against this machine's
 /// corporate proxy, identical requests succeed roughly two times in five and otherwise
@@ -73,13 +92,24 @@ fn worth_retrying(e: &SttError) -> bool {
 ///
 /// The backoff also covers 429, which this resource returns readily: three quick
 /// dictations in a row are enough to trigger it.
+///
+/// ## Why the attempt count is reported rather than kept internal
+///
+/// Retrying is invisible from the outside: a dictation that failed once and succeeded on
+/// the second try looks identical to one that worked immediately, except that it took
+/// several hundred milliseconds longer. That made this the natural place for a latency
+/// problem to hide, and it did — see [`agent`] on building one per request. A silent
+/// recovery mechanism with no counter is a mechanism that stops anyone noticing the fault
+/// it is recovering from.
 pub(super) fn with_retry<T>(
+    used: &AtomicU32,
     mut attempt: impl FnMut() -> Result<T, SttError>,
 ) -> Result<T, SttError> {
     let mut delay = std::time::Duration::from_millis(200);
     let mut last = None;
 
     for i in 0..ATTEMPTS {
+        used.store(i as u32 + 1, Ordering::Relaxed);
         match attempt() {
             Ok(v) => return Ok(v),
             Err(e) if worth_retrying(&e) && i + 1 < ATTEMPTS => {
@@ -249,7 +279,8 @@ mod retry_tests {
     #[test]
     fn a_transient_failure_is_retried_and_can_succeed() {
         let calls = Cell::new(0);
-        let out = with_retry(|| {
+        let used = AtomicU32::new(0);
+        let out = with_retry(&used, || {
             calls.set(calls.get() + 1);
             if calls.get() < 3 {
                 Err(SttError::Network("reset".into()))
@@ -259,13 +290,15 @@ mod retry_tests {
         });
         assert_eq!(out.unwrap(), "transcript");
         assert_eq!(calls.get(), 3);
+        assert_eq!(used.load(Ordering::Relaxed), 3, "the recovery must be visible afterwards");
     }
 
     #[test]
     fn a_bad_key_is_not_retried() {
         // Retrying a 401 only delays the error the user needs to see.
         let calls = Cell::new(0);
-        let out: Result<(), _> = with_retry(|| {
+        let used = AtomicU32::new(0);
+        let out: Result<(), _> = with_retry(&used, || {
             calls.set(calls.get() + 1);
             Err(SttError::Provider { status: 401, message: "unauthorised".into() })
         });
@@ -276,7 +309,8 @@ mod retry_tests {
     #[test]
     fn rate_limiting_is_retried() {
         let calls = Cell::new(0);
-        let out = with_retry(|| {
+        let used = AtomicU32::new(0);
+        let out = with_retry(&used, || {
             calls.set(calls.get() + 1);
             if calls.get() < 2 {
                 Err(SttError::Provider { status: 429, message: "slow down".into() })
@@ -289,9 +323,19 @@ mod retry_tests {
     }
 
     #[test]
+    fn a_first_time_success_reports_one_attempt() {
+        // The reading that matters in practice: 1 is the healthy value, and anything above
+        // it is several hundred milliseconds of hidden latency.
+        let used = AtomicU32::new(0);
+        assert!(with_retry(&used, || Ok::<_, SttError>(())).is_ok());
+        assert_eq!(used.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
     fn retries_are_bounded_and_report_the_last_failure() {
         let calls = Cell::new(0);
-        let out: Result<(), _> = with_retry(|| {
+        let used = AtomicU32::new(0);
+        let out: Result<(), _> = with_retry(&used, || {
             calls.set(calls.get() + 1);
             Err(SttError::Network("still down".into()))
         });

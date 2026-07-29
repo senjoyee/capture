@@ -627,3 +627,97 @@ express the failure is not evidence.
 Applies To:
 - `capture-core::audio::{resample, preroll, engine}`
 - The standing rule "tests come with the logic": inputs have to be able to fail
+
+---
+
+### 2026-07-29 - The HTTP agent is built once per transcriber, and the pool is kept warm for 60s
+
+Decision: `AzureTranscriber` and `OpenAiTranscriber` each hold a `ureq::Agent` built in
+`from_env`, rather than constructing one inside the request path. `wire::agent` sets
+`max_idle_age` to 60 seconds, against ureq's default of 15.
+
+Reason, measured rather than reasoned. Before the change, transcription was flat against audio
+length — 1752 ms for 3.2 s of audio and 1827 ms for 38.9 s, so twelve times the payload for 75 ms
+more. A cost that does not scale with the work is not the work. An `Agent` owns the connection
+pool, so building one per request meant a new TCP connection, a fresh `CONNECT` tunnel through
+the corporate proxy, and a full TLS handshake before any audio moved.
+
+After the change, four dictations in one session:
+
+| # | gap since previous | transcribe |
+|---|--------------------|-----------|
+| 1 | first of run       | 774 ms    |
+| 2 | 3 s                | 542 ms    |
+| 3 | 4 s                | 583 ms    |
+| 4 | 128 s              | 732 ms    |
+
+Two things fall out. Reuse is worth roughly 190 ms — the cold/warm delta. And ureq's 15-second
+`max_idle_age` is shorter than the gap between two dictations in ordinary use, which is why #4
+was cold again; hence 60 seconds.
+
+Not 5 minutes: a connection the server or proxy has already closed is *worse* than none, because
+reusing it costs a reset plus 200 ms of retry backoff before a new one opens. `last_attempts()`
+is the instrument that would show that, and 60 s is a value it can falsify.
+
+**What this does not yet explain.** The cold/warm delta is ~190 ms, but the change removed
+roughly a second. The leading hypothesis is that per-request agents were *causing* the connection
+resets this file already documents ("identical requests succeed roughly two times in five and
+otherwise fail with a bare connection reset — while curl through the same proxy succeeds every
+time"; curl reuses connections, that code did not). Each reset costs a failed attempt plus at
+least 200 ms of backoff, and `with_retry` recovered silently. That is inference, not measurement,
+which is why `last_attempts()` now exists and why this paragraph says hypothesis.
+
+Alternatives considered:
+- **Keep-alive pings on a timer.** Rejected for now: it needs a long-lived thread with a
+  cancellation path (invariant 3), and `max_idle_age` is one line and testable first.
+- **Pre-warm the connection at recording start**, so the handshake happens while the user is
+  still speaking and therefore off G1's clock. This is the same principle that moved resampling
+  and it is probably right, but it needs the same worker thread, and it is premature until the
+  cheap changes are measured. Deferred deliberately, not forgotten.
+
+Applies To:
+- `capture-core::stt::{wire, azure, openai}`
+- `PRODUCT.md` §8.2's diagnostics; G1
+
+---
+
+### 2026-07-29 - Retry attempts are counted and surfaced
+
+Decision: `wire::with_retry` records how many attempts a call used, and each transcriber exposes
+it as `last_attempts()`. The harness prints it whenever it is above 1.
+
+Reason: a retried request that eventually succeeds is indistinguishable from one that worked
+first time, except that it took several hundred milliseconds longer. That made the retry path the
+natural hiding place for a latency fault, and it was — see the decision above. A silent recovery
+mechanism with no counter is a mechanism that stops anyone noticing the fault it is recovering
+from.
+
+Tradeoff: one atomic store per attempt, which is nothing, against a public method on both
+transcribers that exists purely for diagnostics. §8.2 wants exactly this in the diagnostics pane,
+so it is not carried solely for debugging.
+
+Applies To:
+- `capture-core::stt::{wire, azure, openai}`
+- `PRODUCT.md` §8.2
+
+---
+
+### 2026-07-29 - PASTE_SETTLE reduced from 120 ms to 60 ms
+
+Decision: the clipboard is restored 60 ms after the paste keystroke rather than 120 ms.
+
+Reason: 120 ms was a guess made when injection sat behind a 2.6-second transcription and nothing
+about it mattered. Once resampling moved off the latency path and the connection was pooled,
+injection was ~140 ms of a ~700 ms budget — the second largest cost in the pipeline, and almost
+all of it this constant. A responsive local application services `WM_PASTE` within a message-loop
+iteration; 60 ms is still an order of magnitude more than that.
+
+Tradeoff, and it is a real one: the failure mode is not slowness but wrong text. If a host takes
+longer than the settle, the paste picks up the restored clipboard instead of the dictation. Only
+Notepad has been tested and Notepad is the easy case, so this value is provisional until §9.4's
+application matrix exists. If a host needs longer, the answer is a per-app override (§8.2) rather
+than a larger global default every application pays for.
+
+Applies To:
+- `capture-core::inject::clipboard`
+- `PRODUCT.md` §7.6, §9.4; Phase 6's per-app rules

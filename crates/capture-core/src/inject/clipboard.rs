@@ -71,12 +71,23 @@ const CF_UNICODETEXT: u32 = 13;
 /// is a fixed delay or leaving the user's clipboard replaced indefinitely, and this picks
 /// the delay.
 ///
-/// 120 ms is chosen to be comfortably longer than a local application needs to service
-/// `WM_PASTE`, while being invisible next to transcription. A slow host — Electron over
-/// RDP — could in principle exceed it, and the failure mode there is that the paste picks
-/// up restored content instead. §9.4's testing is where that gets characterised, and a
-/// per-app override (§8.2) is the mechanism if it turns out to matter.
-const PASTE_SETTLE: Duration = Duration::from_millis(120);
+/// ## Why 60 ms
+///
+/// It was 120 ms, chosen by guess. Measurement made that expensive: once resampling moved
+/// off the latency path and the HTTP connection was pooled, injection was 140 ms of a
+/// ~700 ms budget — the second largest cost in the whole pipeline, and almost all of it
+/// this constant.
+///
+/// A responsive local application services `WM_PASTE` within a message-loop iteration,
+/// single-digit milliseconds. 60 ms is still an order of magnitude more than that.
+///
+/// **This value is provisional.** Only Notepad has been tested (§9.4's matrix is
+/// outstanding), and Notepad is the easy case. A slow host — Electron over RDP — could
+/// exceed it, and the failure mode is that the paste picks up the *restored* clipboard
+/// instead of the dictation, which is a wrong-text bug rather than a slow one. If §9.4
+/// turns up a host that needs longer, the answer is a per-app override (§8.2), not a
+/// larger global default that every application pays for.
+const PASTE_SETTLE: Duration = Duration::from_millis(60);
 
 /// How often to retry opening the clipboard when another process holds it.
 const POLL: Duration = Duration::from_millis(5);

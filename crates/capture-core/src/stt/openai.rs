@@ -38,6 +38,8 @@ pub struct OpenAiTranscriber {
     /// Built once, so the connection pool survives between dictations rather than a proxy
     /// tunnel and TLS handshake being paid on every one. See [`wire::agent`].
     agent: ureq::Agent,
+    /// Attempts the most recent transcription needed. See [`OpenAiTranscriber::last_attempts`].
+    attempts: std::sync::Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl OpenAiTranscriber {
@@ -49,12 +51,24 @@ impl OpenAiTranscriber {
 
     pub fn from_env_with_model(model: SttModel) -> Result<Self, SttError> {
         let api_key = super::key_from_env(OPENAI_KEY_ENV)?;
-        Ok(Self { api_key, model, agent: wire::agent(TIMEOUT) })
+        Ok(Self {
+            api_key,
+            model,
+            agent: wire::agent(TIMEOUT),
+            attempts: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        })
     }
 
     #[must_use]
     pub fn model(&self) -> SttModel {
         self.model
+    }
+
+    /// How many attempts the most recent [`Transcriber::transcribe`] call needed. See
+    /// [`super::AzureTranscriber::last_attempts`].
+    #[must_use]
+    pub fn last_attempts(&self) -> u32 {
+        self.attempts.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -78,7 +92,7 @@ impl Transcriber for OpenAiTranscriber {
         let boundary = wire::multipart_boundary();
         let body = wire::multipart_body(&boundary, self.model.id, &audio);
 
-        wire::with_retry(|| {
+        wire::with_retry(&self.attempts, || {
         let response = self
             .agent
             .post(OPENAI_TRANSCRIPTIONS_URL)
