@@ -122,9 +122,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     continue;
                 };
 
-                match inject(text, &t, Method::SendInputUnicode) {
-                    Ok(Injection::Inserted { chars, .. }) => {
+                // Clipboard rather than SendInput: synthesised typing corrupted a
+                // 92-character dictation into Notepad, dropping most characters and
+                // repeating one. §7.6 designates the clipboard as the fallback for hosts
+                // where typing fails, and one paste is a single operation regardless of
+                // length. It also touches the user's clipboard, which §7.6 requires be
+                // disclosed — the line printed below is Phase 1's version of that.
+                match inject(text, &t, Method::Clipboard) {
+                    Ok(Injection::Inserted { chars, method }) => {
                         println!("✓ inserted {chars} chars into {}", t.exe);
+                        if method.touches_clipboard() {
+                            println!(
+                                "  note: pasted via the clipboard, which was saved and                                  restored. A clipboard manager will have kept a copy."
+                            );
+                        }
                         println!(
                             "  spoke {:.1}s, waited {stt_ms} ms after release",
                             spoke_for.as_secs_f64()

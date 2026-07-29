@@ -39,6 +39,8 @@
 mod method;
 
 #[cfg(windows)]
+mod clipboard;
+#[cfg(windows)]
 mod sendinput;
 
 pub use method::Method;
@@ -112,6 +114,17 @@ pub fn inject(
             }
             // Charter invariant 17: fail loudly. A non-Windows stub that returned success
             // would report text delivered that was never synthesised.
+            #[cfg(not(windows))]
+            {
+                Err(InjectError::UnsupportedPlatform)
+            }
+        }
+        Method::Clipboard => {
+            #[cfg(windows)]
+            {
+                clipboard::paste(text)?;
+                Ok(Injection::Inserted { method, chars: text.chars().count() })
+            }
             #[cfg(not(windows))]
             {
                 Err(InjectError::UnsupportedPlatform)

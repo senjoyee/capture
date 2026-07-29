@@ -1,0 +1,261 @@
+//! Clipboard paste injection.
+//!
+//! §7.6's third method, and the fallback for hosts where synthesised typing fails. It is
+//! implemented because it was needed: `SendInput` delivered a 92-character dictation into
+//! Notepad as `This eeeeeeeeeeeerything`, dropping most characters and repeating one.
+//! Batching and pacing changed the shape of the corruption without fixing it.
+//!
+//! One paste is a single operation regardless of length, which is why it is reliable where
+//! a stream of 200 synthetic key events is not. It is also a single undo unit, which
+//! `SendInput` cannot guarantee (§5.3).
+//!
+//! ## The obligations §7.6 attaches to this method
+//!
+//! Whispr used the clipboard for everything and got all four of these wrong (§4.6). Each
+//! is implemented here:
+//!
+//! 1. **Save and restore *all* formats, not just text.** Whispr destroyed images and file
+//!    lists. This enumerates every format present and restores each one.
+//! 2. **Detect completion by polling `GetClipboardSequenceNumber`**, never a fixed sleep.
+//!    Whispr's fixed 350 ms was too short for Electron and RDP and needlessly long for
+//!    Notepad.
+//! 3. **Never block a runtime thread.** This runs on the caller's worker thread and every
+//!    wait has a bounded ceiling.
+//! 4. **Tell the user.** [`super::Injection::Inserted`] carries the method, so the overlay
+//!    can disclose that the clipboard was touched — any installed clipboard manager keeps
+//!    a permanent copy of everything pasted, which is invisible otherwise.
+//!
+//! ## What cannot be restored
+//!
+//! Formats rendered on demand by their owning application present as unreadable handles
+//! and cannot be copied. Those are lost, which is stated rather than hidden. The common
+//! cases — text, images, file lists — are preserved.
+
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{HANDLE, HGLOBAL};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, CountClipboardFormats, EmptyClipboard, EnumClipboardFormats,
+    GetClipboardData, GetClipboardSequenceNumber, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::Memory::{
+    GLOBAL_ALLOC_FLAGS, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
+    VIRTUAL_KEY, VK_CONTROL, VK_LSHIFT, VK_MENU, VK_RSHIFT, VK_V,
+};
+
+use super::InjectError;
+
+/// `GMEM_MOVEABLE`. Clipboard data must be allocated moveable.
+const GMEM_MOVEABLE: GLOBAL_ALLOC_FLAGS = GLOBAL_ALLOC_FLAGS(0x0002);
+
+/// `CF_UNICODETEXT`.
+const CF_UNICODETEXT: u32 = 13;
+
+/// Ceiling on waiting for the target application to consume the paste.
+///
+/// A ceiling, not a delay: the poll returns as soon as the sequence number moves.
+/// Generous because Electron apps and RDP sessions are genuinely slow, and the only cost
+/// of waiting is that the clipboard is restored a little later.
+const PASTE_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// How often to check whether the paste has landed.
+const POLL: Duration = Duration::from_millis(5);
+
+/// One saved clipboard entry.
+struct SavedFormat {
+    format: u32,
+    bytes: Vec<u8>,
+}
+
+/// Put `text` on the clipboard, send Ctrl+V, wait for it to land, and restore whatever was
+/// on the clipboard before.
+pub(super) fn paste(text: &str) -> Result<(), InjectError> {
+    let saved = with_clipboard(save_all)?;
+
+    with_clipboard(|| {
+        // SAFETY: the clipboard is open and owned by this thread.
+        unsafe { EmptyClipboard() }.map_err(err)?;
+        set_text(text)
+    })?;
+
+    // SAFETY: no preconditions; reads a monotonically increasing counter.
+    let before = unsafe { GetClipboardSequenceNumber() };
+
+    send_paste_keystroke()?;
+    wait_for_paste(before);
+
+    // Restore even if the paste appeared not to land. Leaving the user's clipboard
+    // replaced by their dictation is a worse failure than a missed paste.
+    let _ = with_clipboard(|| {
+        // SAFETY: the clipboard is open and owned by this thread.
+        unsafe { EmptyClipboard() }.map_err(err)?;
+        for entry in &saved {
+            restore(entry)?;
+        }
+        Ok(())
+    });
+
+    Ok(())
+}
+
+/// Run `f` with the clipboard open, closing it on every path.
+///
+/// The clipboard is a global lock and another process may hold it, so opening is retried
+/// briefly rather than failing on the first attempt.
+fn with_clipboard<T>(mut f: impl FnMut() -> Result<T, InjectError>) -> Result<T, InjectError> {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        // SAFETY: a null owner associates the clipboard with the current task.
+        if unsafe { OpenClipboard(None) }.is_ok() {
+            let out = f();
+            // SAFETY: the clipboard was successfully opened above.
+            let _ = unsafe { CloseClipboard() };
+            return out;
+        }
+        if Instant::now() >= deadline {
+            return Err(InjectError::Failed(
+                "another application is holding the clipboard".into(),
+            ));
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+/// Copy every format currently on the clipboard.
+fn save_all() -> Result<Vec<SavedFormat>, InjectError> {
+    // SAFETY: the clipboard is open.
+    let count = unsafe { CountClipboardFormats() };
+    let mut saved = Vec::with_capacity(count.max(0) as usize);
+
+    let mut format = 0u32;
+    loop {
+        // SAFETY: the clipboard is open; passing 0 starts the enumeration.
+        format = unsafe { EnumClipboardFormats(format) };
+        if format == 0 {
+            break;
+        }
+        // SAFETY: `format` came from the enumeration, so it is present.
+        let Ok(handle) = (unsafe { GetClipboardData(format) }) else {
+            continue; // rendered on demand; cannot be copied
+        };
+        if handle.is_invalid() {
+            continue;
+        }
+        if let Some(bytes) = read_global(handle) {
+            saved.push(SavedFormat { format, bytes });
+        }
+    }
+    Ok(saved)
+}
+
+/// Copy the bytes behind a global memory handle.
+fn read_global(handle: HANDLE) -> Option<Vec<u8>> {
+    let hglobal = HGLOBAL(handle.0);
+    // SAFETY: the handle came from GetClipboardData, which returns global memory.
+    let size = unsafe { GlobalSize(hglobal) };
+    if size == 0 {
+        return None;
+    }
+    // SAFETY: as above; unlocked below.
+    let ptr = unsafe { GlobalLock(hglobal) };
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `ptr` is valid for `size` bytes while the handle is locked.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, size) }.to_vec();
+    // SAFETY: matching unlock for the lock above.
+    let _ = unsafe { GlobalUnlock(hglobal) };
+    Some(bytes)
+}
+
+/// Allocate global memory holding `bytes` and hand it to the clipboard.
+fn put_global(format: u32, bytes: &[u8]) -> Result<(), InjectError> {
+    // SAFETY: allocating moveable memory of a non-zero size.
+    let hglobal = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) }.map_err(err)?;
+    // SAFETY: freshly allocated handle; unlocked below.
+    let ptr = unsafe { GlobalLock(hglobal) };
+    if ptr.is_null() {
+        return Err(InjectError::Failed("could not lock clipboard memory".into()));
+    }
+    // SAFETY: `ptr` is valid for the allocated length, which is `bytes.len()`.
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len()) };
+    // SAFETY: matching unlock.
+    let _ = unsafe { GlobalUnlock(hglobal) };
+
+    // SAFETY: the clipboard is open. Ownership of `hglobal` transfers to the system on
+    // success, so it must not be freed here.
+    unsafe { SetClipboardData(format, Some(HANDLE(hglobal.0))) }.map_err(err)?;
+    Ok(())
+}
+
+fn set_text(text: &str) -> Result<(), InjectError> {
+    let mut utf16: Vec<u16> = text.encode_utf16().collect();
+    utf16.push(0); // clipboard text is null-terminated
+    // SAFETY: reinterpreting a `u16` slice as bytes. The length is scaled accordingly and
+    // `u16` has no padding or invalid bit patterns.
+    let bytes: &[u8] =
+        unsafe { std::slice::from_raw_parts(utf16.as_ptr() as *const u8, utf16.len() * 2) };
+    put_global(CF_UNICODETEXT, bytes)
+}
+
+fn restore(entry: &SavedFormat) -> Result<(), InjectError> {
+    put_global(entry.format, &entry.bytes)
+}
+
+/// Send Ctrl+V, first releasing any modifier the user may still be holding.
+///
+/// This matters here specifically: the dictate binding is itself a Ctrl+Shift chord, so if
+/// the user has not let go, the paste becomes Ctrl+Shift+V — "paste without formatting" in
+/// some applications and something else entirely in others.
+fn send_paste_keystroke() -> Result<(), InjectError> {
+    let mut inputs = Vec::with_capacity(8);
+    for vk in [VK_LSHIFT, VK_RSHIFT, VK_MENU] {
+        inputs.push(key(vk, KEYEVENTF_KEYUP));
+    }
+    inputs.push(key(VK_CONTROL, KEYBD_EVENT_FLAGS(0)));
+    inputs.push(key(VK_V, KEYBD_EVENT_FLAGS(0)));
+    inputs.push(key(VK_V, KEYEVENTF_KEYUP));
+    inputs.push(key(VK_CONTROL, KEYEVENTF_KEYUP));
+
+    // SAFETY: valid INPUT slice and the documented size argument.
+    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    if sent as usize != inputs.len() {
+        return Err(InjectError::Failed(
+            "the paste keystroke was blocked; the target window is likely elevated".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn key(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 },
+        },
+    }
+}
+
+/// Wait until the clipboard sequence number moves, or the ceiling is reached.
+///
+/// §7.6 is explicit that this is the correct signal, rather than Whispr's fixed sleep.
+fn wait_for_paste(before: u32) {
+    let deadline = Instant::now() + PASTE_TIMEOUT;
+    while Instant::now() < deadline {
+        // SAFETY: no preconditions.
+        if unsafe { GetClipboardSequenceNumber() } != before {
+            // The number moves when the clipboard is touched; give the target a moment to
+            // finish reading before the contents are swapped back underneath it.
+            std::thread::sleep(Duration::from_millis(30));
+            return;
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+fn err(e: windows::core::Error) -> InjectError {
+    InjectError::Failed(e.to_string())
+}
