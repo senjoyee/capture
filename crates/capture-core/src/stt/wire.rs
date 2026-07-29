@@ -8,8 +8,21 @@ use super::SttError;
 
 /// Build the HTTP agent used by every cloud provider.
 ///
-/// Two settings here were both established empirically against a managed corporate
-/// machine, and both are easy to get wrong in the opposite direction:
+/// ## Build this once per transcriber, never per request
+///
+/// A `ureq::Agent` owns the connection pool. Constructing one inside the request path —
+/// which both providers did until 2026-07-29 — means every dictation opens a new TCP
+/// connection, tunnels a fresh `CONNECT` through the corporate proxy, and completes a full
+/// TLS handshake before a byte of audio moves. Several round trips, on every utterance,
+/// entirely inside G1's budget.
+///
+/// It is held in the transcriber instead. `Agent` is `Clone` and cheap to clone: the pool
+/// is shared, so a cloned transcriber reuses connections rather than starting its own pool.
+///
+/// ## Two settings established empirically
+///
+/// Both were measured against a managed corporate machine, and both are easy to get wrong
+/// in the opposite direction:
 ///
 /// **rustls, not native-tls.** The instinct on a machine behind a TLS-inspecting proxy is
 /// to switch to the OS trust store, since a private root that only exists in the Windows

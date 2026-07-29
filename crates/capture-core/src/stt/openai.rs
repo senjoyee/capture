@@ -35,6 +35,9 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 pub struct OpenAiTranscriber {
     api_key: String,
     model: SttModel,
+    /// Built once, so the connection pool survives between dictations rather than a proxy
+    /// tunnel and TLS handshake being paid on every one. See [`wire::agent`].
+    agent: ureq::Agent,
 }
 
 impl OpenAiTranscriber {
@@ -46,7 +49,7 @@ impl OpenAiTranscriber {
 
     pub fn from_env_with_model(model: SttModel) -> Result<Self, SttError> {
         let api_key = super::key_from_env(OPENAI_KEY_ENV)?;
-        Ok(Self { api_key, model })
+        Ok(Self { api_key, model, agent: wire::agent(TIMEOUT) })
     }
 
     #[must_use]
@@ -76,7 +79,8 @@ impl Transcriber for OpenAiTranscriber {
         let body = wire::multipart_body(&boundary, self.model.id, &audio);
 
         wire::with_retry(|| {
-        let response = wire::agent(TIMEOUT)
+        let response = self
+            .agent
             .post(OPENAI_TRANSCRIPTIONS_URL)
             .header("Authorization", &format!("Bearer {}", self.api_key))
             .header("Content-Type", &format!("multipart/form-data; boundary={boundary}"))

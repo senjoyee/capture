@@ -38,6 +38,9 @@ pub struct AzureTranscriber {
     endpoint: String,
     api_version: String,
     deployment: AzureDeployment,
+    /// Built once, so the connection pool survives between dictations rather than a proxy
+    /// tunnel and TLS handshake being paid on every one. See [`wire::agent`].
+    agent: ureq::Agent,
 }
 
 impl AzureTranscriber {
@@ -54,6 +57,7 @@ impl AzureTranscriber {
             endpoint: AZURE_ENDPOINT.to_owned(),
             api_version: AZURE_API_VERSION.to_owned(),
             deployment,
+            agent: wire::agent(TIMEOUT),
         })
     }
 
@@ -88,7 +92,8 @@ impl Transcriber for AzureTranscriber {
         let body = wire::multipart_body_no_model(&boundary, &audio);
 
         wire::with_retry(|| {
-        let response = wire::agent(TIMEOUT)
+        let response = self
+            .agent
             .post(self.url())
             .header("api-key", &self.api_key)
             .header("Content-Type", &format!("multipart/form-data; boundary={boundary}"))
@@ -127,6 +132,7 @@ mod tests {
             endpoint: "https://example.cognitiveservices.azure.com".into(),
             api_version: "2024-06-01".into(),
             deployment: AzureDeployment { name: "whisper", label: "Whisper" },
+            agent: wire::agent(TIMEOUT),
         }
     }
 

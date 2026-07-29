@@ -53,6 +53,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut audio: Option<MonoAudio> = None;
     let mut started: Option<Instant> = None;
     let mut latencies = Latencies::new();
+    // When the previous dictation finished. Printed alongside the transcription time
+    // because the HTTP connection pool has an idle timeout: whether a dictation reused a
+    // warm connection or paid for a new proxy tunnel and TLS handshake depends on this
+    // gap, and without it the two cases are indistinguishable in the output.
+    let mut last_finished: Option<Instant> = None;
 
     loop {
         let action = match actions.recv_timeout(Duration::from_millis(250)) {
@@ -141,6 +146,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 let stt_ms = t0.elapsed().as_millis();
                 timeline.mark(Stage::Transcribe);
+                let gap = last_finished.replace(Instant::now()).map(|t| t.elapsed());
 
                 let text = text.trim();
                 if text.is_empty() {
@@ -148,7 +154,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     target = None;
                     continue;
                 }
-                println!("  transcript ({stt_ms} ms): {text}");
+                match gap {
+                    Some(g) => println!(
+                        "  transcript ({stt_ms} ms, {:.0}s since the last one): {text}",
+                        g.as_secs_f64()
+                    ),
+                    None => println!("  transcript ({stt_ms} ms, first of this run): {text}"),
+                }
 
                 let Some(t) = target.take() else {
                     println!("✗ no bound target — refusing to inject");
