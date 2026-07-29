@@ -12,3 +12,17 @@ license = "UNLICENSED"
 
 [workspace.dependencies]
 thiserror = "2"
+
+# Capture is a latency-critical realtime audio application, and a debug build is not
+# representative of it. Measured on a 23-second dictation, the resampler took 457 ms
+# unoptimised — 63 FIR taps across a million frames, which release compiles to a fraction
+# of that. Any latency figure quoted from a debug build is meaningless.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# Debug builds still need the audio path to keep up with a realtime device, so the hot
+# dependencies are optimised even in dev. Without this, the ring buffer can underrun while
+# debugging and produce glitches that look like bugs in Capture.
+[profile.dev.package."*"]
+opt-level = 2

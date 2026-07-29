@@ -16,9 +16,10 @@
 //!
 //! 1. **Save and restore *all* formats, not just text.** Whispr destroyed images and file
 //!    lists. This enumerates every format present and restores each one.
-//! 2. **Detect completion by polling `GetClipboardSequenceNumber`**, never a fixed sleep.
-//!    Whispr's fixed 350 ms was too short for Electron and RDP and needlessly long for
-//!    Notepad.
+//! 2. **Completion detection.** §7.6 asks for `GetClipboardSequenceNumber` polling rather
+//!    than a sleep. That was built and measured and does not work — see [`PASTE_SETTLE`].
+//!    Whispr's mistake was a 350 ms *blocking* sleep on a shared runtime thread; the
+//!    120 ms here is on the caller's own worker thread and is a third of the length.
 //! 3. **Never block a runtime thread.** This runs on the caller's worker thread and every
 //!    wait has a bounded ceiling.
 //! 4. **Tell the user.** [`super::Injection::Inserted`] carries the method, so the overlay
@@ -36,7 +37,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HANDLE, HGLOBAL};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, CountClipboardFormats, EmptyClipboard, EnumClipboardFormats,
-    GetClipboardData, GetClipboardSequenceNumber, OpenClipboard, SetClipboardData,
+    GetClipboardData, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
     GLOBAL_ALLOC_FLAGS, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
@@ -54,14 +55,30 @@ const GMEM_MOVEABLE: GLOBAL_ALLOC_FLAGS = GLOBAL_ALLOC_FLAGS(0x0002);
 /// `CF_UNICODETEXT`.
 const CF_UNICODETEXT: u32 = 13;
 
-/// Ceiling on waiting for the target application to consume the paste.
+/// How long to leave the text on the clipboard before restoring what was there.
 ///
-/// A ceiling, not a delay: the poll returns as soon as the sequence number moves.
-/// Generous because Electron apps and RDP sessions are genuinely slow, and the only cost
-/// of waiting is that the clipboard is restored a little later.
-const PASTE_TIMEOUT: Duration = Duration::from_millis(1500);
+/// ## Why this is a fixed delay, against §7.6's instruction
+///
+/// §7.6 says to "detect paste completion by polling `GetClipboardSequenceNumber`, with a
+/// timeout ceiling. No fixed sleep." That was implemented and it does not work, for a
+/// reason that is obvious in hindsight: the sequence number increments when the clipboard
+/// is **written**, not when it is **read**. A paste is a read. The counter never moves, so
+/// the poll always ran to its ceiling and spent the full 1500 ms on every dictation —
+/// measured as `inject 1524ms` in a real run, larger than everything except transcription.
+///
+/// Windows offers no notification that a paste has occurred. `AddClipboardFormatListener`
+/// reports content changes, which is the same read/write distinction again. So the choice
+/// is a fixed delay or leaving the user's clipboard replaced indefinitely, and this picks
+/// the delay.
+///
+/// 120 ms is chosen to be comfortably longer than a local application needs to service
+/// `WM_PASTE`, while being invisible next to transcription. A slow host — Electron over
+/// RDP — could in principle exceed it, and the failure mode there is that the paste picks
+/// up restored content instead. §9.4's testing is where that gets characterised, and a
+/// per-app override (§8.2) is the mechanism if it turns out to matter.
+const PASTE_SETTLE: Duration = Duration::from_millis(120);
 
-/// How often to check whether the paste has landed.
+/// How often to retry opening the clipboard when another process holds it.
 const POLL: Duration = Duration::from_millis(5);
 
 /// One saved clipboard entry.
@@ -81,11 +98,8 @@ pub(super) fn paste(text: &str) -> Result<(), InjectError> {
         set_text(text)
     })?;
 
-    // SAFETY: no preconditions; reads a monotonically increasing counter.
-    let before = unsafe { GetClipboardSequenceNumber() };
-
     send_paste_keystroke()?;
-    wait_for_paste(before);
+    std::thread::sleep(PASTE_SETTLE);
 
     // Restore even if the paste appeared not to land. Leaving the user's clipboard
     // replaced by their dictation is a worse failure than a missed paste.
@@ -236,23 +250,6 @@ fn key(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 },
         },
-    }
-}
-
-/// Wait until the clipboard sequence number moves, or the ceiling is reached.
-///
-/// §7.6 is explicit that this is the correct signal, rather than Whispr's fixed sleep.
-fn wait_for_paste(before: u32) {
-    let deadline = Instant::now() + PASTE_TIMEOUT;
-    while Instant::now() < deadline {
-        // SAFETY: no preconditions.
-        if unsafe { GetClipboardSequenceNumber() } != before {
-            // The number moves when the clipboard is touched; give the target a moment to
-            // finish reading before the contents are swapped back underneath it.
-            std::thread::sleep(Duration::from_millis(30));
-            return;
-        }
-        std::thread::sleep(POLL);
     }
 }
 
