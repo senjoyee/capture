@@ -23,6 +23,19 @@ pub(super) fn agent(timeout: std::time::Duration) -> ureq::Agent {
         ureq::config::Config::builder()
             .timeout_global(Some(timeout))
             .tls_config(tls)
+            // Building a Config by hand drops the proxy ureq would otherwise pick up from
+            // the environment, and on a managed machine that is the only route out: the
+            // corporate proxy CONNECT-tunnels everything and a direct connection is reset.
+            // The reset arrives as a bare io error with nothing in it about proxying,
+            // which is why this cost an afternoon rather than a minute.
+            .proxy(
+                ureq::Proxy::try_from_env().or_else(|| {
+                    std::env::var("HTTPS_PROXY")
+                        .or_else(|_| std::env::var("https_proxy"))
+                        .ok()
+                        .and_then(|u| ureq::Proxy::new(&u).ok())
+                }),
+            )
             .build(),
     )
 }
