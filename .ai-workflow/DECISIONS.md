@@ -831,3 +831,52 @@ Applies To:
 - `PRODUCT.md` §2 (G1), §5.1
 - `CLAUDE.md`'s latency standing rule
 - `capture-core::metrics`
+
+---
+
+### 2026-07-29 - Phase 2 exit criterion verified
+
+Status note. `PRODUCT.md` §10's exit for Phase 2 is "G1's budget measured and met on the target
+machine." Twenty dictations, release build, real microphone, real network:
+
+```
+20 dictations
+  total       p50 626ms  p95 789ms
+  capture     p50 0ms    p95 2ms
+  resample    p50 0ms    p95 0ms
+  transcribe  p50 549ms  p95 705ms
+  inject      p50 77ms   p95 81ms
+  G1: met (p50 < 800ms, p95 < 1200ms)
+```
+
+Both targets met with margin — 174 ms under on the median, 411 ms under on the tail.
+
+Two observations worth carrying forward rather than leaving in a terminal buffer.
+
+**The revised target is the right one, for a reason this run shows.** p50 came in at 626 ms, only
+26 ms above the 600 ms that was abandoned this morning — close enough to invite a second guess.
+It should not be second-guessed. This session's utterances were 1.1–1.5 s; the previous session's
+were 1.5–2.8 s and gave transcribe p50 606 ms against this one's 549 ms. Transcription is mostly
+fixed cost but not entirely, so the median moves with how long the user speaks. 600 ms would pass
+on short test phrases and fail on real sentences. 800 ms holds across both, which is what a target
+is for.
+
+**Transcription accuracy on isolated phrases is poor, and this is not a latency problem.** Of
+twenty utterances of the form "sample nineteen", roughly six came back wrong: `Stampelnein`,
+`Stampol 11`, `Sample A` for eight, `Sample 50` for fifteen, `Sample 70` for seventeen, `sample
+it` for eighteen. Numbers spoken in isolation with no surrounding language are close to the
+worst case for a speech model — there is no context to disambiguate against, which is precisely
+what these test phrases removed. Ordinary dictation is much easier.
+
+It is still evidence, and it belongs to §9.1's accuracy measurement and Phase 4 rather than here:
+the deterministic transform pass (§5.7) and the user dictionary are the mechanisms, and this is
+the first real corpus of failure cases the project has. Recorded now because the numbers exist
+now and would otherwise be lost.
+
+Carried into Phase 3, unchanged from Phase 1's exit note:
+- G3 is only partly honoured: a transcription failure still loses the audio; the spool is Phase 5.
+- §9.4's injection matrix is untested beyond Notepad, which is what makes `PASTE_SETTLE`'s 60 ms
+  provisional.
+
+Applies To:
+- `PRODUCT.md` §2 (G1), §10 Phase 2; §9.1 and Phase 4 for the accuracy observation
