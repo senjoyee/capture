@@ -32,6 +32,13 @@ pub struct PreRoll {
     write: usize,
     /// Samples currently held, saturating at capacity.
     filled: usize,
+    /// Samples per frame — the device's channel count.
+    ///
+    /// Held only so [`PreRoll::snapshot`] can start on a frame boundary. Once the buffer
+    /// has wrapped, its oldest retained sample sits at an arbitrary offset, and handing
+    /// that to the downmix would average across adjacent frames for the whole pre-roll —
+    /// which is precisely the first syllable this buffer exists to protect.
+    frame: usize,
 }
 
 impl PreRoll {
@@ -41,15 +48,18 @@ impl PreRoll {
     /// count — both read from the opened stream, never assumed.
     #[must_use]
     pub fn for_format(sample_rate: u32, channels: u16, duration: Duration) -> Self {
+        let channels = channels.max(1) as usize;
         let frames = (f64::from(sample_rate) * duration.as_secs_f64()).ceil() as usize;
-        let samples = frames.saturating_mul(channels.max(1) as usize).max(1);
-        Self::with_capacity(samples)
+        let samples = frames.saturating_mul(channels).max(1);
+        let mut pre = Self::with_capacity(samples);
+        pre.frame = channels;
+        pre
     }
 
     #[must_use]
     pub fn with_capacity(samples: usize) -> Self {
         let capacity = samples.max(1);
-        Self { buf: vec![0.0f32; capacity].into_boxed_slice(), write: 0, filled: 0 }
+        Self { buf: vec![0.0f32; capacity].into_boxed_slice(), write: 0, filled: 0, frame: 1 }
     }
 
     #[must_use]
@@ -87,12 +97,29 @@ impl PreRoll {
     ///
     /// Called once per dictation, at the hotkey-down mark, on the consumer thread — not
     /// on the audio thread, so the allocation is permitted.
+    ///
+    /// The result always begins on a frame boundary and holds a whole number of frames.
+    /// Up to `channels - 1` of the oldest samples are dropped to achieve that, which at
+    /// 48 kHz is under 21 microseconds — nothing, against a mis-aligned downmix of the
+    /// entire pre-roll.
+    ///
+    /// This relies on capacity being a whole number of frames, which
+    /// [`PreRoll::for_format`] guarantees: a buffer index and its stream index are then
+    /// congruent modulo the channel count, so channel *n* always lands at index
+    /// `≡ n (mod channels)` however many times the ring has wrapped.
     #[must_use]
     pub fn snapshot(&self) -> Vec<f32> {
-        let mut out = Vec::with_capacity(self.filled);
-        let start = (self.write + self.buf.len() - self.filled) % self.buf.len();
-        for i in 0..self.filled {
-            out.push(self.buf[(start + i) % self.buf.len()]);
+        let cap = self.buf.len();
+        let start = (self.write + cap - self.filled) % cap;
+
+        let skip = (self.frame - start % self.frame) % self.frame;
+        let len = self.filled.saturating_sub(skip);
+        let len = len - len % self.frame;
+        let start = (start + skip) % cap;
+
+        let mut out = Vec::with_capacity(len);
+        for i in 0..len {
+            out.push(self.buf[(start + i) % cap]);
         }
         out
     }
@@ -159,6 +186,36 @@ mod tests {
         assert_eq!(incremental.snapshot(), bulk.snapshot());
         assert_eq!(incremental.snapshot().len(), 10);
         assert_eq!(incremental.snapshot()[0], 47.0);
+    }
+
+    #[test]
+    fn a_snapshot_always_starts_on_a_frame_boundary() {
+        // Once the ring has wrapped, its oldest retained sample sits wherever the writes
+        // happened to leave it. Handing a mid-frame start to the downmix rotates the
+        // channels for the whole pre-roll — a silent, permanent smear across exactly the
+        // first syllable this buffer exists to preserve.
+        //
+        // Encode the channel index in each sample's fractional part, so a rotation is
+        // visible rather than merely suspected.
+        const CHANNELS: usize = 4;
+        let mut pr = PreRoll::for_format(1_000, CHANNELS as u16, Duration::from_millis(100));
+        assert_eq!(pr.capacity(), 100 * CHANNELS);
+
+        // Write in batches of 7 — coprime with 4, so the buffer ends mid-frame and the
+        // wrapped start is mis-aligned.
+        let stream: Vec<f32> =
+            (0..1_000).map(|i| (i / CHANNELS) as f32 + (i % CHANNELS) as f32 / 10.0).collect();
+        for chunk in stream.chunks(7) {
+            pr.write(chunk);
+        }
+
+        let snap = pr.snapshot();
+        assert!(!snap.is_empty());
+        assert_eq!(snap.len() % CHANNELS, 0, "a snapshot must hold whole frames");
+        for (i, s) in snap.iter().enumerate() {
+            let channel = ((s.fract() * 10.0).round() as usize) % CHANNELS;
+            assert_eq!(channel, i % CHANNELS, "sample {i} is channel {channel}, not {}", i % CHANNELS);
+        }
     }
 
     #[test]

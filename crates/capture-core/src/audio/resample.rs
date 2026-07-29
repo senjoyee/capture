@@ -75,6 +75,15 @@ pub struct Resampler {
     /// Scratch for the filtered mono signal. A member so `process` allocates nothing
     /// after the first few calls.
     filtered: Vec<f32>,
+    /// Samples of an incomplete frame left over from the previous call, fewer than
+    /// `channels` of them.
+    ///
+    /// Without this, a call ending mid-frame drops the partial frame *and* shifts every
+    /// subsequent frame's channel alignment, so the downmix starts averaging across
+    /// adjacent frames. It is not a corner case once resampling runs per batch:
+    /// [`super::ring::Consumer::pop`] is sample-granular and lands on a frame boundary
+    /// only by chance — on a 4-channel device, three calls in four end mid-frame.
+    partial: Vec<f32>,
 }
 
 impl Resampler {
@@ -89,6 +98,7 @@ impl Resampler {
             last: 0.0,
             filter: Fir::low_pass(CUTOFF_HZ, input_rate),
             filtered: Vec::new(),
+            partial: Vec::with_capacity(channels),
         }
     }
 
@@ -99,13 +109,38 @@ impl Resampler {
     }
 
     /// Convert `interleaved` and append the result to `out`.
+    ///
+    /// `interleaved` may end mid-frame; the leftover samples are held and prepended to the
+    /// next call, so splitting a stream at arbitrary points gives the same output as one
+    /// long call. The tests assert that against chunk sizes coprime with the channel count.
     pub fn process(&mut self, interleaved: &[f32], out: &mut Vec<f32>) {
         self.filtered.clear();
 
         // Downmix first, then filter once. Filtering each channel separately and averaging
         // afterwards would cost N times as much for an identical result, the filter being
         // linear.
-        for frame in interleaved.chunks_exact(self.channels) {
+        let mut input = interleaved;
+
+        // Finish the frame the previous call left hanging, if any.
+        if !self.partial.is_empty() {
+            let need = self.channels - self.partial.len();
+            let take = need.min(input.len());
+            let mut partial = std::mem::take(&mut self.partial);
+            partial.extend_from_slice(&input[..take]);
+            input = &input[take..];
+
+            if partial.len() == self.channels {
+                let mono = partial.iter().sum::<f32>() / self.channels as f32;
+                self.filtered.push(self.filter.step(mono));
+                partial.clear();
+            }
+            // Still short of a whole frame means `input` is now empty; keep waiting.
+            self.partial = partial;
+        }
+
+        let frames = input.chunks_exact(self.channels);
+        self.partial.extend_from_slice(frames.remainder());
+        for frame in frames {
             let mono = frame.iter().sum::<f32>() / self.channels as f32;
             self.filtered.push(self.filter.step(mono));
         }
@@ -285,22 +320,43 @@ mod tests {
     fn chunking_the_input_does_not_change_the_output() {
         // State has to carry across calls. Get this wrong and there is a click at every
         // buffer boundary — audible, and bad for recognition.
-        let input = tone(1_000.0, 48_000, 2, 24_000);
-        let format = DeviceFormat::new(48_000, 2);
+        //
+        // The chunk sizes below are chosen **coprime with the channel counts**, so that
+        // most calls end mid-frame. An earlier version of this test used `chunks(2 * 511)`
+        // against two channels and described it as "not a multiple of the frame size in
+        // general" — 1022 is always even, so every call was frame-aligned and the property
+        // that actually matters was never exercised. It passed against code that silently
+        // discarded partial frames.
+        //
+        // This is not hypothetical once resampling moves onto the consumer thread: chunk
+        // boundaries then come from `ring::Consumer::pop`, which is sample-granular and
+        // has no reason to land on a frame boundary.
+        for channels in [1u16, 2, 4] {
+            let format = DeviceFormat::new(48_000, channels);
+            let input = tone(1_000.0, 48_000, channels, 24_000);
 
-        let mut whole = Vec::new();
-        Resampler::new(format).process(&input, &mut whole);
+            let mut whole = Vec::new();
+            Resampler::new(format).process(&input, &mut whole);
 
-        let mut chunked = Vec::new();
-        let mut r = Resampler::new(format);
-        // Deliberately awkward sizes, and not a multiple of the frame size in general.
-        for chunk in input.chunks(2 * 511) {
-            r.process(chunk, &mut chunked);
-        }
+            for size in [7usize, 13, 997] {
+                let mut chunked = Vec::new();
+                let mut r = Resampler::new(format);
+                for chunk in input.chunks(size) {
+                    r.process(chunk, &mut chunked);
+                }
 
-        assert_eq!(whole.len(), chunked.len(), "chunking changed the sample count");
-        for (i, (a, b)) in whole.iter().zip(&chunked).enumerate() {
-            assert!((a - b).abs() < 1e-6, "sample {i} differs: {a} vs {b}");
+                assert_eq!(
+                    whole.len(),
+                    chunked.len(),
+                    "{channels}ch in chunks of {size}: sample count changed"
+                );
+                for (i, (a, b)) in whole.iter().zip(&chunked).enumerate() {
+                    assert!(
+                        (a - b).abs() < 1e-6,
+                        "{channels}ch in chunks of {size}: sample {i} differs: {a} vs {b}"
+                    );
+                }
+            }
         }
     }
 
