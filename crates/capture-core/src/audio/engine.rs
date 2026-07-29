@@ -65,6 +65,18 @@ pub struct FinishedRecording {
     pub errors: Vec<SinkError>,
     /// Total samples fed, including pre-roll.
     pub samples: usize,
+    /// Samples the capture callback had to throw away during this recording because the
+    /// consumer thread fell behind.
+    ///
+    /// Must be zero. A dropped sample does not raise an error anywhere — it produces a
+    /// recording with a hole in it, and the transcript that follows is subtly wrong in a
+    /// way that reads as a poor model rather than as lost audio. §8.2 surfaces this in
+    /// diagnostics for exactly that reason.
+    ///
+    /// It became worth reporting per recording when resampling moved onto the consumer
+    /// thread: `Begin` now filters up to 750 ms of pre-roll in one go while the drain loop
+    /// is stalled, and the ring holds about half a second at 48 kHz across four channels.
+    pub dropped: u64,
     pub outcome: Outcome,
 }
 
@@ -238,6 +250,9 @@ struct Active {
     sinks: Vec<Box<dyn FrameSink>>,
     errors: Vec<SinkError>,
     samples: usize,
+    /// The ring's cumulative drop count when this recording began, so the reported figure
+    /// is this recording's own rather than the engine's lifetime total.
+    dropped_before: u64,
 }
 
 impl Active {
@@ -259,7 +274,7 @@ impl Active {
         self.samples += frames.len();
     }
 
-    fn finish(mut self, outcome: Outcome) -> FinishedRecording {
+    fn finish(mut self, outcome: Outcome, dropped_now: u64) -> FinishedRecording {
         for sink in &mut self.sinks {
             if let Err(e) = sink.finish(outcome) {
                 self.errors.push(e);
@@ -269,6 +284,7 @@ impl Active {
             sinks: self.sinks,
             errors: self.errors,
             samples: self.samples,
+            dropped: dropped_now.saturating_sub(self.dropped_before),
             outcome,
         }
     }
@@ -301,7 +317,8 @@ fn consumer_loop(
                         false
                     }
                 });
-                let mut a = Active { sinks, errors, samples: 0 };
+                let mut a =
+                    Active { sinks, errors, samples: 0, dropped_before: consumer.dropped() };
                 // The recording starts inside audio that already exists (§5.2).
                 let pre = preroll.snapshot();
                 if !pre.is_empty() {
@@ -318,7 +335,7 @@ fn consumer_loop(
                 // of the final word.
                 drain(&mut consumer, &mut scratch, &mut preroll, &mut active, &level);
                 if let Some(a) = active.take() {
-                    let _ = reply.send(a.finish(outcome));
+                    let _ = reply.send(a.finish(outcome, consumer.dropped()));
                 }
             }
             Ok(Command::Pause) => {
@@ -326,7 +343,7 @@ fn consumer_loop(
                 // half-processed: the audio stops mid-utterance and injecting a truncated
                 // sentence is worse than injecting nothing.
                 if let Some(a) = active.take() {
-                    let _ = a.finish(Outcome::Discard);
+                    let _ = a.finish(Outcome::Discard, consumer.dropped());
                 }
                 level.store(0.0f32.to_bits(), Ordering::Relaxed);
                 // Resuming must not be able to splice in audio from before the pause.
@@ -348,7 +365,7 @@ fn consumer_loop(
             Ok(Command::Shutdown) => {
                 // An in-flight recording at shutdown is discarded, never half-processed.
                 if let Some(a) = active.take() {
-                    let _ = a.finish(Outcome::Discard);
+                    let _ = a.finish(Outcome::Discard, consumer.dropped());
                 }
                 return;
             }
@@ -359,7 +376,7 @@ fn consumer_loop(
             }
             Err(TryRecvError::Disconnected) => {
                 if let Some(a) = active.take() {
-                    let _ = a.finish(Outcome::Discard);
+                    let _ = a.finish(Outcome::Discard, consumer.dropped());
                 }
                 return;
             }

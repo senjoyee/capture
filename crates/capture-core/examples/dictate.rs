@@ -101,13 +101,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 timeline.mark(Stage::Resample);
 
                 let seconds = mono.len() as f64 / MonoAudio::format().samples_per_second() as f64;
+                // The reduction ratio is the check that both halves of the conversion ran:
+                // on a 48 kHz 4-channel device it must be ~12x, because downmix alone gives
+                // 4x and rate conversion alone gives 3x. A ratio below that means native
+                // samples went in and never came out the other side.
+                let ratio = finished.samples as f64 / mono.len().max(1) as f64;
                 println!(
-                    "■ captured {:.1}s ({} native samples in, {} at 16 kHz mono, {} sink errors)",
-                    seconds,
+                    "■ captured {seconds:.1}s — {} native samples in, {} at 16 kHz mono ({ratio:.1}x)",
                     finished.samples,
-                    mono.len(),
-                    finished.errors.len()
+                    mono.len()
                 );
+                if finished.dropped > 0 {
+                    // Not a warning to be tidied away: dropped samples are a hole in the
+                    // recording, and the transcript that follows reads as a bad model
+                    // rather than as lost audio.
+                    println!(
+                        "  ⚠ {} samples were dropped — the consumer thread fell behind the \
+                         microphone, and this recording has a hole in it",
+                        finished.dropped
+                    );
+                }
+                if !finished.errors.is_empty() {
+                    println!("  ⚠ {} sink error(s)", finished.errors.len());
+                }
 
                 let t0 = Instant::now();
                 let text = match transcriber.transcribe(&mono, MonoAudio::format()) {

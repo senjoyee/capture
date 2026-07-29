@@ -219,6 +219,9 @@ fn audio_arrives_already_at_16_khz_mono() {
     let ratio = finished.samples as f64 / mono.len() as f64;
     assert!((ratio - 12.0).abs() < 0.5, "expected ~12x reduction, got {ratio:.2}x");
 
+    // The ratio only means anything if nothing was thrown away on the way in.
+    assert_eq!(finished.dropped, 0, "the consumer thread fell behind the fake device");
+
     // Constant input, so after the filter's start-up transient the output is that constant.
     assert!(
         mono[mono.len() / 2..].iter().all(|s| (s - 0.25).abs() < 0.01),
