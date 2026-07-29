@@ -2,11 +2,20 @@
 //!
 //! Console-only feedback, per §10's Phase 1 description. It exists to demonstrate the
 //! exit criterion, which is **G2, not G1**: speech reaches the right window, or it does
-//! not land at all. Latency is knowingly poor here — transcription cannot start until you
-//! stop speaking, which is Whispr's structural problem (§4.1) and the whole point of
-//! Phase 2.
+//! not land at all.
 //!
-//! Run: `cargo run -p capture-core --example dictate`
+//! Phase 2 has since made it the latency harness too. Capture, resample and inject are
+//! all off the critical path now; transcription is not, because it cannot start until you
+//! stop speaking. That is Whispr's structural problem (§4.1) and what §5.1's streaming
+//! exists to fix.
+//!
+//! Run it in **release**. A debug build's resampling and encoding are an order of
+//! magnitude slower than shipped code, so debug latency figures do not describe anything
+//! a user would experience:
+//!
+//! ```text
+//! cargo run --release -p capture-core --example dictate
+//! ```
 
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
@@ -147,7 +156,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         println!("✓ inserted {chars} chars into {}", t.exe);
                         if method.touches_clipboard() {
                             println!(
-                                "  note: pasted via the clipboard, which was saved and                                  restored. A clipboard manager will have kept a copy."
+                                "  note: pasted via the clipboard, which was saved and \
+                                 restored. A clipboard manager will have kept a copy."
                             );
                         }
                         println!(
