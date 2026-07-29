@@ -526,3 +526,28 @@ UI Automation is broadly available. Per-app method override is already a planned
 Applies To:
 - `capture-core::inject`
 - `PRODUCT.md` §5.3, §7.6, §9.4, §9.5; Phase 6's per-app rules
+
+---
+
+### 2026-07-29 - Phase 1 exit criterion verified
+
+Status note, not a decision. `PRODUCT.md` §10's exit for Phase 1 is "G2 holds. Speech reaches the
+right window or does not land at all." Both halves are now confirmed against the real system rather
+than only in tests:
+
+- Speech reaching the intended window: a full dictation transcribed and pasted into Notepad,
+  reported by the user as fast and accurate.
+- Speech **not** reaching a different window: switching focus mid-dictation produced
+  `BLOCKED — notepad.exe is no longer focused (claude.exe is)`, with the text held and shown rather
+  than injected. This is the case Whispr got wrong (§4.2, `injector.rs:62`) and the one that
+  motivated invariant 4.
+
+Worth recording that the second half is the half that cannot be unit-tested. `tests/inject.rs`
+asserts the gate refuses, but it deliberately never injects anything, so only a live run
+demonstrates that the accepting path and the refusing path are both reachable and correctly
+distinguished.
+
+Known carried into Phase 2:
+- G3 is only partly honoured: a transcription failure loses the audio, because the spool is Phase 5.
+- G1 is not addressed at all: transcription cannot start until the user stops speaking.
+- Latency instrumentation is still missing, against the standing rule to instrument from Phase 0.
