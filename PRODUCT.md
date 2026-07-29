@@ -53,12 +53,28 @@ them. A change that violates a guarantee is rejected regardless of what it buys.
 
 ### G1 — Latency budget
 
-> **From key release to text on screen: p50 under 600 ms, p95 under 1.2 s, for utterances up to
+> **From key release to text on screen: p50 under 800 ms, p95 under 1.2 s, for utterances up to
 > 15 seconds. No audible word is ever clipped from the front of a recording.**
 
-These are targets to design toward and measure against, not measured results. They are
-achievable only if transcription overlaps with speaking rather than starting after it. The
-budget must be instrumented from day one (§10.3) — an unmeasured latency target decays.
+**Revised 2026-07-29, from p50 under 600 ms.** The original figure was written before anything
+was measured, and it rested on an assumption this section stated plainly: it is reachable "only
+if transcription overlaps with speaking rather than starting after it." Phase 2 measured 20
+dictations on the target machine and found p50 682 ms — of which **transcription alone is
+606 ms**. Every other stage in the pipeline totals 76 ms, so zeroing all of them would still miss
+600 ms. The constraint is not implementation quality; it is that batch transcription begins at
+key release. See `.ai-workflow/DECISIONS.md`, 2026-07-29.
+
+800 ms is chosen to sit above the measured 682 ms with enough headroom for ordinary network
+variance, and close enough beneath it that a regression trips the check rather than hiding in
+slack. p95 is unchanged at 1.2 s: it was met at 883 ms with margin, and it is the number that
+constrains the tail users actually notice.
+
+**600 ms remains the target under streaming**, and is not abandoned. §5.1 is the mechanism, and
+when a streaming path exists this section reverts rather than being re-argued. Nothing in the
+architecture should be built assuming 800 ms is permanent.
+
+These are targets to design toward and measure against. The budget must be instrumented from day
+one (§10.3) — an unmeasured latency target decays.
 
 Sub-clause, equally binding: **the first syllable is never lost.** This is a separate failure
 mode from total latency and users perceive it as a bug, not as slowness.

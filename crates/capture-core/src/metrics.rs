@@ -5,8 +5,13 @@
 //! and the lateness is the argument for the rule — Phase 1 shipped with everyone's
 //! impression of the latency and nobody's measurement of it.
 //!
-//! G1 is stated as **p50 under 600 ms, p95 under 1.2 s, from key release to text on
-//! screen**. Two things follow from that wording and shape everything here:
+//! G1 is stated as **p50 under 800 ms, p95 under 1.2 s, from key release to text on
+//! screen**. The p50 was 600 ms until 2026-07-29, when Phase 2 measured 20 dictations on
+//! the target machine and found transcription alone costs 606 ms — more than the whole
+//! budget, with every other stage totalling 76 ms. `PRODUCT.md` §2 carries the revision
+//! and the reasoning; 600 ms remains the target once §5.1's streaming exists.
+//!
+//! Two things follow from G1's wording and shape everything here:
 //!
 //! 1. The clock starts at **key release**, not at the start of speaking. Time spent
 //!    talking is the user's, not Capture's.
@@ -18,6 +23,17 @@
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
+
+/// G1's median target (`PRODUCT.md` §2).
+///
+/// Named rather than written inline at the one comparison that uses it, because the value
+/// also appears in the report string and in tests — three literals that could disagree is
+/// how a target quietly stops meaning anything.
+pub const G1_P50: Duration = Duration::from_millis(800);
+
+/// G1's tail target. Unchanged by the 2026-07-29 revision: it was met at 883 ms with
+/// margin, and it is the number that constrains the delays users actually notice.
+pub const G1_P95: Duration = Duration::from_millis(1_200);
 
 /// A stage of the post-release path.
 ///
@@ -178,7 +194,7 @@ impl Latencies {
         }
         let p50 = self.total_percentile(50)?;
         let p95 = self.total_percentile(95)?;
-        Some(p50 < Duration::from_millis(600) && p95 < Duration::from_millis(1200))
+        Some(p50 < G1_P50 && p95 < G1_P95)
     }
 
     /// Multi-line report for the diagnostics pane (§8.2).
@@ -206,7 +222,11 @@ impl Latencies {
             }
         }
         match self.meets_g1() {
-            Some(true) => out.push_str("  G1: met (p50 < 600ms, p95 < 1.2s)\n"),
+            Some(true) => out.push_str(&format!(
+                "  G1: met (p50 < {}ms, p95 < {}ms)\n",
+                G1_P50.as_millis(),
+                G1_P95.as_millis()
+            )),
             Some(false) => out.push_str("  G1: NOT met\n"),
             None => out.push_str("  G1: too few samples to judge (need 20)\n"),
         }
@@ -317,6 +337,31 @@ mod tests {
 
         l.record(&timeline_of(&[(Stage::Transcribe, 100)]));
         assert_eq!(l.meets_g1(), Some(true));
+    }
+
+    #[test]
+    fn the_g1_thresholds_are_the_ones_product_md_states() {
+        // Pinned so that lowering a target to make a build pass has to be a deliberate
+        // edit to a test that names the document, rather than a one-character change to a
+        // constant. §2 was revised once, on 2026-07-29, with a recorded decision; that is
+        // the bar for revising it again.
+        assert_eq!(G1_P50, ms(800), "PRODUCT.md §2: p50 under 800 ms");
+        assert_eq!(G1_P95, ms(1_200), "PRODUCT.md §2: p95 under 1.2 s");
+    }
+
+    #[test]
+    fn g1_is_judged_at_the_stated_boundary_not_near_it() {
+        // 20 identical samples put the same value at every percentile, so this tests the
+        // comparison itself: "under 800 ms" excludes 800 ms.
+        let judge = |total: u64| {
+            let mut l = Latencies::new();
+            for _ in 0..20 {
+                l.record(&timeline_of(&[(Stage::Transcribe, total)]));
+            }
+            l.meets_g1()
+        };
+        assert_eq!(judge(799), Some(true));
+        assert_eq!(judge(800), Some(false), "the target is `under`, not `at most`");
     }
 
     #[test]

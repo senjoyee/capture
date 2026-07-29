@@ -779,3 +779,53 @@ Recorded now rather than after the decision, so that the measurement stands on i
 
 Applies To:
 - `PRODUCT.md` §2 (G1), §5.1, §10's Phase 2 exit criterion
+
+---
+
+### 2026-07-29 - G1's p50 is revised from 600 ms to 800 ms
+
+Decision: `PRODUCT.md` §2's latency guarantee becomes **p50 under 800 ms, p95 under 1.2 s**, from
+key release to text on screen. The p95 is unchanged. The sub-clause — the first syllable is never
+lost — is unchanged. Decided by the user after the measurement above was put to them with three
+options.
+
+Reason: the 600 ms figure was written before anything was built or measured, and §2 itself
+recorded the assumption it rested on — reachable "only if transcription overlaps with speaking
+rather than starting after it." That assumption is now known to be false as the system is
+configured. Twenty dictations on the target machine gave p50 682 ms, of which transcription alone
+is 606 ms. Every other stage totals 76 ms. Zeroing all of them would still miss 600 ms, so the
+gap is not implementation quality — it is that batch transcription starts when the user stops
+speaking, and the Azure resource carries no realtime audio deployment.
+
+Why 800 rather than 700 or 682: a target must be reachable and must still bite. 800 ms sits about
+120 ms above the measured median, which covers ordinary network variance without leaving enough
+slack for a real regression to hide in. Setting it at the measured value would make the check
+fail on noise; setting it at 1 s would stop it detecting anything.
+
+Alternatives considered, both offered to the user and declined:
+- **Deploy a realtime model on the Azure resource.** The only path that meets 600 ms as written.
+  Declined for now: it adds per-minute cost and a deployment to maintain, to close a gap the user
+  will not perceive.
+- **OpenAI-direct for the streaming path.** `OpenAiTranscriber` exists and the config table
+  already carries a `Streaming::Live` entry. Declined: it needs a second API key and a second
+  billing relationship for the same reason.
+
+Tradeoff, stated rather than hidden: this is a guarantee being relaxed to match what was built,
+which is the exact move `CLAUDE.md` warns against — "do not delete or soften the invariants to
+match what got built." What makes it legitimate rather than that is the direction of the
+evidence. The number moved because measurement contradicted an assumption the document had
+already written down as load-bearing, not because the code was hard to optimise. The
+optimisation happened first: 4639 ms to 682 ms, 6.8x, over the course of Phase 2.
+
+**600 ms is not abandoned.** It remains the target under streaming, §5.1 remains the mechanism,
+and §2 says the section reverts rather than being re-argued when a streaming path exists. Nothing
+should be built assuming 800 ms is permanent.
+
+Enforcement: `metrics::G1_P50` and `G1_P95` are the single source in code, and a test pins them
+to the values §2 states — so lowering a target to make a build pass requires editing a test that
+names the document.
+
+Applies To:
+- `PRODUCT.md` §2 (G1), §5.1
+- `CLAUDE.md`'s latency standing rule
+- `capture-core::metrics`

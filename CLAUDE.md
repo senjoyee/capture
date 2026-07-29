@@ -179,7 +179,7 @@ further. Check current documentation.
 pure functions and are the two components most worth testing. Every transcription bug that gets
 fixed becomes a permanent golden-file case.
 
-**Instrument the latency budget from Phase 0.** `PRODUCT.md` §2 sets p50 < 600 ms and p95 < 1.2 s
+**Instrument the latency budget from Phase 0.** `PRODUCT.md` §2 sets p50 < 800 ms and p95 < 1.2 s
 post-release. An unmeasured target is not a target. Per-stage timings go in diagnostics, visible
 to the user.
 
