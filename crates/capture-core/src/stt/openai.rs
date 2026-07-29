@@ -75,6 +75,7 @@ impl Transcriber for OpenAiTranscriber {
         let boundary = wire::multipart_boundary();
         let body = wire::multipart_body(&boundary, self.model.id, &audio);
 
+        wire::with_retry(|| {
         let response = wire::agent(TIMEOUT)
             .post(OPENAI_TRANSCRIPTIONS_URL)
             .header("Authorization", &format!("Bearer {}", self.api_key))
@@ -103,6 +104,7 @@ impl Transcriber for OpenAiTranscriber {
         }
 
         wire::parse_transcript(&text)
+        })
     }
 }
 

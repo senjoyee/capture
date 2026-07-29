@@ -87,6 +87,7 @@ impl Transcriber for AzureTranscriber {
         // Azure takes the model from the URL path, so the body carries no `model` field.
         let body = wire::multipart_body_no_model(&boundary, &audio);
 
+        wire::with_retry(|| {
         let response = wire::agent(TIMEOUT)
             .post(self.url())
             .header("api-key", &self.api_key)
@@ -112,6 +113,7 @@ impl Transcriber for AzureTranscriber {
         }
 
         wire::parse_transcript(&text)
+        })
     }
 }
 

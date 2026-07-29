@@ -148,8 +148,8 @@ pub struct AzureDeployment {
 /// speech — the basis of G1's budget — cannot be served here as configured. See
 /// [`TranscriptionSpeed::Live`].
 pub const AZURE_AUDIO_DEPLOYMENTS: &[AzureDeployment] = &[
-    AzureDeployment { name: "whisper", label: "Whisper" },
     AzureDeployment { name: "gpt-4o-mini-transcribe", label: "GPT-4o mini Transcribe" },
+    AzureDeployment { name: "whisper", label: "Whisper" },
 ];
 
 /// Chat deployments present on the resource, for Phase 4's conditional refine pass.
@@ -166,8 +166,8 @@ pub const AZURE_CHAT_DEPLOYMENTS: &[AzureDeployment] = &[
 
 /// The audio deployment used unless the user picks another.
 ///
-/// `whisper` because it is the deployment verified working against this resource end to
-/// end. `gpt-4o-mini-transcribe` is also present and untried.
+/// `gpt-4o-mini-transcribe`, chosen over `whisper` on transcription quality. Both are
+/// deployed on the resource and both are verified working against it.
 #[must_use]
 pub fn default_azure_deployment() -> AzureDeployment {
     AZURE_AUDIO_DEPLOYMENTS[0]

@@ -33,6 +33,53 @@ pub(super) fn agent(timeout: std::time::Duration) -> ureq::Agent {
     )
 }
 
+/// Attempts per transcription, including the first.
+const ATTEMPTS: usize = 4;
+
+/// Whether an error is worth trying again.
+///
+/// Retried: connection-level failures, 429 (rate limited), and 5xx. Not retried: 401, 400
+/// and anything else in the 4xx range — a wrong key or a malformed request will fail
+/// identically however many times it is sent, and retrying only delays the error the user
+/// needs to see.
+fn worth_retrying(e: &SttError) -> bool {
+    match e {
+        SttError::Network(_) => true,
+        SttError::Provider { status, .. } => *status == 429 || *status >= 500,
+        _ => false,
+    }
+}
+
+/// Run `attempt` until it succeeds or the retries run out.
+///
+/// This exists because of measured behaviour, not caution. Against this machine's
+/// corporate proxy, identical requests succeed roughly two times in five and otherwise
+/// fail with a bare connection reset — while curl through the same proxy succeeds every
+/// time. Whatever the underlying cause, a dictation tool that loses three utterances in
+/// five is unusable, and the audio is already captured by the time this runs.
+///
+/// The backoff also covers 429, which this resource returns readily: three quick
+/// dictations in a row are enough to trigger it.
+pub(super) fn with_retry<T>(
+    mut attempt: impl FnMut() -> Result<T, SttError>,
+) -> Result<T, SttError> {
+    let mut delay = std::time::Duration::from_millis(200);
+    let mut last = None;
+
+    for i in 0..ATTEMPTS {
+        match attempt() {
+            Ok(v) => return Ok(v),
+            Err(e) if worth_retrying(&e) && i + 1 < ATTEMPTS => {
+                last = Some(e);
+                std::thread::sleep(delay);
+                delay *= 3;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last.expect("the loop only exits here after a retryable failure"))
+}
+
 /// A boundary that cannot appear in binary WAV data, since it is ASCII-only and long.
 pub(super) fn multipart_boundary() -> String {
     // Uniqueness only has to hold within one request; a counter plus the current time is
@@ -179,4 +226,63 @@ mod tests {
         assert_ne!(multipart_boundary(), multipart_boundary());
     }
 
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn a_transient_failure_is_retried_and_can_succeed() {
+        let calls = Cell::new(0);
+        let out = with_retry(|| {
+            calls.set(calls.get() + 1);
+            if calls.get() < 3 {
+                Err(SttError::Network("reset".into()))
+            } else {
+                Ok("transcript")
+            }
+        });
+        assert_eq!(out.unwrap(), "transcript");
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn a_bad_key_is_not_retried() {
+        // Retrying a 401 only delays the error the user needs to see.
+        let calls = Cell::new(0);
+        let out: Result<(), _> = with_retry(|| {
+            calls.set(calls.get() + 1);
+            Err(SttError::Provider { status: 401, message: "unauthorised".into() })
+        });
+        assert!(out.is_err());
+        assert_eq!(calls.get(), 1, "a permanent failure must be reported immediately");
+    }
+
+    #[test]
+    fn rate_limiting_is_retried() {
+        let calls = Cell::new(0);
+        let out = with_retry(|| {
+            calls.set(calls.get() + 1);
+            if calls.get() < 2 {
+                Err(SttError::Provider { status: 429, message: "slow down".into() })
+            } else {
+                Ok(())
+            }
+        });
+        assert!(out.is_ok());
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn retries_are_bounded_and_report_the_last_failure() {
+        let calls = Cell::new(0);
+        let out: Result<(), _> = with_retry(|| {
+            calls.set(calls.get() + 1);
+            Err(SttError::Network("still down".into()))
+        });
+        assert!(matches!(out, Err(SttError::Network(_))));
+        assert_eq!(calls.get(), ATTEMPTS, "must give up rather than loop forever");
+    }
 }
