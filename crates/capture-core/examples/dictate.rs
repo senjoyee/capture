@@ -17,6 +17,7 @@ use capture_core::audio::{
 };
 use capture_core::hotkey::{Binding, HotkeyHook};
 use capture_core::inject::{Injection, Method, inject};
+use capture_core::metrics::{Latencies, Stage, Timeline};
 use capture_core::ptt::Action;
 use capture_core::stt::{AzureTranscriber, Transcriber};
 use capture_core::target::TargetIdentity;
@@ -41,6 +42,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut target: Option<TargetIdentity> = None;
     let mut probe: Option<SinkProbe> = None;
     let mut started: Option<Instant> = None;
+    let mut latencies = Latencies::new();
 
     loop {
         let action = match actions.recv_timeout(Duration::from_millis(250)) {
@@ -76,7 +78,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             Action::StopAndProcess => {
+                // G1's clock starts at key release, not at the start of speaking: time
+                // spent talking is the user's, not Capture's.
+                let mut timeline = Timeline::start();
                 let finished = engine.end(Outcome::Process)?;
+                timeline.mark(Stage::Capture);
                 let spoke_for = started.take().map(|s| s.elapsed()).unwrap_or_default();
                 let Some(p) = probe.take() else { continue };
 
@@ -92,6 +98,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // Downmix and resample on this thread, not the audio thread (invariant 1).
                 let mut mono = Vec::new();
                 Resampler::new(format).process(&native, &mut mono);
+                timeline.mark(Stage::Resample);
 
                 let t0 = Instant::now();
                 let text = match transcriber.transcribe(&mono, resample::output_format()) {
@@ -108,6 +115,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 };
                 let stt_ms = t0.elapsed().as_millis();
+                timeline.mark(Stage::Transcribe);
 
                 let text = text.trim();
                 if text.is_empty() {
@@ -128,7 +136,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // where typing fails, and one paste is a single operation regardless of
                 // length. It also touches the user's clipboard, which §7.6 requires be
                 // disclosed — the line printed below is Phase 1's version of that.
-                match inject(text, &t, Method::Clipboard) {
+                let injected = inject(text, &t, Method::Clipboard);
+                // Verification happens inside inject(), so this covers both it and the
+                // paste. Splitting them would mean exposing a path that injects without
+                // verifying, which invariant 4 forbids.
+                timeline.mark(Stage::Inject);
+
+                match injected {
                     Ok(Injection::Inserted { chars, method }) => {
                         println!("✓ inserted {chars} chars into {}", t.exe);
                         if method.touches_clipboard() {
@@ -140,6 +154,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             "  spoke {:.1}s, waited {stt_ms} ms after release",
                             spoke_for.as_secs_f64()
                         );
+                        latencies.record(&timeline);
+                        println!("  {}", timeline.summary());
+                        if latencies.count() % 5 == 0 {
+                            print!("
+{}", latencies.report());
+                        }
                     }
                     Ok(Injection::Blocked { current }) => {
                         // G2 holding, visibly. §7.6 says hold the text and offer
