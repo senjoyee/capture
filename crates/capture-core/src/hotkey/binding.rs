@@ -19,6 +19,7 @@ impl Key {
     pub const R: Key = Key(0x52);
     pub const E: Key = Key(0x45);
     pub const V: Key = Key(0x56);
+    pub const W: Key = Key(0x57);
     /// Right Shift — the default dictate binding. A modifier-only hold, which is the
     /// ergonomic §7.8 wants and which Whispr's `global-shortcut` plugin could not express
     /// at all (§4.15). This is a large part of why Capture owns its keyboard hook.
@@ -65,20 +66,23 @@ impl Binding {
 
     /// The dictate binding's default (§7.8).
     ///
-    /// Hold Right Shift. Chosen over a chord because a chord has to be held for the whole
-    /// utterance and `Ctrl+Shift+Space` collides with parameter hints in common editors.
+    /// Hold `Ctrl+Shift+W`.
     ///
-    /// Being modifier-only, it is deliberately **not** swallowed — Shift keeps working
-    /// normally. The cost is that holding it in a text-focused window still means Shift to
-    /// that window, so Shift+arrow selection and similar remain live during a dictation.
-    /// That is the accepted trade for a key comfortable enough to hold.
+    /// Being a chord it **is** swallowed, which matters more than usual here: browsers
+    /// bind `Ctrl+Shift+W` to close-window. Capture intercepts it before the browser sees
+    /// it, so dictating into a browser does not close it. If that interception ever
+    /// regressed, the failure would be spectacular rather than subtle.
+    ///
+    /// Two earlier defaults were tried and rejected: `Ctrl+Shift+Space` collides with
+    /// parameter hints in common editors, and a bare Right Shift hold proved awkward in
+    /// practice.
     ///
     /// Whispr's README documented `Ctrl+Alt+Space` while the code registered
     /// `Ctrl+Shift+W` (§4.14). There is exactly one definition here, and the settings UI
     /// and any documentation read it rather than restating it.
     #[must_use]
     pub const fn dictate_default() -> Self {
-        Self::new(Key::RIGHT_SHIFT, Modifiers::NONE)
+        Self::new(Key::W, Modifiers::ctrl_shift())
     }
 
     /// Whether this binding is a bare modifier key held on its own, which needs different
@@ -123,15 +127,15 @@ mod tests {
 
     #[test]
     fn the_documented_default_is_the_only_definition() {
-        assert_eq!(Binding::dictate_default().to_string(), "RightShift");
+        assert_eq!(Binding::dictate_default().to_string(), "Ctrl+Shift+W");
         assert_eq!(Binding::default(), Binding::dictate_default());
     }
 
     #[test]
-    fn the_default_is_a_modifier_only_hold_so_it_is_never_swallowed() {
-        // Shift has to keep working while bound. If this ever became a swallowed binding,
-        // holding it would break capital letters in the window being dictated into.
-        assert!(Binding::dictate_default().is_modifier_only());
+    fn the_default_is_a_chord_so_it_is_swallowed() {
+        // This one matters beyond tidiness: browsers bind Ctrl+Shift+W to close-window.
+        // If the default stopped being swallowed, dictating into a browser would close it.
+        assert!(!Binding::dictate_default().is_modifier_only());
     }
 
     #[test]
