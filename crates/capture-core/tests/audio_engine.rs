@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use capture_core::audio::engine::FakeSource;
 use capture_core::audio::sink::{FailingSink, SinkProbe};
-use capture_core::audio::{AudioEngine, DeviceFormat, EngineError, Outcome};
+use capture_core::audio::{
+    AudioEngine, DeviceFormat, EngineError, MonoAudio, Outcome, TARGET_RATE,
+};
 
 /// A fake device producing a recognisable ramp, at a realistic default format.
 fn source() -> FakeSource {
@@ -181,6 +183,126 @@ fn shutdown_is_idempotent() {
     let mut engine = engine();
     engine.shutdown();
     engine.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// MonoAudio — resampling on the consumer thread, during the recording.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn audio_arrives_already_at_16_khz_mono() {
+    // The point of the sink. Phase 1 kept 48 kHz 4-channel samples and converted the lot
+    // after key release, inside G1's budget; this converts each batch as it arrives.
+    let mut engine = AudioEngine::start(
+        Box::new(FakeSource {
+            format: DeviceFormat::new(48_000, 4),
+            samples: vec![0.25; 4_096],
+            repeat: true,
+        }),
+        Duration::from_millis(750),
+    )
+    .unwrap();
+    settle();
+
+    let audio = MonoAudio::new();
+    engine.begin(vec![audio.sink()]).unwrap();
+    settle();
+    let finished = engine.end(Outcome::Process).unwrap();
+
+    let mono = audio.take();
+    assert!(!mono.is_empty(), "the sink must have accumulated audio");
+    assert_eq!(MonoAudio::format(), DeviceFormat::new(TARGET_RATE, 1));
+
+    // 48 kHz across 4 channels is 192,000 samples per second in; 16,000 out. The ratio is
+    // the evidence that both the downmix and the rate conversion actually happened —
+    // either one alone would give 4x or 3x, not 12x.
+    let ratio = finished.samples as f64 / mono.len() as f64;
+    assert!((ratio - 12.0).abs() < 0.5, "expected ~12x reduction, got {ratio:.2}x");
+
+    // Constant input, so after the filter's start-up transient the output is that constant.
+    assert!(
+        mono[mono.len() / 2..].iter().all(|s| (s - 0.25).abs() < 0.01),
+        "a constant input must survive at its own level"
+    );
+}
+
+#[test]
+fn resampling_happens_during_the_recording_not_after_it() {
+    // The latency claim, asserted rather than assumed: samples are already converted and
+    // waiting before `end` is ever called. If conversion were deferred to `take`, the
+    // buffer would still be empty here.
+    let mut engine = engine();
+    settle();
+
+    let audio = MonoAudio::new();
+    engine.begin(vec![audio.sink()]).unwrap();
+    settle();
+
+    assert!(!audio.is_empty(), "16 kHz samples must be accumulating while the key is still held");
+
+    engine.end(Outcome::Process).unwrap();
+}
+
+#[test]
+fn a_discarded_recording_leaves_no_audio_behind() {
+    // G4: a cancelled dictation is not left sitting in memory until the next one
+    // overwrites it.
+    let mut engine = engine();
+    settle();
+
+    let audio = MonoAudio::new();
+    engine.begin(vec![audio.sink()]).unwrap();
+    settle();
+    assert!(!audio.is_empty());
+
+    engine.end(Outcome::Discard).unwrap();
+    assert!(audio.is_empty(), "Esc must clear the buffer, not merely skip injection");
+}
+
+#[test]
+fn the_sink_follows_a_device_change_across_pause_and_resume() {
+    // The resampler is built from the format `begin` reports, never cached from the last
+    // recording — the default input may have been switched while paused.
+    #[derive(Debug)]
+    struct SwitchingSource {
+        opens: usize,
+    }
+
+    impl capture_core::audio::CaptureSource for SwitchingSource {
+        fn open(
+            &mut self,
+            producer: capture_core::audio::ring::Producer,
+        ) -> Result<capture_core::audio::OpenStream, EngineError> {
+            self.opens += 1;
+            // 16 kHz mono first (a passthrough), then 48 kHz stereo (6:1).
+            let format = if self.opens == 1 {
+                DeviceFormat::new(16_000, 1)
+            } else {
+                DeviceFormat::new(48_000, 2)
+            };
+            let mut inner = FakeSource { format, samples: vec![0.3; 4_096], repeat: true };
+            capture_core::audio::CaptureSource::open(&mut inner, producer)
+        }
+    }
+
+    let mut engine =
+        AudioEngine::start(Box::new(SwitchingSource { opens: 0 }), Duration::from_millis(750))
+            .unwrap();
+    engine.pause().unwrap();
+    engine.resume().unwrap();
+    settle();
+
+    let audio = MonoAudio::new();
+    engine.begin(vec![audio.sink()]).unwrap();
+    settle();
+    let finished = engine.end(Outcome::Process).unwrap();
+    let mono = audio.take();
+
+    let ratio = finished.samples as f64 / mono.len() as f64;
+    assert!(
+        (ratio - 6.0).abs() < 0.5,
+        "the sink must resample for the reopened device (6x), not the original (1x); got {ratio:.2}x"
+    );
 }
 
 // ---------------------------------------------------------------------------

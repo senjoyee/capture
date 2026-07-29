@@ -11,10 +11,7 @@
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
-use capture_core::audio::sink::SinkProbe;
-use capture_core::audio::{
-    AudioEngine, DEFAULT_PREROLL, DefaultInputDevice, Outcome, Resampler, resample,
-};
+use capture_core::audio::{AudioEngine, DEFAULT_PREROLL, DefaultInputDevice, MonoAudio, Outcome};
 use capture_core::hotkey::{Binding, HotkeyHook};
 use capture_core::inject::{Injection, Method, inject};
 use capture_core::metrics::{Latencies, Stage, Timeline};
@@ -40,7 +37,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Bound at hotkey-down and re-verified before injection. Holding it here, rather than
     // re-reading focus at the end, is the whole of G2 (§4.2).
     let mut target: Option<TargetIdentity> = None;
-    let mut probe: Option<SinkProbe> = None;
+    // Resampling happens inside the sink, on the consumer thread, while the user is still
+    // speaking. By key release there is nothing left to convert — which is why
+    // `Stage::Resample` below now measures a hand-off rather than 4.6 million samples of
+    // filtering.
+    let mut audio: Option<MonoAudio> = None;
     let mut started: Option<Instant> = None;
     let mut latencies = Latencies::new();
 
@@ -64,15 +65,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         target = None;
                     }
                 }
-                let p = SinkProbe::new();
-                engine.begin(vec![p.sink()])?;
-                probe = Some(p);
+                let a = MonoAudio::new();
+                engine.begin(vec![a.sink()])?;
+                audio = Some(a);
                 started = Some(Instant::now());
             }
 
             Action::Discard => {
                 engine.end(Outcome::Discard).ok();
-                probe = None;
+                audio = None;
                 target = None;
                 println!("✗ cancelled — nothing injected");
             }
@@ -84,24 +85,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let finished = engine.end(Outcome::Process)?;
                 timeline.mark(Stage::Capture);
                 let spoke_for = started.take().map(|s| s.elapsed()).unwrap_or_default();
-                let Some(p) = probe.take() else { continue };
+                let Some(a) = audio.take() else { continue };
 
-                let native = p.log().frames;
-                let seconds = native.len() as f64 / format.samples_per_second() as f64;
+                // Already 16 kHz mono: the sink converted each batch as it arrived.
+                let mono = a.take();
+                timeline.mark(Stage::Resample);
+
+                let seconds = mono.len() as f64 / MonoAudio::format().samples_per_second() as f64;
                 println!(
-                    "■ captured {:.1}s ({} samples, {} sink errors)",
+                    "■ captured {:.1}s ({} native samples in, {} at 16 kHz mono, {} sink errors)",
                     seconds,
                     finished.samples,
+                    mono.len(),
                     finished.errors.len()
                 );
 
-                // Downmix and resample on this thread, not the audio thread (invariant 1).
-                let mut mono = Vec::new();
-                Resampler::new(format).process(&native, &mut mono);
-                timeline.mark(Stage::Resample);
-
                 let t0 = Instant::now();
-                let text = match transcriber.transcribe(&mono, resample::output_format()) {
+                let text = match transcriber.transcribe(&mono, MonoAudio::format()) {
                     Ok(t) => t,
                     Err(e) => {
                         // G3 in Phase 1 is only partly honoured: the audio is still in
@@ -157,8 +157,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         latencies.record(&timeline);
                         println!("  {}", timeline.summary());
                         if latencies.count() % 5 == 0 {
-                            print!("
-{}", latencies.report());
+                            print!(
+                                "
+{}",
+                                latencies.report()
+                            );
                         }
                     }
                     Ok(Injection::Blocked { current }) => {

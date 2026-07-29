@@ -551,3 +551,79 @@ Known carried into Phase 2:
 - G3 is only partly honoured: a transcription failure loses the audio, because the spool is Phase 5.
 - G1 is not addressed at all: transcription cannot start until the user stops speaking.
 - Latency instrumentation is still missing, against the standing rule to instrument from Phase 0.
+
+---
+
+### 2026-07-29 - Resampling moves into a sink, converting during the recording
+
+Decision: `MonoAudio` (in `audio/sink.rs`) is a `FrameSink` that owns a `Resampler` and converts
+each batch to 16 kHz mono as the consumer thread drains it. `examples/dictate.rs` no longer keeps
+native-format samples and resamples them after key release.
+
+Reason: G1's clock starts at key release, so anything done after that point is latency the user
+experiences. A 24-second dictation on this machine's 48 kHz 4-channel device is 4.6 million
+samples to filter and decimate, all of it inside the budget. Done per batch, each conversion
+happens a few milliseconds after the microphone produced the audio, and by key release there is
+nothing left to do. Measured at 457 ms in a debug build before the change; the release profile
+would have cut that, but not to zero, and zero is available for free.
+
+Two consequences beyond latency. Memory: only the 16 kHz mono result is retained, a twelfth of
+the native audio on this device. Streaming: PRODUCT.md §5.1's transcription-while-speaking needs
+16 kHz frames as they arrive rather than a buffer at the end, so this is the shape it plugs into
+whichever way the Azure realtime question is settled.
+
+Alternatives considered:
+- **Leave it and rely on `--release`.** Cheaper, and it would have got the number small. But the
+  work stays on the wrong side of key release, and the streaming path would need this sink anyway.
+- **Resample inside the engine rather than in a sink.** Rejected: §5.5 requires the spool to be
+  independent of the STT path, and the spool wants native or near-native audio. Making the engine
+  resample would force one format on every sink.
+- **Also move WAV encoding.** Deferred. `Transcriber::transcribe` takes `&[f32]`, so incremental
+  encoding means changing that trait boundary, and the streaming work will rewrite it. Once, later.
+
+Tradeoff: the pre-roll burst is now filtered inside the `Begin` arm of the consumer loop, so a
+recording starts with up to 750 ms of audio to convert in one go. That is before key release and
+therefore off the budget, but it briefly stalls the drain loop; `Producer::dropped()` is the
+canary if it ever matters.
+
+Applies To:
+- `capture-core::audio::sink::MonoAudio`, `capture-core::audio::resample`
+- `PRODUCT.md` §5.1, §5.5, §7.1; Phase 2 and Phase 5
+
+---
+
+### 2026-07-29 - Three latency and correctness fixes found while moving resampling
+
+Status note. All three were found by review before the sink was written, not by running it.
+
+1. **`Resampler::process` discarded partial frames.** `chunks_exact` drops its remainder and
+   nothing carried it into the next call, so any call ending mid-frame lost those samples *and*
+   shifted the channel alignment of everything after it. Dormant while `dictate.rs` called
+   `process` once on a whole recording; fatal per batch, because `ring::Consumer::pop` is
+   sample-granular and on a 4-channel device three pops in four end mid-frame. Measured against
+   a 2-channel stream in chunks of 7: 6,857 output samples where 8,000 were expected.
+
+   The chunk-invariance test passed against this. It used `chunks(2 * 511)` with two channels —
+   1,022 is always even, so every call was frame-aligned and the property was never exercised.
+   The test now sweeps channel counts 1/2/4 against chunk sizes 7/13/997, all coprime with the
+   frame sizes.
+
+2. **`PreRoll::snapshot` could start mid-frame.** Once the ring wraps, its oldest retained sample
+   sits at an arbitrary offset. Capacity is a whole number of frames, so the fix is to advance
+   the start to the next frame boundary and return whole frames only — costing up to 21
+   microseconds at 48 kHz, against a channel-rotated downmix of the entire pre-roll, which is
+   precisely the first syllable §5.2 exists to protect.
+
+3. **The consumer loop truncated every recording's tail.** `End` finished the recording using
+   only what the previous drain had moved, so audio delivered between that drain and the command
+   arriving was dropped — up to one cpal buffer period. Usually trailing silence, but not always,
+   and G3 does not have a "usually" clause. `End` now drains once more before finishing.
+
+The general lesson, and the reason this is recorded rather than just committed: all three were
+invisible under the single call pattern the code happened to use, and (1) had a test that
+asserted the right property with inputs that could not violate it. A test whose inputs cannot
+express the failure is not evidence.
+
+Applies To:
+- `capture-core::audio::{resample, preroll, engine}`
+- The standing rule "tests come with the logic": inputs have to be able to fail

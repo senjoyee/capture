@@ -289,23 +289,7 @@ fn consumer_loop(
     loop {
         // Drain the ring first, so that a Begin arriving now sees a pre-roll that is as
         // current as possible.
-        let mut moved = 0usize;
-        loop {
-            let n = consumer.pop(&mut scratch);
-            if n == 0 {
-                break;
-            }
-            let frames = &scratch[..n];
-            preroll.write(frames);
-            if let Some(a) = active.as_mut() {
-                a.feed(frames);
-            }
-            level.store(rms(frames).to_bits(), Ordering::Relaxed);
-            moved += n;
-            if n < scratch.len() {
-                break;
-            }
-        }
+        let moved = drain(&mut consumer, &mut scratch, &mut preroll, &mut active, &level);
 
         match rx.try_recv() {
             Ok(Command::Begin { mut sinks }) => {
@@ -326,6 +310,13 @@ fn consumer_loop(
                 active = Some(a);
             }
             Ok(Command::End { outcome, reply }) => {
+                // Drain once more before finishing. The user releases the key at some
+                // arbitrary point in this loop's cycle, so between the drain above and
+                // this command arriving, the device has almost certainly delivered
+                // another buffer period. Finishing without it truncates the tail of every
+                // recording by up to one cpal period — usually the last few milliseconds
+                // of the final word.
+                drain(&mut consumer, &mut scratch, &mut preroll, &mut active, &level);
                 if let Some(a) = active.take() {
                     let _ = reply.send(a.finish(outcome));
                 }
@@ -372,6 +363,35 @@ fn consumer_loop(
                 }
                 return;
             }
+        }
+    }
+}
+
+/// Move everything available out of the ring into the pre-roll and the active recording.
+///
+/// Returns how many samples moved, which the caller uses to decide whether to sleep.
+fn drain(
+    consumer: &mut ring::Consumer,
+    scratch: &mut [f32],
+    preroll: &mut PreRoll,
+    active: &mut Option<Active>,
+    level: &AtomicU32,
+) -> usize {
+    let mut moved = 0usize;
+    loop {
+        let n = consumer.pop(scratch);
+        if n == 0 {
+            return moved;
+        }
+        let frames = &scratch[..n];
+        preroll.write(frames);
+        if let Some(a) = active.as_mut() {
+            a.feed(frames);
+        }
+        level.store(rms(frames).to_bits(), Ordering::Relaxed);
+        moved += n;
+        if n < scratch.len() {
+            return moved;
         }
     }
 }

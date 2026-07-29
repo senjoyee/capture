@@ -6,9 +6,13 @@
 //!   device callback ──push──▶ [ lock-free SPSC ring ] ──pop──▶ consumer thread
 //!   (invariant 1:                                                 │
 //!    push and nothing else)                                       ├─▶ pre-roll (§5.2)
-//!                                                                 ├─▶ sink: spool  (Phase 2)
-//!                                                                 └─▶ sink: STT    (Phase 2)
+//!                                                                 ├─▶ sink: 16 kHz mono
+//!                                                                 └─▶ sink: spool     (Phase 5)
 //! ```
+//!
+//! Sinks convert as frames arrive, not after the key is released: [`sink::MonoAudio`]
+//! resamples each batch a few milliseconds after the microphone produced it, so the work
+//! is finished before G1's clock starts.
 //!
 //! One consumer thread exists for the lifetime of the engine. **No thread or task is
 //! spawned per recording**, which is how §4.4 — Whispr leaking a 15 Hz emitter on every
@@ -27,7 +31,7 @@ pub use device::DefaultInputDevice;
 pub use engine::{AudioEngine, EngineError, FinishedRecording};
 pub use preroll::{DEFAULT_PREROLL, PreRoll};
 pub use resample::{Resampler, TARGET_RATE};
-pub use sink::{FrameSink, Outcome, SinkError};
+pub use sink::{FrameSink, MonoAudio, Outcome, SinkError};
 
 /// The format the device actually opened with.
 ///

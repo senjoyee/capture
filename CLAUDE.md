@@ -26,11 +26,17 @@ crates/capture-core/            the headless core — invariant 15, no UI depend
                                 injection. HWND crosses the boundary as isize.
   src/audio/ring.rs             lock-free SPSC. The audio callback's only capability.
   src/audio/preroll.rs          rolling pre-roll, sized from the device format.
-  src/audio/sink.rs             FrameSink. Independent sinks, not a tee (§5.5).
+  src/audio/sink.rs             FrameSink. Independent sinks, not a tee (§5.5). MonoAudio
+                                resamples per batch, during the recording — so the work is
+                                done before G1's clock starts at key release.
   src/audio/engine.rs           the one consumer thread + FakeSource for tests.
   src/audio/device.rs           the real cpal capture source.
   src/audio/resample.rs         downmix + 16 kHz, anti-aliased. Hand-written; see DECISIONS.
+                                Chunk-invariant: batch boundaries come from a sample-granular
+                                ring, so partial frames carry across calls.
   src/audio/wav.rs              16-bit PCM WAV for upload.
+  src/metrics.rs                per-stage Timeline + percentile Latencies. G1 is a
+                                distribution, so a mean would hide the tail p95 constrains.
   src/hotkey/                   WH_KEYBOARD_LL. The audit surface — read its module docs.
   src/inject/                   G2's enforcement point. inject() is the only entry and
                                 always re-verifies. Clipboard is the default method.
@@ -42,9 +48,8 @@ crates/capture-core/            the headless core — invariant 15, no UI depend
   tests/leaks.rs                the §4.4 guard. Own binary: it counts process threads.
 ```
 
-Where the next things go: `metrics` (phase 2 — and overdue, the standing rule says instrument
-from phase 0), `transform` (phase 4), `queue` (phase 5), `store` (phase 6) — all under
-`crates/capture-core/src/`, per `PRODUCT.md` §7.1.
+Where the next things go: `transform` (phase 4), `queue` (phase 5), `store` (phase 6) — all
+under `crates/capture-core/src/`, per `PRODUCT.md` §7.1.
 
 ---
 

@@ -201,8 +201,8 @@ impl Fir {
             };
             // Hamming window, to trade a little transition width for far better stopband
             // attenuation than the rectangular truncation would give.
-            let w = 0.54
-                - 0.46 * (2.0 * std::f64::consts::PI * i as f64 / (TAPS - 1) as f64).cos();
+            let w =
+                0.54 - 0.46 * (2.0 * std::f64::consts::PI * i as f64 / (TAPS - 1) as f64).cos();
             let v = sinc * w;
             sum += v;
             *tap = v as f32;

@@ -214,7 +214,12 @@ mod tests {
         assert_eq!(snap.len() % CHANNELS, 0, "a snapshot must hold whole frames");
         for (i, s) in snap.iter().enumerate() {
             let channel = ((s.fract() * 10.0).round() as usize) % CHANNELS;
-            assert_eq!(channel, i % CHANNELS, "sample {i} is channel {channel}, not {}", i % CHANNELS);
+            assert_eq!(
+                channel,
+                i % CHANNELS,
+                "sample {i} is channel {channel}, not {}",
+                i % CHANNELS
+            );
         }
     }
 
