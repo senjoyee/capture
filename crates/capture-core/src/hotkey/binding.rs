@@ -41,6 +41,11 @@ impl Modifiers {
     pub const NONE: Modifiers = Modifiers { ctrl: false, shift: false, alt: false, win: false };
 
     #[must_use]
+    pub const fn ctrl() -> Self {
+        Modifiers { ctrl: true, shift: false, alt: false, win: false }
+    }
+
+    #[must_use]
     pub const fn ctrl_shift() -> Self {
         Modifiers { ctrl: true, shift: true, alt: false, win: false }
     }
@@ -66,23 +71,30 @@ impl Binding {
 
     /// The dictate binding's default (§7.8).
     ///
-    /// Hold `Ctrl+Shift+W`.
+    /// Hold `Ctrl+W`.
     ///
-    /// Being a chord it **is** swallowed, which matters more than usual here: browsers
-    /// bind `Ctrl+Shift+W` to close-window. Capture intercepts it before the browser sees
-    /// it, so dictating into a browser does not close it. If that interception ever
-    /// regressed, the failure would be spectacular rather than subtle.
+    /// **This binding is only safe because it is swallowed.** `Ctrl+W` closes the tab or
+    /// document in most applications, so the interception in
+    /// [`crate::hotkey`]'s hook is the only thing standing between a dictation and a
+    /// closed window. Two consequences follow, and neither is theoretical:
     ///
-    /// Two earlier defaults were tried and rejected: `Ctrl+Shift+Space` collides with
-    /// parameter hints in common editors, and a bare Right Shift hold proved awkward in
-    /// practice.
+    /// - If the swallow ever regresses, every dictation destroys the user's work. The test
+    ///   below asserts this binding is a chord, which is what makes it swallowable.
+    /// - While Capture is **not running** nothing intercepts it, so the muscle memory this
+    ///   binding trains is actively dangerous. That is a product problem rather than a code
+    ///   one: it argues for the tray presence and autostart of a later phase, so that
+    ///   "Capture is running" is the normal state rather than something to remember.
+    ///
+    /// Three earlier defaults were tried and rejected: `Ctrl+Shift+Space` collides with
+    /// parameter hints in common editors, a bare Right Shift hold proved awkward, and
+    /// `Ctrl+Shift+W` closes browser windows.
     ///
     /// Whispr's README documented `Ctrl+Alt+Space` while the code registered
     /// `Ctrl+Shift+W` (§4.14). There is exactly one definition here, and the settings UI
     /// and any documentation read it rather than restating it.
     #[must_use]
     pub const fn dictate_default() -> Self {
-        Self::new(Key::W, Modifiers::ctrl_shift())
+        Self::new(Key::W, Modifiers::ctrl())
     }
 
     /// Whether this binding is a bare modifier key held on its own, which needs different
@@ -127,15 +139,18 @@ mod tests {
 
     #[test]
     fn the_documented_default_is_the_only_definition() {
-        assert_eq!(Binding::dictate_default().to_string(), "Ctrl+Shift+W");
+        assert_eq!(Binding::dictate_default().to_string(), "Ctrl+W");
         assert_eq!(Binding::default(), Binding::dictate_default());
     }
 
     #[test]
     fn the_default_is_a_chord_so_it_is_swallowed() {
-        // This one matters beyond tidiness: browsers bind Ctrl+Shift+W to close-window.
-        // If the default stopped being swallowed, dictating into a browser would close it.
+        // The most consequential test in this file. Ctrl+W closes the tab or document in
+        // most applications, so being swallowed is the only thing that makes this binding
+        // survivable. A modifier-only binding is never swallowed; if the default ever
+        // became one, every dictation would destroy the user's work.
         assert!(!Binding::dictate_default().is_modifier_only());
+        assert!(Binding::dictate_default().modifiers.ctrl);
     }
 
     #[test]
