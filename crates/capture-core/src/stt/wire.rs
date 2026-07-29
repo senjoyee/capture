@@ -6,44 +6,37 @@
 
 use super::SttError;
 
-/// Build an agent that validates certificates against the **operating system's** trust
-/// store rather than a bundled root list.
+/// Build the HTTP agent used by every cloud provider.
 ///
-/// This is not a preference. On a managed Windows machine a TLS-inspecting proxy — Zscaler
-/// here — terminates the connection and re-signs it with a private root installed in the
-/// Windows certificate store, which appears in no bundled root list. With rustls's built-in
-/// roots the handshake is refused and surfaces as a bare connection reset, which reads as a
-/// network fault rather than a trust decision. SChannel sees the same roots the rest of the
-/// machine does.
+/// Two settings here were both established empirically against a managed corporate
+/// machine, and both are easy to get wrong in the opposite direction:
+///
+/// **rustls, not native-tls.** The instinct on a machine behind a TLS-inspecting proxy is
+/// to switch to the OS trust store, since a private root that only exists in the Windows
+/// certificate store would defeat a bundled root list. That instinct is wrong here: this
+/// proxy CONNECT-tunnels rather than re-signing, so TLS is end-to-end with the real
+/// certificate and the bundled roots are correct. Worse, native-tls *fails* through this
+/// proxy while rustls succeeds — measured, both providers, with and without an explicit
+/// proxy.
+///
+/// **Proxy from the environment.** Constructing a `Config` by hand drops the proxy ureq
+/// would otherwise take from `HTTPS_PROXY`, and a direct connection is reset.
+///
+/// Both failures arrive as a bare `os error 10054` with nothing in it about TLS or
+/// proxying, which is why they are documented here rather than left to be rediscovered.
 pub(super) fn agent(timeout: std::time::Duration) -> ureq::Agent {
-    let tls = ureq::tls::TlsConfig::builder()
-        .provider(ureq::tls::TlsProvider::NativeTls)
-        .build();
     ureq::Agent::new_with_config(
         ureq::config::Config::builder()
             .timeout_global(Some(timeout))
-            .tls_config(tls)
-            // Building a Config by hand drops the proxy ureq would otherwise pick up from
-            // the environment, and on a managed machine that is the only route out: the
-            // corporate proxy CONNECT-tunnels everything and a direct connection is reset.
-            // The reset arrives as a bare io error with nothing in it about proxying,
-            // which is why this cost an afternoon rather than a minute.
-            .proxy(
-                ureq::Proxy::try_from_env().or_else(|| {
-                    std::env::var("HTTPS_PROXY")
-                        .or_else(|_| std::env::var("https_proxy"))
-                        .ok()
-                        .and_then(|u| ureq::Proxy::new(&u).ok())
-                }),
-            )
+            .proxy(ureq::Proxy::try_from_env())
             .build(),
     )
 }
 
 /// A boundary that cannot appear in binary WAV data, since it is ASCII-only and long.
 pub(super) fn multipart_boundary() -> String {
-    // Uniqueness only has to hold within one request. A counter plus the current time is
-    // ample and avoids pulling in a random-number dependency for it.
+    // Uniqueness only has to hold within one request; a counter plus the current time is
+    // ample and avoids a random-number dependency for it.
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -54,8 +47,6 @@ pub(super) fn multipart_boundary() -> String {
     format!("----capture{t:x}{n:x}")
 }
 
-/// Multipart body for providers that select the model in the URL rather than the body
-/// (Azure OpenAI).
 pub(super) fn multipart_body_no_model(boundary: &str, audio: &[u8]) -> Vec<u8> {
     build(boundary, None, audio)
 }
@@ -79,6 +70,7 @@ fn build(boundary: &str, model: Option<&str>, audio: &[u8]) -> Vec<u8> {
     if let Some(model) = model {
         field("model", model, &mut body);
     }
+
     // English only, per the decision of 2026-07-28. Naming the language rather than
     // letting the model detect it removes a class of error where a noisy first syllable
     // is read as another language.

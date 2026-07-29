@@ -19,7 +19,7 @@ cloud-stt = ["dep:ureq", "dep:serde_json"]
 cpal = "0.18"
 serde_json = { version = "1", optional = true }
 thiserror.workspace = true
-ureq = { version = "3", optional = true, features = ["native-tls"] }
+ureq = { version = "3", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
