@@ -12,7 +12,7 @@ invariant turns out to be wrong, change it deliberately and record why in
 
 ## Structure
 
-Phase 0 only. Phases are `PRODUCT.md` §10.
+Phases 0 and 1. Phases are `PRODUCT.md` §10.
 
 ```
 Cargo.toml                      workspace; capture-overlay and capture-settings join at
@@ -28,14 +28,23 @@ crates/capture-core/            the headless core — invariant 15, no UI depend
   src/audio/preroll.rs          rolling pre-roll, sized from the device format.
   src/audio/sink.rs             FrameSink. Independent sinks, not a tee (§5.5).
   src/audio/engine.rs           the one consumer thread + FakeSource for tests.
+  src/audio/device.rs           the real cpal capture source.
+  src/audio/resample.rs         downmix + 16 kHz, anti-aliased. Hand-written; see DECISIONS.
+  src/audio/wav.rs              16-bit PCM WAV for upload.
+  src/hotkey/                   WH_KEYBOARD_LL. The audit surface — read its module docs.
+  src/inject/                   G2's enforcement point. inject() is the only entry and
+                                always re-verifies. Clipboard is the default method.
+  src/stt/models.rs             THE config table (invariant 7). Nothing else names a model.
+  src/stt/                      Transcriber trait + Azure and OpenAI implementations.
+  examples/dictate.rs           Phase 1's deliverable: hold, speak, text appears.
   tests/ptt.rs                  transitions, the double-tap race, property tests.
   tests/audio_engine.rs         pre-roll inclusion, sink independence, ordering.
   tests/leaks.rs                the §4.4 guard. Own binary: it counts process threads.
 ```
 
-Where the next things go: `stt` (phases 1–2), `inject` (phase 1), `metrics` (phase 2),
-`transform` (phase 4), `queue` (phase 5), `store` (phase 6) — all under `crates/capture-core/src/`,
-per `PRODUCT.md` §7.1.
+Where the next things go: `metrics` (phase 2 — and overdue, the standing rule says instrument
+from phase 0), `transform` (phase 4), `queue` (phase 5), `store` (phase 6) — all under
+`crates/capture-core/src/`, per `PRODUCT.md` §7.1.
 
 ---
 

@@ -477,3 +477,52 @@ number that justifies one of the three options above.
 Applies To:
 - Phase 1, Phase 2
 - `PRODUCT.md` §5.1, §7.3, G1
+
+---
+
+### 2026-07-29 - Clipboard paste is the default injection method, not SendInput
+
+Decision:
+Inject text by clipboard paste. `SendInput` Unicode typing remains implemented and remains the
+right default in principle, but is not used until §9.4's testing establishes where it works.
+
+Reason:
+Measured failure, twice, on the first host tried. A 98-character dictation arrived in Notepad as its
+first fourteen characters followed by garbage. Reducing the batch from 512 events to 32 with a 2 ms
+pause changed the shape of the corruption rather than removing it: the next attempt produced
+`This eeeeeeeeeeeerything` from a correct 92-character transcript — most characters dropped, one
+repeated. Dropped characters and a stuck repeat are not a pacing problem, so further tuning was
+guesswork.
+
+One paste is a single operation regardless of length. It is also a single undo unit, which §5.3
+requires and which `SendInput` cannot guarantee — the tension recorded in `inject/mod.rs` when the
+injector was first written. Choosing the clipboard resolves that tension in §5.3's favour.
+
+Capture is unusually bad at synthetic typing for a structural reason worth recording: its own
+`WH_KEYBOARD_LL` hook sits in the path of every synthetic keystroke it sends. The hook rejects
+injected input immediately, but that is still a round trip per event, and a dictation is hundreds of
+events.
+
+Alternatives Considered:
+- Keep tuning `SendInput` batch size and pacing: two attempts moved the failure around rather than
+  fixing it, and the symptom does not match a rate limit.
+- UI Automation `TextPattern` (§7.6's second method): the cleanest insertion available and still
+  unbuilt. §9.5 has to establish how often it is actually exposed before it is worth the work. It
+  remains the best candidate for displacing the clipboard.
+
+Tradeoff:
+This inverts §7.6's stated preference order, and the reason that order exists is real: every
+dictation now passes through the system clipboard, so any installed clipboard manager retains a
+permanent copy. §4.6 calls that out as a genuine privacy leak that is invisible to the user. The
+mitigations §7.6 demands are all implemented — all formats saved and restored, completion detected
+by `GetClipboardSequenceNumber` rather than a fixed sleep, no unbounded wait, and the method
+reported so the user can be told — but the leak to a third-party clipboard manager is inherent to
+the method and cannot be mitigated, only disclosed.
+
+Revisit when §9.4 has real data on which hosts accept synthesised typing, and when §9.5 says whether
+UI Automation is broadly available. Per-app method override is already a planned Phase 6 setting
+(§8.2), which is the mechanism for using the best method per host rather than one default.
+
+Applies To:
+- `capture-core::inject`
+- `PRODUCT.md` §5.3, §7.6, §9.4, §9.5; Phase 6's per-app rules
