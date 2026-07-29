@@ -35,6 +35,17 @@ pub enum Stage {
     /// Re-verifying the target window (G2).
     Verify,
     /// Delivering the text.
+    ///
+    /// Slightly pessimistic against G1's wording. G1 is "to text on **screen**", and with
+    /// clipboard injection the text is on screen as soon as the host services the paste —
+    /// before the settle delay and the clipboard restore that this measurement includes.
+    /// Roughly 60 ms of what is counted here happens after the user has already seen their
+    /// dictation.
+    ///
+    /// Left as-is deliberately. Splitting it would need `inject` to report an intermediate
+    /// instant, and the split is worth ~60 ms against a p50 that transcription alone
+    /// already exceeds — so it would buy precision on a number that is not the problem.
+    /// Worth revisiting if transcription ever drops far enough to make it the difference.
     Inject,
 }
 

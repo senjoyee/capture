@@ -35,7 +35,8 @@ pub use azure::AzureTranscriber;
 pub use openai::OpenAiTranscriber;
 
 pub use models::{
-    AzureDeployment, SttModel, Streaming, TranscriptionSpeed, live_cost_multiple, model_for,
+    AZURE_AUDIO_DEPLOYMENTS, AzureDeployment, SttModel, Streaming, TranscriptionSpeed,
+    azure_audio_deployment, live_cost_multiple, model_for,
 };
 
 use crate::audio::DeviceFormat;

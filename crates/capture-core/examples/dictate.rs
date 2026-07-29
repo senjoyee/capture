@@ -29,7 +29,21 @@ use capture_core::stt::{AzureTranscriber, Transcriber};
 use capture_core::target::TargetIdentity;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let transcriber = AzureTranscriber::from_env()?;
+    // An optional deployment name, so the two audio deployments on the resource can be
+    // compared without a rebuild. The name is resolved against the config table rather
+    // than passed through, so an unknown one fails here instead of as a 404 per dictation.
+    let transcriber = match std::env::args().nth(1) {
+        None => AzureTranscriber::from_env()?,
+        Some(name) => {
+            let Some(d) = capture_core::stt::azure_audio_deployment(&name) else {
+                let known: Vec<&str> =
+                    capture_core::stt::AZURE_AUDIO_DEPLOYMENTS.iter().map(|d| d.name).collect();
+                eprintln!("unknown deployment `{name}`. Known: {}", known.join(", "));
+                std::process::exit(2);
+            };
+            AzureTranscriber::from_env_with_deployment(d)?
+        }
+    };
     let binding = Binding::dictate_default();
 
     let mut engine = AudioEngine::start(Box::new(DefaultInputDevice::new()), DEFAULT_PREROLL)?;

@@ -721,3 +721,61 @@ than a larger global default every application pays for.
 Applies To:
 - `capture-core::inject::clipboard`
 - `PRODUCT.md` §7.6, §9.4; Phase 6's per-app rules
+
+---
+
+### 2026-07-29 - Phase 2 measured: G1 is not met with batch transcription, and cannot be
+
+Status note, and the finding Phase 2 existed to produce. Twenty dictations in one session, on
+the target machine, release build:
+
+```
+20 dictations
+  total       p50 682ms  p95 883ms
+  capture     p50 0ms    p95 2ms
+  resample    p50 0ms    p95 0ms
+  transcribe  p50 606ms  p95 808ms
+  inject      p50 75ms   p95 80ms
+  G1: NOT met
+```
+
+Against G1's "p50 under 600 ms, p95 under 1.2 s, from key release to text on screen":
+
+- **p95 is met**, 883 ms against 1.2 s, with margin.
+- **p50 is not**, 682 ms against 600 ms.
+
+The decisive number is not the 82 ms gap. It is that **transcription alone, at 606 ms p50,
+exceeds the entire 600 ms budget.** Capture, resample, verify and inject could all be zero and
+p50 would still miss. No further local optimisation can reach G1 while transcription begins at
+key release.
+
+`PRODUCT.md` §2 said so before any of this was built: the targets "are achievable only if
+transcription overlaps with speaking rather than starting after it." Phase 2 has now measured
+what the document predicted, which is the most useful thing an exit criterion can do.
+
+For the record, today's progression on the same machine, all release builds:
+
+| | p50 total | dominant cost |
+|---|---|---|
+| start of Phase 2 | 4639 ms | resample 457, transcribe 2655, inject 1524 |
+| after the injection and release-profile fixes | ~2800 ms | transcribe |
+| after resampling moved into a sink | — | transcribe |
+| after the HTTP agent was pooled | 682 ms | transcribe 606 |
+
+6.8x, and every remaining millisecond that is not transcription totals 76 ms.
+
+The Azure resource was re-listed today and carries no realtime or streaming audio deployment —
+only `whisper` and `gpt-4o-mini-transcribe`, both batch. So §5.1's overlap cannot be served as
+the resource stands. Three options, for the user to decide:
+
+1. **Deploy a realtime model** on the resource. What §5.1 assumes; the only path that meets G1
+   as written.
+2. **OpenAI-direct for the streaming path.** `OpenAiTranscriber` exists and the config table
+   already carries a `Streaming::Live` entry; it needs a separate key.
+3. **Restate G1.** A deliberate revision recorded here is a legitimate outcome, and the charter
+   says invariants may be changed deliberately rather than softened silently.
+
+Recorded now rather than after the decision, so that the measurement stands on its own.
+
+Applies To:
+- `PRODUCT.md` §2 (G1), §5.1, §10's Phase 2 exit criterion

@@ -173,6 +173,16 @@ pub fn default_azure_deployment() -> AzureDeployment {
     AZURE_AUDIO_DEPLOYMENTS[0]
 }
 
+/// Look up an audio deployment by the name it was created with on the resource.
+///
+/// The lookup lives here rather than at the call site so that invariant 7 holds in the
+/// direction it actually breaks: a caller comparing against a string literal it wrote
+/// itself is a second place that names a model.
+#[must_use]
+pub fn azure_audio_deployment(name: &str) -> Option<AzureDeployment> {
+    AZURE_AUDIO_DEPLOYMENTS.iter().copied().find(|d| d.name == name)
+}
+
 /// The user-facing latency/cost choice (§8.2's Transcription tab).
 ///
 /// Presented as a single checkbox — "transcribe while I speak" — because that is the
