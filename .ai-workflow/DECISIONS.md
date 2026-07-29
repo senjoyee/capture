@@ -441,3 +441,39 @@ Applies To:
 - Supersedes the ordering in "Local-first transcription is a supported path, not a fallback"
   (2026-07-28) and in "Local by default, cloud behind the traits" (2026-07-28)
 - `PRODUCT.md` §5.6, §9.1, §9.2, §9.3
+
+---
+
+### 2026-07-29 - Live transcription deferred; batch is the Phase 1 and Phase 2 baseline
+
+Decision:
+Ship batch transcription against the Azure `whisper` deployment. Live transcription — audio sent
+while the user is still speaking — is deferred to a later phase and kept as a feature, not dropped.
+
+Reason:
+Queried directly, the Azure resource has exactly two audio deployments, `whisper` and
+`gpt-4o-mini-transcribe`. Neither accepts audio as it is captured; both take a completed recording.
+So §5.1's overlap of transcription with speech cannot be served by this resource as configured, and
+G1's budget rests on that overlap.
+
+Deferring rather than dropping, because the seam already exists: `TranscriptionSpeed` selects by
+capability and `StreamingTranscriber` is specified. The work is a provider implementation, not a
+redesign.
+
+Alternatives Considered:
+- Deploy a realtime audio model on the Azure resource: depends on subscription and region, and is
+  the user's call rather than a code change.
+- Use OpenAI direct for the live path only: the provider abstraction supports it and this is the
+  case it was built for. Needs a second credential.
+- Restate G1's budget now: premature. Nothing has been measured yet, and §10 puts the measurement
+  in Phase 2. Restating a target before measuring it would be guessing in the other direction.
+
+Tradeoff:
+Post-release wait scales with utterance length — Whispr's §4.1 problem, knowingly carried for now.
+Acceptable while Phase 1 proves G2, and it is the first thing Phase 2 has to confront. Phase 2's
+latency instrumentation becomes more important, not less: it is what turns "this feels slow" into a
+number that justifies one of the three options above.
+
+Applies To:
+- Phase 1, Phase 2
+- `PRODUCT.md` §5.1, §7.3, G1
