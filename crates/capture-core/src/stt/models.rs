@@ -137,17 +137,37 @@ pub struct AzureDeployment {
 }
 
 /// Audio deployments present on the resource.
+///
+/// Read from the live resource on 2026-07-29 via
+/// `GET {endpoint}/openai/deployments?api-version=2023-03-15-preview`. Note the api-version:
+/// the data-plane deployments listing 404s on 2024-06-01, which is the version used for
+/// transcription itself.
+///
+/// **There is no realtime or live transcription deployment on this resource.** Nothing in
+/// the list streams audio as it is captured, so §5.1's overlap of transcription with
+/// speech — the basis of G1's budget — cannot be served here as configured. See
+/// [`TranscriptionSpeed::Live`].
 pub const AZURE_AUDIO_DEPLOYMENTS: &[AzureDeployment] = &[
     AzureDeployment { name: "whisper", label: "Whisper" },
-    AzureDeployment { name: "gpt-4o-transcribe", label: "GPT-4o Transcribe" },
+    AzureDeployment { name: "gpt-4o-mini-transcribe", label: "GPT-4o mini Transcribe" },
+];
+
+/// Chat deployments present on the resource, for Phase 4's conditional refine pass.
+///
+/// Listed from the same query. Recorded now because the listing was made now; Phase 4
+/// re-verifies before depending on any of them.
+pub const AZURE_CHAT_DEPLOYMENTS: &[AzureDeployment] = &[
+    AzureDeployment { name: "gpt-5.4-mini", label: "GPT-5.4 mini" },
+    AzureDeployment { name: "gpt-5.4-nano", label: "GPT-5.4 nano" },
+    AzureDeployment { name: "gpt-5.4", label: "GPT-5.4" },
+    AzureDeployment { name: "gpt-5.6-luna", label: "GPT-5.6 Luna" },
+    AzureDeployment { name: "DeepSeek-V4-Flash", label: "DeepSeek V4 Flash" },
 ];
 
 /// The audio deployment used unless the user picks another.
 ///
-/// `whisper` because it is the one the user's other project verified against this
-/// resource. Its note there — that the gpt-4o-transcribe family rejects
-/// `response_format=verbose_json` — does not apply to Capture, which needs plain text and
-/// never asks for segment timestamps.
+/// `whisper` because it is the deployment verified working against this resource end to
+/// end. `gpt-4o-mini-transcribe` is also present and untried.
 #[must_use]
 pub fn default_azure_deployment() -> AzureDeployment {
     AZURE_AUDIO_DEPLOYMENTS[0]
@@ -166,6 +186,9 @@ pub enum TranscriptionSpeed {
     Standard,
     /// Transcribe while the user is still speaking (§5.1), so only the tail remains on
     /// release. This is what makes G1's budget reachable, and it costs more per minute.
+    ///
+    /// **Not available on the configured Azure resource** — see [`AZURE_AUDIO_DEPLOYMENTS`].
+    /// Selecting it currently only affects the OpenAI-direct path.
     Live,
 }
 
