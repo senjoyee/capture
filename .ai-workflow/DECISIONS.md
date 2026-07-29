@@ -305,7 +305,9 @@ Reason:
 Three things decided this.
 
 First, measurement of the actual constraint. The LLM pass is the only stage that threatens G1's
-p50 < 600 ms, and that is true whether it runs locally or in the cloud: cloud costs a network round
+p50 (600 ms when this was written; revised to 800 ms on 2026-07-29 — the reasoning below is
+unaffected, only the number), and that is true whether it runs locally or in the cloud: cloud
+costs a network round
 trip, and local costs inference on a machine with no CUDA. §7.4.4 requires the *complete* output
 before the validation gate, so it cannot be streamed into the injector to hide the latency. Going
 local does not buy latency here; it buys privacy and predictability, at the cost of resident memory

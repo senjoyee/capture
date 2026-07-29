@@ -304,7 +304,15 @@ New capability, justified by the guarantees rather than by feature parity.
 ### 5.1 Streaming transcription (G1)
 
 Audio is transcribed while the user is still speaking. On release, only the tail remains. This
-is what makes the latency budget reachable and it is the highest-value single change.
+is the highest-value single change available, and it is what would restore §2's original
+p50 of 600 ms.
+
+**Not built, and not currently buildable here.** Phase 2 measured batch transcription at 606 ms
+p50 — more than §2's original whole budget — and the configured Azure resource carries no
+realtime audio deployment, only `whisper` and `gpt-4o-mini-transcribe`. §2's p50 was revised to
+800 ms on 2026-07-29 as a result, and this section is the route back. It needs either a realtime
+deployment on the resource or the OpenAI-direct path, which is why the decision record lists both
+rather than assuming one.
 
 ### 5.2 Pre-roll buffer (G1)
 

@@ -4,10 +4,11 @@
 //! exit criterion, which is **G2, not G1**: speech reaches the right window, or it does
 //! not land at all.
 //!
-//! Phase 2 has since made it the latency harness too. Capture, resample and inject are
-//! all off the critical path now; transcription is not, because it cannot start until you
-//! stop speaking. That is Whispr's structural problem (§4.1) and what §5.1's streaming
-//! exists to fix.
+//! Phase 2 has since made it the latency harness too, and it is what produced the
+//! measurement behind §2's revision of 2026-07-29. Capture, resample and inject are all
+//! off the critical path; transcription is not, because it cannot start until you stop
+//! speaking. That is Whispr's structural problem (§4.1) and what §5.1's streaming would
+//! fix if a realtime deployment existed.
 //!
 //! Run it in **release**. A debug build's resampling and encoding are an order of
 //! magnitude slower than shipped code, so debug latency figures do not describe anything
@@ -15,6 +16,13 @@
 //!
 //! ```text
 //! cargo run --release -p capture-core --example dictate
+//! ```
+//!
+//! An optional argument names an audio deployment from [`capture_core::stt::models`],
+//! so the ones on the resource can be compared without a rebuild:
+//!
+//! ```text
+//! cargo run --release -p capture-core --example dictate -- whisper
 //! ```
 
 use std::sync::mpsc::RecvTimeoutError;
