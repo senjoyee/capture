@@ -421,6 +421,7 @@ fn run_message_loop() {
 #[cfg(test)]
 mod tests_support {
     use super::*;
+    use crate::hotkey::binding::Modifiers;
     use std::sync::mpsc::Receiver;
 
     fn all_down(_: u32) -> bool {
@@ -448,12 +449,20 @@ mod tests_support {
         (state, rx)
     }
 
+    /// A *chord* binding, used by the tests that assert swallowing.
+    ///
+    /// Not `Binding::dictate_default()`: the default is a modifier-only hold, which is
+    /// deliberately never swallowed, so it cannot exercise the swallow path.
+    pub(super) fn chord() -> Binding {
+        Binding::new(crate::hotkey::binding::Key::SPACE, Modifiers::ctrl_shift())
+    }
+
     pub(super) fn state_all_modifiers_down() -> (HookState, Receiver<Action>) {
-        build(Binding::dictate_default(), all_down)
+        build(chord(), all_down)
     }
 
     pub(super) fn state_no_modifiers_down() -> (HookState, Receiver<Action>) {
-        build(Binding::dictate_default(), none_down)
+        build(chord(), none_down)
     }
 
     pub(super) fn modifier_probe(down: bool) -> fn(u32) -> bool {
@@ -480,8 +489,11 @@ mod tests {
         build(binding, modifier_probe(modifiers_down))
     }
 
+    /// A chord binding with its modifiers held. Used by the swallow tests; the shipped
+    /// default is modifier-only and takes the never-swallowed path instead, which
+    /// `a_modifier_only_binding_is_never_swallowed` covers.
     fn default_state() -> (HookState, Receiver<Action>) {
-        state_with(Binding::dictate_default(), true)
+        state_with(chord(), true)
     }
 
     #[test]
@@ -506,7 +518,7 @@ mod tests {
     fn the_bound_key_without_its_modifiers_is_left_alone() {
         // Space is Space when Ctrl+Shift are not held. Swallowing it would make the
         // machine unusable.
-        let (mut s, rx) = state_with(Binding::dictate_default(), false);
+        let (mut s, rx) = state_with(chord(), false);
         assert!(!s.on_key(Key::SPACE.0, true));
         assert!(rx.try_recv().is_err(), "no capture may start");
         assert_eq!(s.ptt.state(), State::Idle);
@@ -515,7 +527,7 @@ mod tests {
     #[test]
     fn a_release_without_a_matching_press_is_left_alone() {
         // The user pressed Space normally, then held Ctrl+Shift before releasing it.
-        let (mut s, _rx) = state_with(Binding::dictate_default(), false);
+        let (mut s, _rx) = state_with(chord(), false);
         assert!(!s.on_key(Key::SPACE.0, false));
     }
 
