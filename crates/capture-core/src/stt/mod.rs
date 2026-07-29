@@ -129,10 +129,12 @@ mod tests {
         unsafe { std::env::set_var("CAPTURE_TEST_KEY", "\"abc123\"") };
         assert_eq!(key_from_env("CAPTURE_TEST_KEY").unwrap(), "abc123");
 
+        // SAFETY: no other test reads or writes this variable.
         unsafe { std::env::set_var("CAPTURE_TEST_KEY", "  abc123
 ") };
         assert_eq!(key_from_env("CAPTURE_TEST_KEY").unwrap(), "abc123");
 
+        // SAFETY: no other test reads or writes this variable.
         unsafe { std::env::set_var("CAPTURE_TEST_KEY", "'abc123'") };
         assert_eq!(key_from_env("CAPTURE_TEST_KEY").unwrap(), "abc123");
     }
