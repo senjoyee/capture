@@ -45,10 +45,7 @@ impl OpenAiTranscriber {
     }
 
     pub fn from_env_with_model(model: SttModel) -> Result<Self, SttError> {
-        let api_key = std::env::var(OPENAI_KEY_ENV)
-            .ok()
-            .filter(|k| !k.trim().is_empty())
-            .ok_or(SttError::MissingKey)?;
+        let api_key = super::key_from_env(OPENAI_KEY_ENV)?;
         Ok(Self { api_key, model })
     }
 

@@ -48,10 +48,7 @@ impl AzureTranscriber {
     }
 
     pub fn from_env_with_deployment(deployment: AzureDeployment) -> Result<Self, SttError> {
-        let api_key = std::env::var(AZURE_KEY_ENV)
-            .ok()
-            .filter(|k| !k.trim().is_empty())
-            .ok_or(SttError::MissingKey)?;
+        let api_key = super::key_from_env(AZURE_KEY_ENV)?;
         Ok(Self {
             api_key,
             endpoint: AZURE_ENDPOINT.to_owned(),

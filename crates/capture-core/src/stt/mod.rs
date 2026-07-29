@@ -40,6 +40,30 @@ pub use models::{
 
 use crate::audio::DeviceFormat;
 
+/// Read an API key from the environment, tolerating how keys are usually stored.
+///
+/// Values copied out of a `.env` file are often still wrapped in quotes, because some
+/// shells strip them on load and others do not — the same file works under bash and sends
+/// `"sk-..."` under PowerShell. The provider then returns 401, which reads as a wrong key
+/// rather than a quoting problem and sends you looking in the wrong place.
+///
+/// Trailing whitespace is stripped for the same reason: it survives a copy-paste and is
+/// invisible.
+pub(crate) fn key_from_env(var: &str) -> Result<String, SttError> {
+    let raw = std::env::var(var).map_err(|_| SttError::MissingKey)?;
+    let trimmed = raw.trim();
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| trimmed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .unwrap_or(trimmed);
+
+    if unquoted.is_empty() {
+        return Err(SttError::MissingKey);
+    }
+    Ok(unquoted.to_owned())
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum SttError {
     #[error(
@@ -95,6 +119,29 @@ mod tests {
         let msg = SttError::MissingKey.to_string();
         assert!(msg.contains(models::OPENAI_KEY_ENV));
         assert!(msg.contains("never stores it"));
+    }
+
+    #[test]
+    fn quotes_and_whitespace_around_a_key_are_stripped() {
+        // The bug this prevents: a .env value stays quoted under PowerShell but not under
+        // bash, so the same file works in one shell and returns 401 in the other.
+        // SAFETY: no other test reads or writes this variable.
+        unsafe { std::env::set_var("CAPTURE_TEST_KEY", "\"abc123\"") };
+        assert_eq!(key_from_env("CAPTURE_TEST_KEY").unwrap(), "abc123");
+
+        unsafe { std::env::set_var("CAPTURE_TEST_KEY", "  abc123
+") };
+        assert_eq!(key_from_env("CAPTURE_TEST_KEY").unwrap(), "abc123");
+
+        unsafe { std::env::set_var("CAPTURE_TEST_KEY", "'abc123'") };
+        assert_eq!(key_from_env("CAPTURE_TEST_KEY").unwrap(), "abc123");
+    }
+
+    #[test]
+    fn an_empty_or_quote_only_key_is_treated_as_missing() {
+        // SAFETY: no other test reads or writes this variable.
+        unsafe { std::env::set_var("CAPTURE_TEST_EMPTY", "\"\"") };
+        assert!(matches!(key_from_env("CAPTURE_TEST_EMPTY"), Err(SttError::MissingKey)));
     }
 
     #[test]
