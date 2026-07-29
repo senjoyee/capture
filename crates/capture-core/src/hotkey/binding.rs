@@ -71,10 +71,10 @@ impl Binding {
 
     /// The dictate binding's default (§7.8).
     ///
-    /// Hold `Ctrl+W`.
+    /// Hold `Ctrl+Shift+W`.
     ///
-    /// **This binding is only safe because it is swallowed.** `Ctrl+W` closes the tab or
-    /// document in most applications, so the interception in
+    /// **This binding is only safe because it is swallowed.** `Ctrl+Shift+W` closes the
+    /// window in Chrome and Edge, so the interception in
     /// [`crate::hotkey`]'s hook is the only thing standing between a dictation and a
     /// closed window. Two consequences follow, and neither is theoretical:
     ///
@@ -85,16 +85,16 @@ impl Binding {
     ///   one: it argues for the tray presence and autostart of a later phase, so that
     ///   "Capture is running" is the normal state rather than something to remember.
     ///
-    /// Three earlier defaults were tried and rejected: `Ctrl+Shift+Space` collides with
-    /// parameter hints in common editors, a bare Right Shift hold proved awkward, and
-    /// `Ctrl+Shift+W` closes browser windows.
+    /// Two earlier defaults were tried and rejected: `Ctrl+Shift+Space` collides with
+    /// parameter hints in common editors, and a bare Right Shift hold proved awkward in
+    /// practice.
     ///
     /// Whispr's README documented `Ctrl+Alt+Space` while the code registered
     /// `Ctrl+Shift+W` (§4.14). There is exactly one definition here, and the settings UI
     /// and any documentation read it rather than restating it.
     #[must_use]
     pub const fn dictate_default() -> Self {
-        Self::new(Key::W, Modifiers::ctrl())
+        Self::new(Key::W, Modifiers::ctrl_shift())
     }
 
     /// Whether this binding is a bare modifier key held on its own, which needs different
@@ -139,18 +139,19 @@ mod tests {
 
     #[test]
     fn the_documented_default_is_the_only_definition() {
-        assert_eq!(Binding::dictate_default().to_string(), "Ctrl+W");
+        assert_eq!(Binding::dictate_default().to_string(), "Ctrl+Shift+W");
         assert_eq!(Binding::default(), Binding::dictate_default());
     }
 
     #[test]
     fn the_default_is_a_chord_so_it_is_swallowed() {
-        // The most consequential test in this file. Ctrl+W closes the tab or document in
-        // most applications, so being swallowed is the only thing that makes this binding
+        // The most consequential test in this file. Ctrl+Shift+W closes the window in
+        // Chrome and Edge, so being swallowed is the only thing that makes this binding
         // survivable. A modifier-only binding is never swallowed; if the default ever
-        // became one, every dictation would destroy the user's work.
+        // became one, dictating into a browser would close it.
         assert!(!Binding::dictate_default().is_modifier_only());
         assert!(Binding::dictate_default().modifiers.ctrl);
+        assert!(Binding::dictate_default().modifiers.shift);
     }
 
     #[test]
