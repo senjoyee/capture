@@ -12,11 +12,26 @@ use super::InjectError;
 
 /// Maximum key events per `SendInput` call.
 ///
-/// The call is atomic with respect to other threads' input, so a smaller batch means a
-/// smaller window in which the user's own typing could interleave — but a batch per
-/// character would make interleaving far more likely. This is a compromise, and §9.4's
-/// testing should revisit it against real hosts.
-const BATCH: usize = 512;
+/// Small on purpose, and this number is the fix for a real defect: at 512 a 98-character
+/// dictation went into Notepad as its first fourteen characters followed by garbage. A
+/// single `SendInput` carrying ~200 events delivers them with no gap at all, and hosts
+/// that process input on their own message loop cannot keep up.
+///
+/// Capture makes this worse than most tools would: its own `WH_KEYBOARD_LL` hook is in
+/// the path of every synthetic keystroke it sends. The hook rejects injected input
+/// immediately, but it is still a round trip per event.
+///
+/// The counter-pressure is that `SendInput` is atomic per call, so smaller batches widen
+/// the window in which the user's own typing could interleave. 32 events is 16 characters,
+/// which keeps that window under a few milliseconds.
+const BATCH: usize = 32;
+
+/// Pause between batches, to let the receiving application drain its input queue.
+///
+/// The whole cost for a 98-character dictation is about 12 ms — invisible next to the
+/// transcription that precedes it, and the difference between text arriving and text
+/// arriving corrupted.
+const BATCH_PAUSE: std::time::Duration = std::time::Duration::from_millis(2);
 
 /// One synthesised keystroke.
 ///
@@ -81,6 +96,7 @@ pub(super) fn send_unicode(text: &str) -> Result<(), InjectError> {
 
         if batch.len() >= BATCH {
             flush(&mut batch)?;
+            std::thread::sleep(BATCH_PAUSE);
         }
     }
 
@@ -193,8 +209,19 @@ mod tests {
 
     #[test]
     fn text_longer_than_one_batch_still_encodes_completely() {
-        let long = "x".repeat(BATCH);
-        assert_eq!(encode(&long).len(), BATCH);
+        // A real dictation is many batches. The regression this guards is truncation at a
+        // batch boundary.
+        let long = "x".repeat(BATCH * 4 + 7);
+        assert_eq!(encode(&long).len(), BATCH * 4 + 7);
+    }
+
+    #[test]
+    fn a_typical_dictation_spans_several_batches() {
+        // The 98-character case that arrived corrupted. Two key events per character, so
+        // this must be split rather than sent as one burst.
+        let sentence = "I am talking, I am transcribing, I am talking, I am transcribing,                         I am talking, I am transcribing.";
+        let events = encode(sentence).len() * 2;
+        assert!(events > BATCH, "must be more than one batch, got {events} events");
     }
 
     #[test]
