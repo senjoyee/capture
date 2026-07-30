@@ -25,6 +25,20 @@ use std::time::{Duration, Instant};
 const INSERTED_DWELL: Duration = Duration::from_millis(1400);
 const INSERTED_DWELL_CLIPBOARD: Duration = Duration::from_millis(2600);
 
+/// Pill size in device-independent pixels. See [`OverlayState::size_dip`] for why the
+/// width is per-state rather than one constant.
+pub(crate) const DEFAULT_WIDTH_DIP: f32 = 380.0;
+pub(crate) const DEFAULT_HEIGHT_DIP: f32 = 64.0;
+/// Wide enough for §8.1's example copy plus a paste-anyway button and a dismiss control.
+pub(crate) const BLOCKED_WIDTH_DIP: f32 = 520.0;
+
+// Guards against a units mix-up: these are DIPs, so they must be plausible as logical
+// sizes rather than as pixels on any particular display. Checked at compile time, in every
+// build, not just under `cargo test`.
+const _: () = assert!(DEFAULT_WIDTH_DIP > 100.0 && DEFAULT_WIDTH_DIP < 800.0);
+const _: () = assert!(DEFAULT_HEIGHT_DIP > 20.0 && DEFAULT_HEIGHT_DIP < 200.0);
+const _: () = assert!(BLOCKED_WIDTH_DIP > DEFAULT_WIDTH_DIP && BLOCKED_WIDTH_DIP < 900.0);
+
 /// Whether the overlay is showing, and as what.
 ///
 /// §8.1 lists eight rows; four are implemented. The rest are named in this module's
@@ -76,6 +90,30 @@ pub enum OverlayState {
         since: Instant,
     },
 
+    /// §8.1's Blocked row: G2 refused the injection because focus moved.
+    ///
+    /// The first state that is not click-through and the first that is not the default
+    /// size, because it is the first that the user has to act on. It does not dismiss
+    /// itself: the text is being held, and a confirmation that vanishes on a timer would
+    /// throw away a dictation the user was just told was safe.
+    Blocked {
+        /// The executable the text was *meant* for — the identity captured at record
+        /// start, not whatever stole focus.
+        ///
+        /// §7.6 is explicit about this: "the overlay's message names the *captured* window
+        /// ('Slack is no longer active'), not `current` — the user is being told where
+        /// their text was going, not where their focus wandered to."
+        intended: Arc<str>,
+        /// Whether a paste-anyway attempt has already been refused.
+        ///
+        /// Windows may decline to restore focus, and the documentation is explicit that it
+        /// can do so even when every documented condition is met. When that happens the
+        /// copy changes from an offer into an instruction — click the window yourself,
+        /// then press this again — because a button that silently does nothing reads as
+        /// broken software rather than as a refused request.
+        retried: bool,
+    },
+
     /// §8.1's Inserted row: "Target app name, brief". Dismisses itself — see
     /// [`OverlayState::dwell`].
     Inserted {
@@ -116,6 +154,28 @@ impl OverlayState {
         matches!(self, OverlayState::Recording { .. } | OverlayState::Transcribing { .. })
     }
 
+    /// The pill's size in device-independent pixels, which is a property of the state.
+    ///
+    /// `Blocked` carries a sentence and two controls where the others carry a word and a
+    /// number, and §8.1's own example copy ("Focus changed — Slack is no longer active")
+    /// does not fit the default width before a button is added. Shrinking the copy to fit
+    /// would cost the dismiss control, which cannot be dropped: `Esc` is unavailable here,
+    /// because `Ptt::consumes_escape` is false once the key is released, so a click is the
+    /// only way out.
+    ///
+    /// The renderer is rebuilt when this changes. That is the same machinery a DPI change
+    /// already uses, so the cost is a rebuild on a transition the user is watching anyway.
+    #[must_use]
+    pub fn size_dip(&self) -> (f32, f32) {
+        match self {
+            OverlayState::Blocked { .. } => (BLOCKED_WIDTH_DIP, DEFAULT_HEIGHT_DIP),
+            OverlayState::Hidden
+            | OverlayState::Recording { .. }
+            | OverlayState::Transcribing { .. }
+            | OverlayState::Inserted { .. } => (DEFAULT_WIDTH_DIP, DEFAULT_HEIGHT_DIP),
+        }
+    }
+
     /// How long this state stays up on its own before the overlay hides itself, if at all.
     ///
     /// `None` means two different things, and both are correct: `Hidden` has nothing to
@@ -132,7 +192,10 @@ impl OverlayState {
             OverlayState::Inserted { clipboard: false, .. } => Some(INSERTED_DWELL),
             OverlayState::Hidden
             | OverlayState::Recording { .. }
-            | OverlayState::Transcribing { .. } => None,
+            | OverlayState::Transcribing { .. }
+            // Holding a dictation the user has not decided about. Timing out would discard
+            // text they were told was being kept.
+            | OverlayState::Blocked { .. } => None,
         }
     }
 
@@ -151,7 +214,100 @@ impl OverlayState {
             | OverlayState::Recording { .. }
             | OverlayState::Transcribing { .. }
             | OverlayState::Inserted { .. } => true,
+            // The state this method was written for. Every other row reports; this one
+            // asks, and a click-through window cannot be answered.
+            OverlayState::Blocked { .. } => false,
         }
+    }
+}
+
+/// A rectangle in device-independent pixels.
+///
+/// Defined once and used twice — `render` draws these and `window` hit-tests them. Two
+/// copies of the geometry would drift, and the symptom would be a button that is visibly
+/// in one place and clickable in another, which is a genuinely confusing thing to debug.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rect {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+impl Rect {
+    /// Whether a point in **physical pixels** falls inside this rectangle.
+    ///
+    /// Mouse messages arrive in physical pixels; this geometry is in DIPs. Converting the
+    /// point rather than the rectangle keeps the layout in one unit throughout.
+    #[must_use]
+    pub fn contains_px(&self, x: i32, y: i32, dpi: u32) -> bool {
+        let s = dpi as f32 / 96.0;
+        let (x, y) = (x as f32 / s, y as f32 / s);
+        x >= self.left && x < self.right && y >= self.top && y < self.bottom
+    }
+}
+
+/// What a click on the overlay landed on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hit {
+    PasteAnyway,
+    Dismiss,
+}
+
+/// Height of the controls on the `Blocked` row, and their inset from the pill's edge.
+const BUTTON_HEIGHT_DIP: f32 = 30.0;
+const BUTTON_MARGIN_DIP: f32 = 12.0;
+const PASTE_WIDTH_DIP: f32 = 108.0;
+const DISMISS_WIDTH_DIP: f32 = 34.0;
+
+impl OverlayState {
+    /// The clickable regions of this state, in DIPs.
+    ///
+    /// Empty for every click-through state, which is the invariant that keeps the two
+    /// concepts from drifting apart: a state with hit targets that passes clicks through
+    /// has controls the user can see and cannot press.
+    #[must_use]
+    pub fn hit_targets(&self) -> Vec<(Hit, Rect)> {
+        match self {
+            OverlayState::Blocked { .. } => {
+                let (w, h) = self.size_dip();
+                let top = (h - BUTTON_HEIGHT_DIP) / 2.0;
+                let bottom = top + BUTTON_HEIGHT_DIP;
+
+                let dismiss_right = w - BUTTON_MARGIN_DIP;
+                let dismiss_left = dismiss_right - DISMISS_WIDTH_DIP;
+                let paste_right = dismiss_left - BUTTON_MARGIN_DIP / 2.0;
+                let paste_left = paste_right - PASTE_WIDTH_DIP;
+
+                vec![
+                    (Hit::PasteAnyway, Rect {
+                        left: paste_left,
+                        top,
+                        right: paste_right,
+                        bottom,
+                    }),
+                    (Hit::Dismiss, Rect {
+                        left: dismiss_left,
+                        top,
+                        right: dismiss_right,
+                        bottom,
+                    }),
+                ]
+            }
+            OverlayState::Hidden
+            | OverlayState::Recording { .. }
+            | OverlayState::Transcribing { .. }
+            | OverlayState::Inserted { .. } => Vec::new(),
+        }
+    }
+
+    /// Which control, if any, a click in physical pixels landed on.
+    #[must_use]
+    pub fn hit_test(&self, x: i32, y: i32, dpi: u32) -> Option<Hit> {
+        self.hit_targets()
+            .into_iter()
+            .find(|(_, r)| r.contains_px(x, y, dpi))
+            .map(|(h, _)| h)
     }
 }
 
@@ -255,6 +411,109 @@ mod tests {
         let s = OverlayState::Transcribing { since: Instant::now() };
         assert!(s.animates());
         assert!(s.is_visible());
+    }
+
+    fn blocked(retried: bool) -> OverlayState {
+        OverlayState::Blocked { intended: "slack.exe".into(), retried }
+    }
+
+    #[test]
+    fn blocked_takes_clicks_and_every_other_state_does_not() {
+        // The reason `click_through` was made a per-state method in the first place, back
+        // when every state returned true and nothing exercised it.
+        assert!(!blocked(false).click_through());
+        assert!(!blocked(true).click_through());
+    }
+
+    #[test]
+    fn a_state_has_hit_targets_exactly_when_it_takes_clicks() {
+        // The two must agree. Controls on a click-through window are visible and
+        // unpressable; hit targets on a state that does not draw them are dead regions.
+        for state in [
+            OverlayState::Hidden,
+            OverlayState::Recording { since: Instant::now(), locked: false },
+            OverlayState::Transcribing { since: Instant::now() },
+            inserted(true),
+            blocked(false),
+            blocked(true),
+        ] {
+            assert_eq!(
+                state.click_through(),
+                state.hit_targets().is_empty(),
+                "{state:?} disagrees about whether it is interactive"
+            );
+        }
+    }
+
+    #[test]
+    fn blocked_never_dismisses_itself() {
+        // It is holding a dictation the user has not decided about. A dwell here would
+        // discard text they were just told was being kept.
+        assert_eq!(blocked(false).dwell(), None);
+        assert_eq!(blocked(true).dwell(), None);
+    }
+
+    #[test]
+    fn blocked_is_wider_than_the_other_states() {
+        // §8.1's example copy plus two controls does not fit the default width, and
+        // shrinking the copy would cost the dismiss control, which is the only way out.
+        let (blocked_w, blocked_h) = blocked(false).size_dip();
+        let (default_w, default_h) = inserted(false).size_dip();
+        assert!(blocked_w > default_w);
+        assert_eq!(blocked_h, default_h, "only the width changes; the pill stays one line");
+    }
+
+    #[test]
+    fn the_controls_sit_inside_the_pill_and_do_not_overlap() {
+        // A control drawn outside the bitmap is invisible but still clickable, which is
+        // the worst of both.
+        let state = blocked(false);
+        let (w, h) = state.size_dip();
+        let targets = state.hit_targets();
+        assert_eq!(targets.len(), 2);
+        for (hit, r) in &targets {
+            assert!(r.left >= 0.0 && r.right <= w, "{hit:?} escapes the pill horizontally");
+            assert!(r.top >= 0.0 && r.bottom <= h, "{hit:?} escapes the pill vertically");
+            assert!(r.left < r.right && r.top < r.bottom, "{hit:?} is inside out");
+        }
+        let paste = targets[0].1;
+        let dismiss = targets[1].1;
+        assert!(paste.right <= dismiss.left, "the two controls overlap");
+    }
+
+    #[test]
+    fn clicks_land_on_the_control_that_was_drawn_at_that_point() {
+        let state = blocked(false);
+        let paste = state.hit_targets()[0].1;
+
+        // At 96 dpi, DIPs and pixels are 1:1, so the centre of the drawn rect must hit.
+        let cx = ((paste.left + paste.right) / 2.0) as i32;
+        let cy = ((paste.top + paste.bottom) / 2.0) as i32;
+        assert_eq!(state.hit_test(cx, cy, 96), Some(Hit::PasteAnyway));
+
+        // And at 150% the same *physical* point is a different DIP, so the same control
+        // must be found at 1.5x the coordinates. This is the conversion that silently
+        // breaks on a secondary monitor if the point is not scaled.
+        assert_eq!(
+            state.hit_test((cx as f32 * 1.5) as i32, (cy as f32 * 1.5) as i32, 144),
+            Some(Hit::PasteAnyway)
+        );
+    }
+
+    #[test]
+    fn clicks_on_the_empty_part_of_the_pill_hit_nothing() {
+        // The message area is not a button. A click there must not paste, because paste is
+        // the irreversible one of the two actions on offer.
+        let state = blocked(false);
+        assert_eq!(state.hit_test(8, 8, 96), None);
+    }
+
+    #[test]
+    fn a_click_through_state_has_no_hit_test_result_anywhere() {
+        let state = OverlayState::Recording { since: Instant::now(), locked: false };
+        for (x, y) in [(0, 0), (100, 30), (379, 63)] {
+            assert_eq!(state.hit_test(x, y, 96), None);
+        }
     }
 
     #[test]

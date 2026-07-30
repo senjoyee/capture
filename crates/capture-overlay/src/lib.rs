@@ -24,9 +24,10 @@
 //!
 //! ## What is here
 //!
-//! §8.1 lists eight states. Four are implemented, and together they cover a whole
-//! successful dictation without the pill ever leaving the screen: **Recording** (with its
-//! **Locked** indicator), **Transcribing**, and **Inserted**.
+//! §8.1 lists eight states. Five are implemented. Four of them cover a whole successful
+//! dictation without the pill ever leaving the screen — **Recording** (with its **Locked**
+//! indicator), **Transcribing**, and **Inserted** — and **Blocked** covers the one failure
+//! G2 produces by design.
 //!
 //! That continuity is the design constraint, not a coincidence. `Inserted` was built
 //! second; adding it alone would have made the overlay hide at key-up, stay gone for a
@@ -36,11 +37,9 @@
 //!
 //! ## What is not here yet
 //!
-//! - **Preview** and **Blocked** carry controls the user has to click, which collides with
-//!   the click-through style this window is created with. The per-state mechanism for that
-//!   exists ([`state::OverlayState::click_through`]) but nothing exercises it yet.
-//!   `Blocked` is the next one worth building: G2 refusing an injection is currently
-//!   visible only in a console.
+//! - **Preview** (§5.4: the text, with accept/discard/edit) needs the text itself on the
+//!   pill and a third control. The click plumbing `Blocked` introduced is what it will be
+//!   built on.
 //! - **Failed** needs a retry that does not lose the audio, which is Phase 5's spool.
 //! - **Refining** belongs to Phase 4, which has no transform pass yet.
 
@@ -53,7 +52,25 @@ mod window;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicIsize, Ordering};
 
-pub use state::OverlayState;
+pub use state::{Hit, OverlayState, Rect};
+
+/// Something the user did to the overlay.
+///
+/// Only `Blocked` produces these today. The overlay reports the click and decides nothing:
+/// what "paste anyway" *means* — restore focus to the intended window, then run the normal
+/// injection path so G2 re-verifies — is the pipeline's business, and putting it here would
+/// give the renderer a say in where text lands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayEvent {
+    /// The user asked for the held text to be delivered to the window it was meant for.
+    ///
+    /// **Not an instruction to bypass G2.** The consumer is expected to call
+    /// `TargetIdentity::request_focus` and then `inject` unchanged, so re-verification
+    /// still runs and still has the final say (charter invariant 4).
+    PasteAnyway,
+    /// The user dismissed the overlay. Whatever was being held can be dropped.
+    Dismiss,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum OverlayError {
@@ -104,7 +121,11 @@ impl Overlay {
     ///
     /// Blocks until the window exists, so a [`Overlay::show`] immediately afterwards
     /// cannot race window creation.
-    pub fn spawn() -> Result<Self, OverlayError> {
+    ///
+    /// Returns the handle and the receiver for [`OverlayEvent`]s, the same shape as
+    /// `HotkeyHook::install`: the caller drives the overlay through the handle and hears
+    /// back through the channel.
+    pub fn spawn() -> Result<(Self, std::sync::mpsc::Receiver<OverlayEvent>), OverlayError> {
         window::spawn()
     }
 

@@ -37,14 +37,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetMessageW, GetWindowLongPtrW, HWND_TOPMOST, KillTimer, MSG,
     PostMessageW, PostQuitMessage, RegisterClassExW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
     SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, SW_HIDE, SW_SHOWNOACTIVATE,
-    TranslateMessage, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_TIMER, WNDCLASSEXW,
+    TranslateMessage, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONUP, WM_TIMER, WNDCLASSEXW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
 use crate::render::Renderer;
-use crate::{Overlay, OverlayError, OverlayState};
+use crate::state::Hit;
+use crate::{Overlay, OverlayError, OverlayEvent, OverlayState};
 
 /// Posted to wake the message loop when a command has been queued.
 ///
@@ -89,10 +90,15 @@ struct Win {
     dpi: u32,
     animating: bool,
     dwelling: bool,
+    /// Where clicks on the overlay's controls are reported. The window never acts on a
+    /// click itself — deciding what "paste anyway" means is the pipeline's job, not the
+    /// renderer's.
+    events: Sender<OverlayEvent>,
 }
 
-pub(crate) fn spawn() -> Result<Overlay, OverlayError> {
+pub(crate) fn spawn() -> Result<(Overlay, Receiver<OverlayEvent>), OverlayError> {
     let (tx, rx) = channel();
+    let (events_tx, events_rx) = channel();
     let level = Arc::new(AtomicU32::new(0));
     let hwnd_slot = Arc::new(AtomicIsize::new(0));
 
@@ -104,11 +110,13 @@ pub(crate) fn spawn() -> Result<Overlay, OverlayError> {
     let thread_hwnd = Arc::clone(&hwnd_slot);
     let thread = std::thread::Builder::new()
         .name("capture-overlay".into())
-        .spawn(move || thread_main(rx, thread_level, thread_hwnd, ready_tx))
+        .spawn(move || thread_main(rx, events_tx, thread_level, thread_hwnd, ready_tx))
         .map_err(|e| OverlayError::Thread(e.to_string()))?;
 
     match ready_rx.recv() {
-        Ok(Ok(())) => Ok(Overlay { tx, hwnd: hwnd_slot, level, thread: Some(thread) }),
+        Ok(Ok(())) => {
+            Ok((Overlay { tx, hwnd: hwnd_slot, level, thread: Some(thread) }, events_rx))
+        }
         Ok(Err(e)) => {
             let _ = thread.join();
             Err(e)
@@ -137,6 +145,7 @@ pub(crate) fn post_wake(hwnd: isize) {
 
 fn thread_main(
     rx: Receiver<Command>,
+    events: Sender<OverlayEvent>,
     level: Arc<AtomicU32>,
     hwnd_slot: Arc<AtomicIsize>,
     ready: Sender<Result<(), OverlayError>>,
@@ -151,7 +160,7 @@ fn thread_main(
         return;
     }
 
-    let mut win = match create(level) {
+    let mut win = match create(level, events) {
         Ok(w) => w,
         Err(e) => {
             let _ = ready.send(Err(e));
@@ -181,7 +190,7 @@ fn thread_main(
     unsafe { CoUninitialize() };
 }
 
-fn create(level: Arc<AtomicU32>) -> Result<Win, OverlayError> {
+fn create(level: Arc<AtomicU32>, events: Sender<OverlayEvent>) -> Result<Win, OverlayError> {
     // SAFETY: retrieving this module's own instance handle.
     let instance = unsafe { GetModuleHandleW(None) }
         .map_err(|e| OverlayError::Window(e.to_string()))?;
@@ -227,7 +236,8 @@ fn create(level: Arc<AtomicU32>) -> Result<Win, OverlayError> {
     // SAFETY: the window exists.
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
 
-    let renderer = Renderer::new(dpi)?;
+    // Built at the default size; `apply` rebuilds it when a state needs a different one.
+    let renderer = Renderer::new(dpi, OverlayState::Hidden.size_dip())?;
 
     Ok(Win {
         hwnd,
@@ -237,6 +247,7 @@ fn create(level: Arc<AtomicU32>) -> Result<Win, OverlayError> {
         dpi,
         animating: false,
         dwelling: false,
+        events,
     })
 }
 
@@ -277,6 +288,11 @@ fn message_loop(win: &mut Win, rx: &Receiver<Command>) {
             // rearranged. Both invalidate the render target's scale and the pill's
             // position, and both are §9.6's subject matter.
             WM_DPICHANGED | WM_DISPLAYCHANGE => rescale(win),
+            // A control was clicked. Only reachable when the current state is not
+            // click-through — `WS_EX_TRANSPARENT` means these messages go to the window
+            // underneath instead, which is why `set_click_through` and `hit_targets` have
+            // to agree (asserted in `state.rs`).
+            WM_LBUTTONUP => on_click(win, msg.lParam),
             _ => {}
         }
     }
@@ -316,6 +332,11 @@ fn apply(win: &mut Win, state: OverlayState) {
     // the style is set from the state rather than fixed at creation.
     set_click_through(win.hwnd, click_through);
 
+    // States are not all the same width (`Blocked` carries a sentence and two controls),
+    // and the render target is sized at construction. Must happen before `position`, which
+    // reads the renderer's pixel size to centre the pill.
+    rebuild_if_needed(win);
+
     if !visible {
         stop_animating(win);
         // SAFETY: the window exists and this thread owns it.
@@ -338,6 +359,39 @@ fn apply(win: &mut Win, state: OverlayState) {
     if let Some(d) = dwell {
         start_dwelling(win, d);
     }
+}
+
+/// Translate a click into an [`OverlayEvent`], if it landed on a control.
+///
+/// `WM_LBUTTONUP` rather than `WM_LBUTTONDOWN`: pressing and then dragging off a control
+/// should cancel, which is what every other button on the system does. Paste-anyway is
+/// irreversible, so the more forgiving of the two is the right one.
+fn on_click(win: &mut Win, lparam: LPARAM) {
+    let (x, y) = client_point(lparam);
+    let Some(hit) = win.state.hit_test(x, y, win.dpi) else {
+        return;
+    };
+    let event = match hit {
+        Hit::PasteAnyway => OverlayEvent::PasteAnyway,
+        Hit::Dismiss => OverlayEvent::Dismiss,
+    };
+    // A dead receiver means the consumer has gone away, which is not this thread's problem
+    // — the window stays up and the shutdown path will take it down.
+    let _ = win.events.send(event);
+}
+
+/// Extract the client-area coordinates packed into a mouse message's `LPARAM`.
+///
+/// The two halves are **signed** 16-bit values. Reading them as unsigned works fine on a
+/// primary monitor and breaks on a secondary one positioned to the left of it, where
+/// coordinates are legitimately negative and would come back as large positives — putting
+/// every click far outside every hit target, so the buttons would simply stop working on
+/// one monitor. `as i16` before widening is what makes the sign survive.
+fn client_point(lparam: LPARAM) -> (i32, i32) {
+    let packed = lparam.0 as u32;
+    let x = (packed & 0xFFFF) as u16 as i16;
+    let y = ((packed >> 16) & 0xFFFF) as u16 as i16;
+    (x as i32, y as i32)
 }
 
 fn set_click_through(hwnd: HWND, on: bool) {
@@ -395,18 +449,34 @@ fn stop_dwelling(win: &mut Win) {
 }
 
 /// Re-read the DPI and rebuild everything that depends on it.
+///
+/// The rebuild is sized from the **current state**, not from the default. Sizing it from
+/// the default here would mean a DPI change or a monitor rearrangement while `Blocked` is
+/// showing silently shrinks the pill back to the narrow width and crops its buttons off —
+/// while `hit_targets` still reports them where they ought to be, so the user would be
+/// clicking controls that are no longer drawn. Rare enough to survive a great deal of
+/// testing, which is exactly why it is stated here rather than left to be inferred.
 fn rescale(win: &mut Win) {
     // SAFETY: the window exists.
     let dpi = unsafe { GetDpiForWindow(win.hwnd) }.max(96);
-    if dpi != win.dpi {
-        win.dpi = dpi;
-        if let Ok(r) = Renderer::new(dpi) {
-            win.renderer = r;
-        }
-    }
+    win.dpi = dpi;
+    rebuild_if_needed(win);
     if win.state.is_visible() {
         position(win);
         redraw(win);
+    }
+}
+
+/// Rebuild the renderer when the DPI or the state's size no longer matches it.
+fn rebuild_if_needed(win: &mut Win) {
+    let size = win.state.size_dip();
+    if win.renderer.matches(win.dpi, size) {
+        return;
+    }
+    // On failure the old renderer is kept: it draws the previous size, which is wrong but
+    // visible. Dropping it would leave the window with nothing to draw with at all.
+    if let Ok(r) = Renderer::new(win.dpi, size) {
+        win.renderer = r;
     }
 }
 
@@ -463,7 +533,7 @@ fn redraw(win: &mut Win) {
             since.elapsed()
         }
         // Neither shows a counter, so there is nothing to compute.
-        OverlayState::Inserted { .. } => std::time::Duration::ZERO,
+        OverlayState::Inserted { .. } | OverlayState::Blocked { .. } => std::time::Duration::ZERO,
         OverlayState::Hidden => return,
     };
     // Cloned rather than borrowed: `draw` takes `&mut self` on the renderer, which lives in

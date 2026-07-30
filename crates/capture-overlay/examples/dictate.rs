@@ -42,7 +42,7 @@ use capture_core::metrics::{Latencies, Stage, Timeline};
 use capture_core::ptt::Action;
 use capture_core::stt::{AzureTranscriber, Transcriber};
 use capture_core::target::TargetIdentity;
-use capture_overlay::{Overlay, OverlayState};
+use capture_overlay::{Overlay, OverlayEvent, OverlayState};
 
 /// How long the harness waits for a hotkey action before looping.
 ///
@@ -77,7 +77,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut engine = AudioEngine::start(Box::new(DefaultInputDevice::new()), DEFAULT_PREROLL)?;
     let format = engine.format();
     let (_hook, actions) = HotkeyHook::install(binding)?;
-    let overlay = Overlay::spawn()?;
+    let (overlay, overlay_events) = Overlay::spawn()?;
 
     println!("Capture — Phase 3 harness");
     println!("  device      {} Hz, {} channels", format.sample_rate, format.channels);
@@ -102,6 +102,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // warm connection or paid for a new proxy tunnel and TLS handshake depends on this
     // gap, and without it the two cases are indistinguishable in the output.
     let mut last_finished: Option<Instant> = None;
+    // A dictation G2 refused to deliver, kept until the user pastes it or dismisses it
+    // (§7.6: "hold the text"). One slot, not a queue: a second blocked dictation replaces
+    // the first, which is a real hole — §7.6 also says "and keep it in history", and the
+    // durable version of this is Phase 5's spool. The replacement is announced rather than
+    // silent, because losing a transcript the user was told was being held is exactly the
+    // kind of thing that should not happen quietly.
+    let mut held: Option<(String, TargetIdentity)> = None;
 
     loop {
         let action = match actions.recv_timeout(POLL) {
@@ -113,6 +120,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if engine.is_recording() {
                     overlay.set_level(engine.level());
                 }
+                // The same tick drains the overlay's own events. `std::sync::mpsc` has no
+                // select, and at a 25 ms poll a click is answered fast enough that no one
+                // could tell the difference from a blocking wait.
+                while let Ok(event) = overlay_events.try_recv() {
+                    on_overlay_event(event, &overlay, &mut held);
+                }
                 continue;
             }
             Err(RecvTimeoutError::Disconnected) => break,
@@ -120,6 +133,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         match action {
             Action::StartCapture => {
+                // A new dictation displaces any held one. §7.6 wants it kept in history
+                // instead, which needs Phase 5's spool; until then the loss is announced
+                // rather than silent, because the user was told this text was being held.
+                if let Some((lost, t)) = held.take() {
+                    println!(
+                        "  ⚠ discarding the {} chars held for {} — a new dictation replaces it",
+                        lost.chars().count(),
+                        t.exe
+                    );
+                }
+
                 // §7.3 t+0: bind the target's identity *now*, not after transcription.
                 match TargetIdentity::capture() {
                     Ok(t) => {
@@ -312,15 +336,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     Ok(Injection::Blocked { current }) => {
-                        // G2 holding, visibly — in the console. §8.1's `Blocked` row is
-                        // what belongs here, carrying the held text and a paste-anyway
-                        // control, and it is the next overlay state to build: it needs
-                        // click handling, which `OverlayState::click_through` was designed
-                        // for but which nothing yet exercises.
-                        overlay.hide();
+                        // G2 holding, and now visibly. Until §8.1's Blocked row existed
+                        // this was a console line only: the guarantee worked and the user
+                        // was never told, so a dictation they were "holding" was one they
+                        // had no way to reach.
                         let now = current.map(|c| c.exe).unwrap_or_else(|| "nothing".into());
                         println!("✗ BLOCKED — {} is no longer focused ({now} is)", t.exe);
-                        println!("  text held, not injected: {text}");
+                        println!("  text held — paste anyway or dismiss in the overlay");
+                        overlay.show(OverlayState::Blocked {
+                            intended: t.exe.as_str().into(),
+                            retried: false,
+                        });
+                        held = Some((text.to_owned(), t));
                     }
                     Err(e) => {
                         overlay.hide();
@@ -342,6 +369,91 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+/// How long to wait for focus to actually land on the window after asking for it.
+///
+/// `SetForegroundWindow` returning true does not mean the change is complete, so the
+/// alternative to polling is injecting into a window that is not focused yet — which
+/// `inject` would then refuse, making a working paste look like a failing one. Polling
+/// `verify` is the same check `inject` will do, just early enough to wait on.
+const FOCUS_SETTLE: Duration = Duration::from_millis(400);
+const FOCUS_POLL: Duration = Duration::from_millis(10);
+
+/// Act on a click the user made on the overlay.
+///
+/// **Paste-anyway does not bypass G2, and the shape of this function is the argument.** It
+/// restores the condition `inject` tests and then calls `inject` exactly as the normal path
+/// does — same function, same re-verification, no flag that means "skip the check". If
+/// Windows declines to move focus, `verify` finds a mismatch and refuses again, so the
+/// worst case is the feature not working rather than text landing in the wrong window
+/// (charter invariant 4).
+fn on_overlay_event(
+    event: OverlayEvent,
+    overlay: &Overlay,
+    held: &mut Option<(String, TargetIdentity)>,
+) {
+    match event {
+        OverlayEvent::Dismiss => {
+            if let Some((text, t)) = held.take() {
+                println!("✗ dismissed — {} chars discarded, not injected", text.chars().count());
+                let _ = t;
+            }
+            overlay.hide();
+        }
+        OverlayEvent::PasteAnyway => {
+            let Some((text, target)) = held.take() else {
+                overlay.hide();
+                return;
+            };
+
+            // Ask for focus back. The click that got us here is what earns the right to
+            // this call — "the calling process received the last input event" is one of the
+            // conditions Windows requires, and it may still decline.
+            let accepted = target.request_focus();
+
+            // Wait for the change to actually take, using the same comparison `inject`
+            // will make. A denied request just spends this budget and moves on.
+            let deadline = Instant::now() + FOCUS_SETTLE;
+            while Instant::now() < deadline {
+                if matches!(target.verify(), Ok(v) if v.is_match()) {
+                    break;
+                }
+                std::thread::sleep(FOCUS_POLL);
+            }
+
+            match inject(&text, &target, Method::Clipboard) {
+                Ok(Injection::Inserted { chars, method }) => {
+                    overlay.show(OverlayState::Inserted {
+                        app: target.exe.as_str().into(),
+                        chars,
+                        clipboard: method.touches_clipboard(),
+                    });
+                    println!("✓ pasted anyway — {chars} chars into {}", target.exe);
+                }
+                // Focus did not come back. The offer becomes an instruction, and the text
+                // goes back into the slot so the user can try again after clicking the
+                // window themselves — at which point it is foreground and this succeeds
+                // trivially.
+                Ok(Injection::Blocked { .. }) => {
+                    println!(
+                        "✗ still blocked — Windows {} the focus request for {}",
+                        if accepted { "accepted but did not complete" } else { "refused" },
+                        target.exe
+                    );
+                    overlay.show(OverlayState::Blocked {
+                        intended: target.exe.as_str().into(),
+                        retried: true,
+                    });
+                    *held = Some((text, target));
+                }
+                Err(e) => {
+                    println!("✗ paste-anyway failed: {e}");
+                    overlay.hide();
+                }
+            }
+        }
+    }
 }
 
 fn truncate(s: &str, n: usize) -> String {

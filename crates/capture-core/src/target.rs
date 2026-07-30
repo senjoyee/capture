@@ -101,6 +101,33 @@ impl TargetIdentity {
     pub fn same_window(&self, other: &TargetIdentity) -> bool {
         self.hwnd == other.hwnd && self.pid == other.pid
     }
+
+    /// Ask Windows to bring this window back to the foreground.
+    ///
+    /// **This is not a way around G2, and it must never become one.** It injects nothing
+    /// and grants nothing. §7.6's "paste anyway" affordance needs the *condition*
+    /// [`TargetIdentity::verify`] tests to be true again, not the test to be skipped — so
+    /// the sequence is: restore focus, then call `inject` exactly as any other path does,
+    /// and let re-verification decide. Invariant 4 is untouched, because the gate still
+    /// runs and still has the final say.
+    ///
+    /// That ordering also makes the failure safe rather than merely unlikely. Windows
+    /// restricts which processes may set the foreground window, and the documentation is
+    /// explicit that a caller "can be denied the right... even if it meets these
+    /// conditions". A denial here means `verify` finds a mismatch a moment later and
+    /// injection is refused again — so the worst case is that the feature does not work,
+    /// never that text lands somewhere the user did not intend.
+    ///
+    /// Returns whether Windows accepted the request. A `true` is not proof the window is
+    /// focused: the change is not necessarily complete when the call returns, which is why
+    /// callers poll [`TargetIdentity::verify`] rather than trusting this.
+    ///
+    /// The caller is expected to have just handled a click, because "the calling process
+    /// received the last input event" is one of the conditions that grants the right.
+    #[must_use]
+    pub fn request_focus(&self) -> bool {
+        platform::request_focus(self.hwnd)
+    }
 }
 
 #[cfg(windows)]
@@ -114,6 +141,7 @@ mod platform {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+        IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
     };
     use windows::core::PWSTR;
 
@@ -163,6 +191,25 @@ mod platform {
         Ok(path.rsplit(['\\', '/']).next().unwrap_or(&path).to_ascii_lowercase())
     }
 
+    pub(super) fn request_focus(hwnd: isize) -> bool {
+        if hwnd == 0 {
+            return false;
+        }
+        let hwnd = HWND(hwnd as *mut _);
+        // A minimised window would be restored to the foreground still minimised, so the
+        // paste would land in a window the user cannot see. `ShowWindow(SW_RESTORE)` is a
+        // no-op when the window is not minimised, so it is unconditional rather than
+        // guarded by `IsIconic`.
+        // SAFETY: hwnd is non-null. Both calls report failure by return value; neither is
+        // unsound against a stale handle, which is the case `verify` catches afterwards.
+        unsafe {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            SetForegroundWindow(hwnd).as_bool()
+        }
+    }
+
     fn title(hwnd: HWND) -> String {
         // SAFETY: hwnd is a valid window handle.
         let len = unsafe { GetWindowTextLengthW(hwnd) };
@@ -186,6 +233,13 @@ mod platform {
     /// which is worse than not building at all.
     pub(super) fn capture() -> Result<TargetIdentity, TargetError> {
         Err(TargetError::UnsupportedPlatform)
+    }
+
+    /// Reporting `false` is the loud answer here: no focus was restored, so the caller's
+    /// `verify` will mismatch and refuse to inject. Returning `true` would claim a window
+    /// was focused that this platform cannot focus.
+    pub(super) fn request_focus(_hwnd: isize) -> bool {
+        false
     }
 }
 

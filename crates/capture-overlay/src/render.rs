@@ -39,7 +39,8 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_TRIMMING,
     DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory,
     IDWriteFactory, IDWriteTextFormat,
 };
@@ -58,21 +59,14 @@ use windows::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
 use windows::core::Interface;
 use windows_numerics::Vector2;
 
+use crate::state::{DEFAULT_HEIGHT_DIP, DEFAULT_WIDTH_DIP, Hit};
 use crate::window::scale;
 use crate::{OverlayError, OverlayState};
 
-/// Pill size in device-independent pixels.
-pub(crate) const OVERLAY_WIDTH_DIP: f32 = 380.0;
-pub(crate) const OVERLAY_HEIGHT_DIP: f32 = 64.0;
-
-// A guard against a units mix-up: these are DIPs, so they must be plausible as logical
-// sizes rather than as pixels on any particular display. Checked at compile time, in every
-// build, not just under `cargo test`.
-const _: () = assert!(OVERLAY_WIDTH_DIP > 100.0 && OVERLAY_WIDTH_DIP < 800.0);
-const _: () = assert!(OVERLAY_HEIGHT_DIP > 20.0 && OVERLAY_HEIGHT_DIP < 200.0);
-
-/// Corner radius, half the height, so the ends are semicircular.
-const RADIUS_DIP: f32 = OVERLAY_HEIGHT_DIP / 2.0;
+/// Corner radius, half the height, so the ends are semicircular. The height is the same
+/// for every state — only the width varies (see [`OverlayState::size_dip`]) — so this is
+/// still a constant.
+const RADIUS_DIP: f32 = DEFAULT_HEIGHT_DIP / 2.0;
 
 /// Shared layout. Every state puts its status indicator and its first text at the same x,
 /// so a transition reads as one pill changing rather than as three different pills.
@@ -97,7 +91,7 @@ const COLUMN_GAP_DIP: f32 = 8.0;
 // These assert a usable column *exists*; they cannot assert the content fits it, because
 // that depends on the font and the string. Overflow is handled at the other end, by the
 // no-wrap-plus-ellipsis trimming set on `body` in `Renderer::new`.
-const _: () = assert!(TEXT_LEFT_DIP + 60.0 < OVERLAY_WIDTH_DIP - HINT_WIDE_DIP);
+const _: () = assert!(TEXT_LEFT_DIP + 60.0 < DEFAULT_WIDTH_DIP - HINT_WIDE_DIP);
 const _: () = assert!(HINT_RIGHT_MARGIN_DIP < HINT_NARROW_DIP);
 const _: () = assert!(HINT_NARROW_DIP < HINT_WIDE_DIP);
 
@@ -126,6 +120,10 @@ fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
 /// scale would draw correctly into a bitmap of the wrong size.
 pub(crate) struct Renderer {
     dpi: u32,
+    /// The logical size this renderer was built for. Kept so the window can tell whether a
+    /// state change needs a rebuild — see [`Renderer::matches`].
+    width_dip: f32,
+    height_dip: f32,
     width_px: i32,
     height_px: i32,
 
@@ -136,6 +134,8 @@ pub(crate) struct Renderer {
 
     body: IDWriteTextFormat,
     hint: IDWriteTextFormat,
+    /// Centred, for text inside a button rather than laid out along the pill.
+    button: IDWriteTextFormat,
 
     /// Memory DC holding `dib`, handed to `UpdateLayeredWindow`.
     dc: HDC,
@@ -161,11 +161,11 @@ impl std::fmt::Debug for Renderer {
 }
 
 impl Renderer {
-    pub(crate) fn new(dpi: u32) -> Result<Self, OverlayError> {
+    pub(crate) fn new(dpi: u32, (width_dip, height_dip): (f32, f32)) -> Result<Self, OverlayError> {
         let err = |e: windows::core::Error| OverlayError::Graphics(e.to_string());
 
-        let width_px = scale(OVERLAY_WIDTH_DIP, dpi);
-        let height_px = scale(OVERLAY_HEIGHT_DIP, dpi);
+        let width_px = scale(width_dip, dpi);
+        let height_px = scale(height_dip, dpi);
 
         // SAFETY: single-threaded factory on the thread that will use it exclusively.
         let d2d: ID2D1Factory =
@@ -214,6 +214,7 @@ impl Renderer {
 
         let body = text_format(&dwrite, 15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
         let hint = text_format(&dwrite, 12.0, DWRITE_FONT_WEIGHT_NORMAL)?;
+        let button = text_format(&dwrite, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
         // SAFETY: both formats were just created.
         unsafe {
             body.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING).map_err(err)?;
@@ -227,8 +228,14 @@ impl Renderer {
             // name, and while `notepad.exe` fits comfortably, `msedgewebview2.exe` does
             // not. Every test in this project so far has been Notepad, which is exactly
             // why this would otherwise have gone unnoticed until §9.4's injection matrix.
+            // Centred in both axes, because this one is drawn into a button rect rather
+            // than along the pill.
+            button.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER).map_err(err)?;
+            button.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER).map_err(err)?;
+
             body.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP).map_err(err)?;
             hint.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP).map_err(err)?;
+            button.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP).map_err(err)?;
 
             // With wrapping off, overflow clips mid-glyph unless it is trimmed. An ellipsis
             // says "there was more" where a clean cut looks like the name itself.
@@ -245,6 +252,8 @@ impl Renderer {
 
         Ok(Self {
             dpi,
+            width_dip,
+            height_dip,
             width_px,
             height_px,
             _d2d: d2d,
@@ -253,6 +262,7 @@ impl Renderer {
             target,
             body,
             hint,
+            button,
             dc,
             dib,
             bits,
@@ -261,6 +271,16 @@ impl Renderer {
 
     pub(crate) fn pixel_size(&self) -> (i32, i32) {
         (self.width_px, self.height_px)
+    }
+
+    /// Whether this renderer was built for `dpi` at `size`, and so can draw it as-is.
+    ///
+    /// Both halves matter and for the same reason. A stale DPI draws content laid out for
+    /// the wrong scale; a stale size draws a `Blocked` pill into a 380-wide bitmap with its
+    /// buttons cropped off — while `hit_targets` still reports them at their true
+    /// positions, so the user would be clicking controls they cannot see.
+    pub(crate) fn matches(&self, dpi: u32, size: (f32, f32)) -> bool {
+        self.dpi == dpi && self.width_dip == size.0 && self.height_dip == size.1
     }
 
     /// Draw `state` and push the result to the window.
@@ -282,7 +302,8 @@ impl Renderer {
             OverlayState::Hidden => return Ok(()),
             OverlayState::Recording { .. }
             | OverlayState::Transcribing { .. }
-            | OverlayState::Inserted { .. } => {}
+            | OverlayState::Inserted { .. }
+            | OverlayState::Blocked { .. } => {}
         }
 
         // SAFETY: the target is valid and BeginDraw is balanced by EndDraw below.
@@ -300,13 +321,16 @@ impl Renderer {
             OverlayState::Inserted { app, chars, clipboard } => {
                 self.draw_inserted(app, *chars, *clipboard)?
             }
+            OverlayState::Blocked { intended, retried } => {
+                self.draw_blocked(state, intended, *retried)?
+            }
         }
 
         // Only Recording has a live microphone behind it. Drawing the meter anywhere else
         // would show a waveform frozen at whatever the last sample happened to be, which
         // reads as a hang rather than as progress.
         if matches!(state, OverlayState::Recording { .. }) {
-            self.draw_meter(level, OVERLAY_HEIGHT_DIP)?;
+            self.draw_meter(level, self.height_dip)?;
         }
 
         // SAFETY: balances BeginDraw. A failure here means the target is lost, which for a
@@ -326,8 +350,8 @@ impl Renderer {
             rect: D2D_RECT_F {
                 left: 0.0,
                 top: 0.0,
-                right: OVERLAY_WIDTH_DIP,
-                bottom: OVERLAY_HEIGHT_DIP,
+                right: self.width_dip,
+                bottom: self.height_dip,
             },
             radiusX: RADIUS_DIP,
             radiusY: RADIUS_DIP,
@@ -339,7 +363,7 @@ impl Renderer {
 
     /// §8.1's Recording row, and its Locked variant.
     fn draw_recording(&mut self, locked: bool, elapsed: Duration) -> Result<(), OverlayError> {
-        let h = OVERLAY_HEIGHT_DIP;
+        let h = self.height_dip;
 
         // Recording dot, or the lock indicator when double-tap is engaged (§8.1's Locked
         // row is "Same, plus a lock indicator").
@@ -390,7 +414,7 @@ impl Renderer {
         chars: usize,
         clipboard: bool,
     ) -> Result<(), OverlayError> {
-        let h = OVERLAY_HEIGHT_DIP;
+        let h = self.height_dip;
 
         // Green, and a tick rather than a dot, so success is not carried by colour alone.
         let accent = rgba(90, 210, 130, 1.0);
@@ -434,9 +458,9 @@ impl Renderer {
         // The hint column only exists when there is a disclosure to put in it; without one
         // the name gets the rest of the pill.
         let right = if clipboard {
-            OVERLAY_WIDTH_DIP - HINT_NARROW_DIP - COLUMN_GAP_DIP
+            self.width_dip - HINT_NARROW_DIP - COLUMN_GAP_DIP
         } else {
-            OVERLAY_WIDTH_DIP - HINT_RIGHT_MARGIN_DIP
+            self.width_dip - HINT_RIGHT_MARGIN_DIP
         };
         let rect = D2D_RECT_F { left: TEXT_LEFT_DIP, top: 0.0, right, bottom: h };
         // SAFETY: `label` outlives the call; the rect and format are valid.
@@ -458,9 +482,9 @@ impl Renderer {
             let warn = self.brush(rgba(250, 190, 60, 0.95))?;
             let hint: Vec<u16> = "clipboard used".encode_utf16().collect();
             let rect = D2D_RECT_F {
-                left: OVERLAY_WIDTH_DIP - HINT_NARROW_DIP,
+                left: self.width_dip - HINT_NARROW_DIP,
                 top: 0.0,
-                right: OVERLAY_WIDTH_DIP - HINT_RIGHT_MARGIN_DIP,
+                right: self.width_dip - HINT_RIGHT_MARGIN_DIP,
                 bottom: h,
             };
             // SAFETY: as above.
@@ -478,12 +502,103 @@ impl Renderer {
         Ok(())
     }
 
+    /// §8.1's Blocked row: "Focus changed — Slack is no longer active", with paste-anyway.
+    ///
+    /// The two controls are drawn from `state.hit_targets()`, the same geometry the window
+    /// hit-tests against. Laying them out separately here would let the drawn button and
+    /// the clickable button drift apart, which presents as a control that works if you
+    /// click slightly off it.
+    fn draw_blocked(
+        &mut self,
+        state: &OverlayState,
+        intended: &str,
+        retried: bool,
+    ) -> Result<(), OverlayError> {
+        let h = self.height_dip;
+
+        // Amber, not red: nothing failed and nothing was lost. G2 did exactly its job, and
+        // the text is being held. Red would read as an error the user has to recover from.
+        self.draw_dot(rgba(250, 190, 60, 1.0))?;
+
+        let text = self.brush(rgba(245, 245, 247, 1.0))?;
+        // §7.6: name the window the text was *meant* for, not whatever stole focus. On a
+        // retry the sentence becomes an instruction, because the user has already pressed
+        // the button once and Windows declined to move focus for us.
+        let message = if retried {
+            format!("Click {intended}, then paste again")
+        } else {
+            format!("Focus changed — {intended} is no longer active")
+        };
+        let label: Vec<u16> = message.encode_utf16().collect();
+        // The message column ends where the controls begin.
+        let controls_left = state
+            .hit_targets()
+            .iter()
+            .map(|(_, r)| r.left)
+            .fold(self.width_dip, f32::min);
+        let rect = D2D_RECT_F {
+            left: TEXT_LEFT_DIP,
+            top: 0.0,
+            right: controls_left - COLUMN_GAP_DIP,
+            bottom: h,
+        };
+        // SAFETY: `label` outlives the call; the rect and format are valid.
+        unsafe {
+            self.target.DrawText(
+                &label,
+                &self.body,
+                &rect,
+                &text,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                Default::default(),
+            );
+        }
+
+        for (hit, r) in state.hit_targets() {
+            let rect = D2D_RECT_F {
+                left: r.left,
+                top: r.top,
+                right: r.right,
+                bottom: r.bottom,
+            };
+            let (fill, label) = match hit {
+                // The affirmative action gets the filled button. It is also the
+                // irreversible one, which is why it is not the one under the cursor by
+                // accident: it sits inboard of the dismiss control, away from the edge.
+                Hit::PasteAnyway => (rgba(70, 120, 200, 0.95), "Paste anyway"),
+                Hit::Dismiss => (rgba(255, 255, 255, 0.10), "✕"),
+            };
+            let button = D2D1_ROUNDED_RECT {
+                rect,
+                radiusX: (r.bottom - r.top) / 2.0,
+                radiusY: (r.bottom - r.top) / 2.0,
+            };
+            let brush = self.brush(fill)?;
+            // SAFETY: brush and target are both live.
+            unsafe { self.target.FillRoundedRectangle(&button, &brush) };
+
+            let label: Vec<u16> = label.encode_utf16().collect();
+            // SAFETY: `label` outlives the call; the rect and format are valid.
+            unsafe {
+                self.target.DrawText(
+                    &label,
+                    &self.button,
+                    &rect,
+                    &text,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    Default::default(),
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// The status dot, in the same place in every state so it reads as one indicator
     /// changing colour rather than as different pills.
     fn draw_dot(&mut self, colour: D2D1_COLOR_F) -> Result<(), OverlayError> {
         let brush = self.brush(colour)?;
         let dot = D2D1_ELLIPSE {
-            point: Vector2 { X: DOT_X_DIP, Y: OVERLAY_HEIGHT_DIP / 2.0 },
+            point: Vector2 { X: DOT_X_DIP, Y: self.height_dip / 2.0 },
             radiusX: 6.0,
             radiusY: 6.0,
         };
@@ -503,7 +618,7 @@ impl Renderer {
             left: TEXT_LEFT_DIP,
             top: 0.0,
             right: TEXT_LEFT_DIP + 54.0,
-            bottom: OVERLAY_HEIGHT_DIP,
+            bottom: self.height_dip,
         };
         // SAFETY: `label` outlives the call; the rect and format are valid.
         unsafe {
@@ -524,10 +639,10 @@ impl Renderer {
         let dim = self.brush(rgba(245, 245, 247, 0.55))?;
         let hint: Vec<u16> = hint.encode_utf16().collect();
         let rect = D2D_RECT_F {
-            left: OVERLAY_WIDTH_DIP - width,
+            left: self.width_dip - width,
             top: 0.0,
-            right: OVERLAY_WIDTH_DIP - HINT_RIGHT_MARGIN_DIP,
-            bottom: OVERLAY_HEIGHT_DIP,
+            right: self.width_dip - HINT_RIGHT_MARGIN_DIP,
+            bottom: self.height_dip,
         };
         // SAFETY: `hint` outlives the call; the rect and format are valid.
         unsafe {

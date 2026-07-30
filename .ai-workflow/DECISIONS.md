@@ -1107,3 +1107,78 @@ morning's entry: §9.6's mixed-DPI, hotplug and RDP cases are untested, and `Blo
 Applies To:
 - `crates/capture-overlay` (verification only, no code change)
 - `PRODUCT.md` §9.4 (one data point, matrix still open), §9.6, §10 Phase 3
+
+---
+
+### 2026-07-30 - Blocked: paste-anyway restores G2's condition rather than bypassing its check
+
+Decision: §8.1's `Blocked` row is built, with a paste-anyway control and a dismiss control.
+Paste-anyway calls `TargetIdentity::request_focus` and then `inject` — the same `inject`, with
+the same re-verification — rather than gaining any path that injects without checking.
+
+**This is the decision the whole feature turns on.** "Paste anyway" reads like a request to
+override G2, and implementing it that way would need either a bypass flag on `inject` or a
+second injection path. Both would end charter invariant 4, which is not a preference about code
+structure: it is the sole structural reason a caller *cannot* reach a synthesis function without
+passing the gate. The alternative used here is to change the world rather than the check —
+restore focus to the intended window, then run the ordinary path and let re-verification decide
+as it always does.
+
+That framing turns the feature's biggest risk into its safety property. Windows restricts which
+processes may call `SetForegroundWindow`, and the documentation is explicit that a caller "can be
+denied the right... even if it meets these conditions". Under a bypass design a denial would mean
+text pasted into whatever happened to be focused. Under this one a denial means `verify` finds a
+mismatch a moment later and refuses again: **the worst case is the feature not working, never
+text landing in the wrong window.** The click is also what earns the attempt — "the calling
+process received the last input event" is one of the documented conditions — which is a reason
+the affordance had to be a real control rather than a hotkey.
+
+Consequences and the smaller calls inside this one:
+
+- **`TargetIdentity::request_focus` lives in `capture-core`**, next to `capture` and `verify`.
+  It is about the target window, not about the UI, so invariant 15 is untouched. Its doc comment
+  carries the "this is not a bypass" reasoning, because that is where someone tempted to use it
+  as one will be standing. It returns whether Windows *accepted* the request, which is not the
+  same as focus having landed — so the caller polls `verify` for up to 400 ms rather than
+  trusting the boolean.
+- **A denied request must be visible.** `Blocked` carries a `retried` flag; after a refusal the
+  copy changes from an offer ("Focus changed — slack.exe is no longer active") to an instruction
+  ("Click slack.exe, then paste again"), and the text goes back into the held slot. A button that
+  silently does nothing reads as broken software rather than as a refused request — and if the
+  user does click the window themselves, it is foreground and the next press succeeds trivially.
+- **`OverlayState::size_dip` — the pill is no longer one fixed size.** §8.1's own example copy
+  does not fit 380 DIP before a button is added, and shrinking the copy would cost the dismiss
+  control. Dismiss cannot be dropped: `Ptt::consumes_escape` is false once the key is released,
+  so `Esc` belongs to the application here and a click is the only way out. `rescale` rebuilds at
+  the *state's* size, not the default — sizing it from the default there would let a DPI change
+  while `Blocked` is showing crop the buttons off while `hit_targets` still reported them at
+  their true positions.
+- **Hit geometry lives in `state.rs`, and `render` draws from it.** One definition, used by the
+  renderer and the hit test. Two copies would drift and the symptom would be a control that works
+  only if clicked slightly off — a genuinely confusing thing to debug. A test asserts
+  `click_through()` and `hit_targets()` always disagree in the same direction: controls on a
+  click-through window would be visible and unpressable.
+- **`Overlay::spawn` now returns `(Overlay, Receiver<OverlayEvent>)`**, matching
+  `HotkeyHook::install`'s shape. The window reports clicks and decides nothing; what
+  paste-anyway *means* is the pipeline's business, and putting it in the renderer would give the
+  drawing code a say in where text lands.
+- **Mouse coordinates are unpacked as signed 16-bit values.** Reading them as unsigned works on a
+  primary monitor and fails on one positioned to its left, where coordinates are legitimately
+  negative — every click would land far outside every target and the buttons would simply stop
+  working on one screen.
+
+Known hole, stated rather than hidden: the harness holds **one** blocked dictation, and a new
+dictation replaces it with a console warning. §7.6 says "and keep it in history", which needs
+Phase 5's spool. The warning is the interim, because losing a transcript the user was told was
+being held is precisely the kind of loss that must not be silent.
+
+Alternatives considered: injecting into whatever holds focus *now* instead of restoring the
+original. Rejected — §7.6 has the overlay name the captured window specifically so the user is
+told where their text was going, and "paste anyway" answering with a different destination than
+the one named would be a different feature wearing the same label.
+
+Applies To:
+- `capture-core::target::TargetIdentity::request_focus`
+- `capture-overlay::state` (`Blocked`, `size_dip`, `Rect`, `Hit`, `hit_targets`, `hit_test`)
+- `capture-overlay::OverlayEvent`; `Overlay::spawn` signature
+- `CLAUDE.md` invariant 4 (unchanged, and this entry is why), `PRODUCT.md` §7.6, §8.1
