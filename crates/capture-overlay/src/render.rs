@@ -73,6 +73,20 @@ const _: () = assert!(OVERLAY_HEIGHT_DIP > 20.0 && OVERLAY_HEIGHT_DIP < 200.0);
 /// Corner radius, half the height, so the ends are semicircular.
 const RADIUS_DIP: f32 = OVERLAY_HEIGHT_DIP / 2.0;
 
+/// Shared layout. Every state puts its status indicator and its first text at the same x,
+/// so a transition reads as one pill changing rather than as three different pills.
+const DOT_X_DIP: f32 = 26.0;
+const TEXT_LEFT_DIP: f32 = 46.0;
+/// Width of the right-hand hint column, and its inset from the pill's edge.
+const HINT_WIDE_DIP: f32 = 150.0;
+const HINT_RIGHT_MARGIN_DIP: f32 = 22.0;
+
+// The text column and the hint column must not overlap, or the longest label in each will
+// collide at some DPI and the bug will look like a font-rendering problem. Checked in every
+// build rather than under `cargo test`, like the pill dimensions above.
+const _: () = assert!(TEXT_LEFT_DIP + 60.0 < OVERLAY_WIDTH_DIP - HINT_WIDE_DIP);
+const _: () = assert!(HINT_RIGHT_MARGIN_DIP < HINT_WIDE_DIP);
+
 /// Level meter geometry.
 const BARS: usize = 24;
 const BAR_WIDTH_DIP: f32 = 3.0;
@@ -217,17 +231,26 @@ impl Renderer {
     }
 
     /// Draw `state` and push the result to the window.
+    ///
+    /// Dispatches on the state with an arm each, deliberately exhaustive rather than a
+    /// `let ... else` that falls through: a new §8.1 row added without a drawing routine
+    /// must fail to compile here, not show an empty pill and send the search into the
+    /// window layer.
     pub(crate) fn draw(
         &mut self,
         hwnd: HWND,
-        state: OverlayState,
+        state: &OverlayState,
         level: f32,
         elapsed: Duration,
     ) -> Result<(), OverlayError> {
         let err = |e: windows::core::Error| OverlayError::Graphics(e.to_string());
-        let OverlayState::Recording { locked, .. } = state else {
-            return Ok(());
-        };
+
+        match state {
+            OverlayState::Hidden => return Ok(()),
+            OverlayState::Recording { .. }
+            | OverlayState::Transcribing { .. }
+            | OverlayState::Inserted { .. } => {}
+        }
 
         // SAFETY: the target is valid and BeginDraw is balanced by EndDraw below.
         unsafe {
@@ -235,79 +258,22 @@ impl Renderer {
             self.target.Clear(Some(&rgba(0, 0, 0, 0.0)));
         }
 
-        let w = OVERLAY_WIDTH_DIP;
-        let h = OVERLAY_HEIGHT_DIP;
+        self.draw_background()?;
 
-        // Background. Near-black at 88%, which reads over both light and dark applications
-        // without the overlay becoming the brightest thing on screen.
-        let bg = self.brush(rgba(18, 18, 20, 0.88))?;
-        let pill = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: h },
-            radiusX: RADIUS_DIP,
-            radiusY: RADIUS_DIP,
-        };
-        // SAFETY: brush and target are both live.
-        unsafe { self.target.FillRoundedRectangle(&pill, &bg) };
-
-        // Recording dot, or the lock indicator when double-tap is engaged (§8.1's Locked
-        // row is "Same, plus a lock indicator").
-        let accent = if locked {
-            self.brush(rgba(250, 190, 60, 1.0))? // amber: held open
-        } else {
-            self.brush(rgba(235, 60, 60, 1.0))? // red: hold to record
-        };
-        let dot =
-            D2D1_ELLIPSE { point: Vector2 { X: 26.0, Y: h / 2.0 }, radiusX: 6.0, radiusY: 6.0 };
-        // SAFETY: brush and target are both live.
-        unsafe { self.target.FillEllipse(&dot, &accent) };
-        if locked {
-            // A second ring, so the locked state is distinguishable without relying on
-            // colour alone.
-            let ring = D2D1_ELLIPSE { radiusX: 10.0, radiusY: 10.0, ..dot };
-            // SAFETY: as above.
-            unsafe { self.target.DrawEllipse(&ring, &accent, 1.5, None) };
+        match state {
+            OverlayState::Hidden => unreachable!("returned above"),
+            OverlayState::Recording { locked, .. } => self.draw_recording(*locked, elapsed)?,
+            OverlayState::Transcribing { .. } => self.draw_transcribing(elapsed)?,
+            OverlayState::Inserted { app, chars, clipboard } => {
+                self.draw_inserted(app, *chars, *clipboard)?
+            }
         }
 
-        // Elapsed time.
-        let text = self.brush(rgba(245, 245, 247, 1.0))?;
-        let elapsed_s = elapsed.as_secs();
-        let label: Vec<u16> = format!("{}:{:02}", elapsed_s / 60, elapsed_s % 60)
-            .encode_utf16()
-            .collect();
-        let time_rect = D2D_RECT_F { left: 46.0, top: 0.0, right: 100.0, bottom: h };
-        // SAFETY: `label` outlives the call; the rect and format are valid.
-        unsafe {
-            self.target.DrawText(
-                &label,
-                &self.body,
-                &time_rect,
-                &text,
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
-                Default::default(),
-            );
-        }
-
-        self.draw_meter(level, h)?;
-
-        // The hint. §8.1 requires "Esc to cancel" to be on screen during recording — the
-        // abort path is worthless if the user does not know it exists.
-        let dim = self.brush(rgba(245, 245, 247, 0.55))?;
-        let hint: Vec<u16> = if locked {
-            "locked · Esc to cancel".encode_utf16().collect()
-        } else {
-            "Esc to cancel".encode_utf16().collect()
-        };
-        let hint_rect = D2D_RECT_F { left: w - 150.0, top: 0.0, right: w - 22.0, bottom: h };
-        // SAFETY: as above.
-        unsafe {
-            self.target.DrawText(
-                &hint,
-                &self.hint,
-                &hint_rect,
-                &dim,
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
-                Default::default(),
-            );
+        // Only Recording has a live microphone behind it. Drawing the meter anywhere else
+        // would show a waveform frozen at whatever the last sample happened to be, which
+        // reads as a hang rather than as progress.
+        if matches!(state, OverlayState::Recording { .. }) {
+            self.draw_meter(level, OVERLAY_HEIGHT_DIP)?;
         }
 
         // SAFETY: balances BeginDraw. A failure here means the target is lost, which for a
@@ -315,6 +281,227 @@ impl Renderer {
         unsafe { self.target.EndDraw(None, None) }.map_err(err)?;
 
         self.present(hwnd)
+    }
+
+    /// The pill itself, common to every visible state.
+    ///
+    /// Near-black at 88%, which reads over both light and dark applications without the
+    /// overlay becoming the brightest thing on screen.
+    fn draw_background(&mut self) -> Result<(), OverlayError> {
+        let bg = self.brush(rgba(18, 18, 20, 0.88))?;
+        let pill = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: OVERLAY_WIDTH_DIP,
+                bottom: OVERLAY_HEIGHT_DIP,
+            },
+            radiusX: RADIUS_DIP,
+            radiusY: RADIUS_DIP,
+        };
+        // SAFETY: brush and target are both live.
+        unsafe { self.target.FillRoundedRectangle(&pill, &bg) };
+        Ok(())
+    }
+
+    /// §8.1's Recording row, and its Locked variant.
+    fn draw_recording(&mut self, locked: bool, elapsed: Duration) -> Result<(), OverlayError> {
+        let h = OVERLAY_HEIGHT_DIP;
+
+        // Recording dot, or the lock indicator when double-tap is engaged (§8.1's Locked
+        // row is "Same, plus a lock indicator").
+        let accent = if locked {
+            rgba(250, 190, 60, 1.0) // amber: held open
+        } else {
+            rgba(235, 60, 60, 1.0) // red: hold to record
+        };
+        self.draw_dot(accent)?;
+        if locked {
+            // A second ring, so the locked state is distinguishable without relying on
+            // colour alone.
+            let brush = self.brush(accent)?;
+            let ring = D2D1_ELLIPSE {
+                point: Vector2 { X: DOT_X_DIP, Y: h / 2.0 },
+                radiusX: 10.0,
+                radiusY: 10.0,
+            };
+            // SAFETY: brush and target are both live.
+            unsafe { self.target.DrawEllipse(&ring, &brush, 1.5, None) };
+        }
+
+        self.draw_elapsed(elapsed)?;
+
+        // §8.1 requires "Esc to cancel" to be on screen during recording — the abort path
+        // is worthless if the user does not know it exists.
+        let hint = if locked { "locked · Esc to cancel" } else { "Esc to cancel" };
+        self.draw_hint(hint, HINT_WIDE_DIP)
+    }
+
+    /// §8.1's Transcribing row, reduced — see [`OverlayState::Transcribing`].
+    ///
+    /// No meter (the microphone has stopped) and no "Esc to cancel" (the request is not
+    /// cancellable, so offering it would be a lie). What remains is a neutral dot, the
+    /// elapsed counter still running, and a word for what is happening.
+    fn draw_transcribing(&mut self, elapsed: Duration) -> Result<(), OverlayError> {
+        // Blue rather than red: recording has stopped, and a red dot that outlives the
+        // microphone is the overlay claiming to still be listening.
+        self.draw_dot(rgba(120, 200, 255, 1.0))?;
+        self.draw_elapsed(elapsed)?;
+        self.draw_hint("transcribing…", HINT_WIDE_DIP)
+    }
+
+    /// §8.1's Inserted row: "Target app name, brief".
+    fn draw_inserted(
+        &mut self,
+        app: &str,
+        chars: usize,
+        clipboard: bool,
+    ) -> Result<(), OverlayError> {
+        let h = OVERLAY_HEIGHT_DIP;
+
+        // Green, and a tick rather than a dot, so success is not carried by colour alone.
+        let accent = rgba(90, 210, 130, 1.0);
+        let brush = self.brush(accent)?;
+        let ring = D2D1_ELLIPSE {
+            point: Vector2 { X: DOT_X_DIP, Y: h / 2.0 },
+            radiusX: 9.0,
+            radiusY: 9.0,
+        };
+        // SAFETY: brush and target are both live.
+        unsafe { self.target.DrawEllipse(&ring, &brush, 1.5, None) };
+        // The tick, as two strokes inside the ring.
+        let (cx, cy) = (DOT_X_DIP, h / 2.0);
+        // SAFETY: as above; all four points are finite.
+        unsafe {
+            self.target.DrawLine(
+                Vector2 { X: cx - 4.0, Y: cy },
+                Vector2 { X: cx - 1.0, Y: cy + 3.5 },
+                &brush,
+                1.8,
+                None,
+            );
+            self.target.DrawLine(
+                Vector2 { X: cx - 1.0, Y: cy + 3.5 },
+                Vector2 { X: cx + 4.5, Y: cy - 3.5 },
+                &brush,
+                1.8,
+                None,
+            );
+        }
+
+        // The target application, which is the whole content of §8.1's Inserted row. It is
+        // the re-verified identity from G2, so this is also the user's confirmation that
+        // the text went where they meant it to.
+        let text = self.brush(rgba(245, 245, 247, 1.0))?;
+        let label: Vec<u16> = format!("{chars} chars → {app}").encode_utf16().collect();
+        let rect = D2D_RECT_F {
+            left: TEXT_LEFT_DIP,
+            top: 0.0,
+            right: OVERLAY_WIDTH_DIP - HINT_WIDE_DIP - 8.0,
+            bottom: h,
+        };
+        // SAFETY: `label` outlives the call; the rect and format are valid.
+        unsafe {
+            self.target.DrawText(
+                &label,
+                &self.body,
+                &rect,
+                &text,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                Default::default(),
+            );
+        }
+
+        // Invariant 5's disclosure. Amber rather than dimmed grey: this is the one thing on
+        // the pill the user might need to act on, because a clipboard manager has just
+        // taken a permanent copy of whatever was dictated.
+        if clipboard {
+            let warn = self.brush(rgba(250, 190, 60, 0.95))?;
+            let hint: Vec<u16> = "clipboard used".encode_utf16().collect();
+            let rect = D2D_RECT_F {
+                left: OVERLAY_WIDTH_DIP - HINT_WIDE_DIP,
+                top: 0.0,
+                right: OVERLAY_WIDTH_DIP - HINT_RIGHT_MARGIN_DIP,
+                bottom: h,
+            };
+            // SAFETY: as above.
+            unsafe {
+                self.target.DrawText(
+                    &hint,
+                    &self.hint,
+                    &rect,
+                    &warn,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    Default::default(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The status dot, in the same place in every state so it reads as one indicator
+    /// changing colour rather than as different pills.
+    fn draw_dot(&mut self, colour: D2D1_COLOR_F) -> Result<(), OverlayError> {
+        let brush = self.brush(colour)?;
+        let dot = D2D1_ELLIPSE {
+            point: Vector2 { X: DOT_X_DIP, Y: OVERLAY_HEIGHT_DIP / 2.0 },
+            radiusX: 6.0,
+            radiusY: 6.0,
+        };
+        // SAFETY: brush and target are both live.
+        unsafe { self.target.FillEllipse(&dot, &brush) };
+        Ok(())
+    }
+
+    /// The elapsed counter, shared by Recording and Transcribing so it does not jump
+    /// position when the state changes underneath it.
+    fn draw_elapsed(&mut self, elapsed: Duration) -> Result<(), OverlayError> {
+        let text = self.brush(rgba(245, 245, 247, 1.0))?;
+        let secs = elapsed.as_secs();
+        let label: Vec<u16> =
+            format!("{}:{:02}", secs / 60, secs % 60).encode_utf16().collect();
+        let rect = D2D_RECT_F {
+            left: TEXT_LEFT_DIP,
+            top: 0.0,
+            right: TEXT_LEFT_DIP + 54.0,
+            bottom: OVERLAY_HEIGHT_DIP,
+        };
+        // SAFETY: `label` outlives the call; the rect and format are valid.
+        unsafe {
+            self.target.DrawText(
+                &label,
+                &self.body,
+                &rect,
+                &text,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                Default::default(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Right-aligned dimmed text at the end of the pill.
+    fn draw_hint(&mut self, hint: &str, width: f32) -> Result<(), OverlayError> {
+        let dim = self.brush(rgba(245, 245, 247, 0.55))?;
+        let hint: Vec<u16> = hint.encode_utf16().collect();
+        let rect = D2D_RECT_F {
+            left: OVERLAY_WIDTH_DIP - width,
+            top: 0.0,
+            right: OVERLAY_WIDTH_DIP - HINT_RIGHT_MARGIN_DIP,
+            bottom: OVERLAY_HEIGHT_DIP,
+        };
+        // SAFETY: `hint` outlives the call; the rect and format are valid.
+        unsafe {
+            self.target.DrawText(
+                &hint,
+                &self.hint,
+                &rect,
+                &dim,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                Default::default(),
+            );
+        }
+        Ok(())
     }
 
     /// The level meter: a row of bars whose height follows the input level.

@@ -56,6 +56,13 @@ const WM_OVERLAY_COMMAND: u32 = WM_APP + 1;
 /// Redraw timer id.
 const TIMER_ANIMATE: usize = 1;
 
+/// Self-dismissal timer id, for §8.1's "brief" states.
+///
+/// Separate from `TIMER_ANIMATE` rather than counted down inside the redraw tick, because
+/// the two have unrelated lifetimes: `Inserted` dismisses itself but does not animate, and
+/// `Recording` animates but never dismisses itself. Sharing one timer would couple them.
+const TIMER_DWELL: usize = 2;
+
 /// Redraw interval while something on screen is live, in milliseconds.
 ///
 /// ~33 Hz. The level meter is the only thing moving fast enough to care, and this is a
@@ -81,6 +88,7 @@ struct Win {
     level: Arc<AtomicU32>,
     dpi: u32,
     animating: bool,
+    dwelling: bool,
 }
 
 pub(crate) fn spawn() -> Result<Overlay, OverlayError> {
@@ -158,9 +166,12 @@ fn thread_main(
 
     message_loop(&mut win, &rx);
 
-    // SAFETY: the window was created on this thread and has not been destroyed yet.
+    // SAFETY: the window was created on this thread and has not been destroyed yet. Both
+    // timers are killed unconditionally — killing one that was never set is a no-op, and
+    // leaving one running against a destroyed window is invariant 3's failure shape.
     unsafe {
         let _ = KillTimer(Some(win.hwnd), TIMER_ANIMATE);
+        let _ = KillTimer(Some(win.hwnd), TIMER_DWELL);
         let _ = DestroyWindow(win.hwnd);
     }
     hwnd_slot.store(0, Ordering::Relaxed);
@@ -218,7 +229,15 @@ fn create(level: Arc<AtomicU32>) -> Result<Win, OverlayError> {
 
     let renderer = Renderer::new(dpi)?;
 
-    Ok(Win { hwnd, renderer, state: OverlayState::Hidden, level, dpi, animating: false })
+    Ok(Win {
+        hwnd,
+        renderer,
+        state: OverlayState::Hidden,
+        level,
+        dpi,
+        animating: false,
+        dwelling: false,
+    })
 }
 
 fn message_loop(win: &mut Win, rx: &Receiver<Command>) {
@@ -240,6 +259,10 @@ fn message_loop(win: &mut Win, rx: &Receiver<Command>) {
             WM_OVERLAY_COMMAND if drain_commands(win, rx) => return,
             WM_OVERLAY_COMMAND => {}
             WM_TIMER if msg.wParam.0 == TIMER_ANIMATE => redraw(win),
+            // A "brief" state's time is up. The overlay dismisses itself rather than
+            // waiting to be told, so a caller that shows `Inserted` and then never speaks
+            // again does not leave a pill on screen forever.
+            WM_TIMER if msg.wParam.0 == TIMER_DWELL => apply(win, OverlayState::Hidden),
             // Either the DPI changed under the window, or a monitor was added, removed or
             // rearranged. Both invalidate the render target's scale and the pill's
             // position, and both are §9.6's subject matter.
@@ -266,13 +289,24 @@ fn drain_commands(win: &mut Win, rx: &Receiver<Command>) -> bool {
 }
 
 fn apply(win: &mut Win, state: OverlayState) {
+    // Read everything needed from `state` before it moves into `win`. It is no longer
+    // `Copy` (see `OverlayState`), so the order here is load-bearing rather than stylistic.
+    let visible = state.is_visible();
+    let click_through = state.click_through();
+    let animates = state.animates();
+    let dwell = state.dwell();
+
+    // Any previous dwell belongs to the state being replaced. Cancel it first, or an
+    // `Inserted` immediately followed by a new `Recording` would hide the recording pill
+    // partway through the next dictation.
+    stop_dwelling(win);
     win.state = state;
 
     // §8.1's click-through requirement is a per-state property (see `OverlayState`), so
     // the style is set from the state rather than fixed at creation.
-    set_click_through(win.hwnd, state.click_through());
+    set_click_through(win.hwnd, click_through);
 
-    if !state.is_visible() {
+    if !visible {
         stop_animating(win);
         // SAFETY: the window exists and this thread owns it.
         unsafe { let _ = ShowWindow(win.hwnd, SW_HIDE); };
@@ -286,10 +320,13 @@ fn apply(win: &mut Win, state: OverlayState) {
     // SAFETY: the window exists and this thread owns it.
     unsafe { let _ = ShowWindow(win.hwnd, SW_SHOWNOACTIVATE); };
 
-    if state.animates() {
+    if animates {
         start_animating(win);
     } else {
         stop_animating(win);
+    }
+    if let Some(d) = dwell {
+        start_dwelling(win, d);
     }
 }
 
@@ -321,6 +358,30 @@ fn stop_animating(win: &mut Win) {
     // SAFETY: the timer was set on this window by this thread.
     unsafe { let _ = KillTimer(Some(win.hwnd), TIMER_ANIMATE); };
     win.animating = false;
+}
+
+/// Arm the self-dismissal timer.
+///
+/// `SetTimer` with an existing id resets that timer rather than adding a second one, so
+/// re-showing the same brief state restarts its countdown, which is what a user who
+/// dictates twice quickly would expect.
+fn start_dwelling(win: &mut Win, d: std::time::Duration) {
+    // Windows takes milliseconds as a u32 and silently clamps out-of-range values; saturate
+    // explicitly so a nonsensical duration is visible as a very long dwell rather than as a
+    // wrapped-around short one.
+    let ms = u32::try_from(d.as_millis()).unwrap_or(u32::MAX);
+    // SAFETY: the window exists; a null callback means the timer arrives as WM_TIMER.
+    unsafe { SetTimer(Some(win.hwnd), TIMER_DWELL, ms, None) };
+    win.dwelling = true;
+}
+
+fn stop_dwelling(win: &mut Win) {
+    if !win.dwelling {
+        return;
+    }
+    // SAFETY: the timer was set on this window by this thread.
+    unsafe { let _ = KillTimer(Some(win.hwnd), TIMER_DWELL); };
+    win.dwelling = false;
 }
 
 /// Re-read the DPI and rebuild everything that depends on it.
@@ -385,11 +446,20 @@ fn position(win: &mut Win) {
 
 fn redraw(win: &mut Win) {
     let level = f32::from_bits(win.level.load(Ordering::Relaxed));
-    let elapsed = match win.state {
-        OverlayState::Recording { since, .. } => since.elapsed(),
+    // Both timed states carry the same `since`, so the counter runs continuously across the
+    // key-up transition instead of resetting under the user's eyes.
+    let elapsed = match &win.state {
+        OverlayState::Recording { since, .. } | OverlayState::Transcribing { since } => {
+            since.elapsed()
+        }
+        // Neither shows a counter, so there is nothing to compute.
+        OverlayState::Inserted { .. } => std::time::Duration::ZERO,
         OverlayState::Hidden => return,
     };
-    let _ = win.renderer.draw(win.hwnd, win.state, level, elapsed);
+    // Cloned rather than borrowed: `draw` takes `&mut self` on the renderer, which lives in
+    // the same struct as the state.
+    let state = win.state.clone();
+    let _ = win.renderer.draw(win.hwnd, &state, level, elapsed);
 }
 
 /// Convert DIPs to physical pixels at `dpi`.

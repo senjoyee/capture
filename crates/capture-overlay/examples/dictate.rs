@@ -163,16 +163,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // G1's clock starts at key release, not at the start of speaking: time
                 // spent talking is the user's, not Capture's.
                 let mut timeline = Timeline::start();
-                // Hidden the moment the key comes up. §8.1 has a Transcribing row that
-                // would take over here, showing a rolling partial transcript — it needs
-                // streaming, which no deployment on this resource offers, so the honest
-                // behaviour for now is to get out of the way rather than to show a
-                // spinner that reports nothing.
-                overlay.hide();
+                // The pill stays up. It used to hide here, which left the screen empty for
+                // the length of a network round trip and then put the text there with no
+                // warning. `Transcribing` is the reduced form of §8.1's row — no partial
+                // transcript, no early abort, see `OverlayState` — and it exists so that
+                // this moment has something true on screen rather than nothing.
+                let since = started.unwrap_or_else(Instant::now);
+                overlay.show(OverlayState::Transcribing { since });
                 let finished = engine.end(Outcome::Process)?;
                 timeline.mark(Stage::Capture);
                 let spoke_for = started.take().map(|s| s.elapsed()).unwrap_or_default();
-                let Some(a) = audio.take() else { continue };
+                // Every exit from here on hides the overlay explicitly. §8.1's `Failed` row
+                // is what these paths should eventually show — it needs the retry that
+                // Phase 5's spool provides — and until it exists, hiding is the honest
+                // fallback. Leaving `Transcribing` on screen would claim work is still in
+                // flight when it has already failed.
+                let Some(a) = audio.take() else {
+                    overlay.hide();
+                    continue;
+                };
 
                 // Already 16 kHz mono: the sink converted each batch as it arrived.
                 let mono = a.take();
@@ -213,6 +222,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // rather than pretending otherwise.
                         println!("✗ transcription failed: {e}");
                         println!("  (audio is lost — the durable queue is Phase 5)");
+                        overlay.hide();
                         target = None;
                         continue;
                     }
@@ -224,6 +234,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let text = text.trim();
                 if text.is_empty() {
                     println!("✗ empty transcript — nothing to inject");
+                    overlay.hide();
                     target = None;
                     continue;
                 }
@@ -247,6 +258,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 let Some(t) = target.take() else {
                     println!("✗ no bound target — refusing to inject");
+                    overlay.hide();
                     continue;
                 };
 
@@ -264,6 +276,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 match injected {
                     Ok(Injection::Inserted { chars, method }) => {
+                        // After `timeline.mark(Stage::Inject)` above, deliberately: the
+                        // confirmation is feedback about work already finished, and must
+                        // never appear inside G1's measurement.
+                        //
+                        // `clipboard` is invariant 5's disclosure. It was a `println!` to a
+                        // console the user is not looking at until this state existed; the
+                        // invariant says "tell the user in the overlay", and this is where
+                        // that finally happens.
+                        overlay.show(OverlayState::Inserted {
+                            app: t.exe.as_str().into(),
+                            chars,
+                            clipboard: method.touches_clipboard(),
+                        });
+
                         println!("✓ inserted {chars} chars into {}", t.exe);
                         if method.touches_clipboard() {
                             println!(
@@ -286,13 +312,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     Ok(Injection::Blocked { current }) => {
-                        // G2 holding, visibly. §7.6 says hold the text and offer
-                        // paste-anyway; the overlay that does that is Phase 3.
+                        // G2 holding, visibly — in the console. §8.1's `Blocked` row is
+                        // what belongs here, carrying the held text and a paste-anyway
+                        // control, and it is the next overlay state to build: it needs
+                        // click handling, which `OverlayState::click_through` was designed
+                        // for but which nothing yet exercises.
+                        overlay.hide();
                         let now = current.map(|c| c.exe).unwrap_or_else(|| "nothing".into());
                         println!("✗ BLOCKED — {} is no longer focused ({now} is)", t.exe);
                         println!("  text held, not injected: {text}");
                     }
-                    Err(e) => println!("✗ injection failed: {e}"),
+                    Err(e) => {
+                        overlay.hide();
+                        println!("✗ injection failed: {e}");
+                    }
                 }
             }
 

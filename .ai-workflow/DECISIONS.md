@@ -978,3 +978,76 @@ working on one desk.
 Applies To:
 - `crates/capture-overlay` (verification only, no code change)
 - `PRODUCT.md` §9.6, §10 Phase 3 (exit criterion still open)
+
+---
+
+### 2026-07-30 - Inserted and a reduced Transcribing; the overlay stops vanishing mid-dictation
+
+Decision: `OverlayState` gains `Inserted` and `Transcribing`. The overlay is now continuously
+visible from key-down until it dismisses itself after insertion, rather than hiding at key-up.
+
+**`Inserted` was the state actually wanted, and invariant 5 is why it is not cosmetic.** The
+invariant's clipboard clause ends "and tell the user in the overlay that the clipboard was
+touched (clipboard managers retain a permanent copy otherwise)". Clipboard is Capture's default
+injection method (see the Phase 1 inversion entry above), so that disclosure is owed on
+essentially every dictation — and until this state existed it was a `println!` to a console the
+user is not looking at. §8.1's Inserted row ("Target app name, brief") is the surface the
+invariant was written expecting, and it now carries the clipboard warning in amber rather than
+in dimmed grey, because it is the one thing on the pill the user might need to act on.
+
+**`Transcribing` was built at the same time because `Inserted` alone would have made things
+worse.** The overlay hid at key-up and the next thing on screen was the injected text, a network
+round trip later. Adding only `Inserted` turns that into: pill, gone, pill again, gone — a flash
+around a void, which is worse than the plain void it replaces. So the void is what got fixed, and
+`Inserted` sits on the end of a pill that never left.
+
+That reverses the previous entry's "currently unbuildable rather than merely unbuilt", and the
+reversal is narrower than it looks. §8.1's Transcribing row is a rolling partial transcript,
+valuable for two separable reasons: proof of progress, and the chance to abort once the user can
+see it went wrong. Neither the partials nor the abort is built — partials need streaming, and the
+abort needs a cancellable request where the harness has a synchronous call, which is why there is
+deliberately no "Esc to cancel" hint on this state. What is left makes one claim, and the claim
+is true: still working. The earlier entry rejected "a spinner that reports nothing"; this reports
+the one thing that is knowable without streaming. It is named `Transcribing` rather than given a
+new name so that streaming enriches the variant later instead of replacing it.
+
+Consequences worth having written down:
+
+- **`OverlayState` is no longer `Copy`** — `Inserted` carries the target's exe name as
+  `Arc<str>`. Cloned once per redraw, which is a refcount bump against a Direct2D frame.
+- **A second timer.** `TIMER_DWELL` is separate from `TIMER_ANIMATE` rather than a countdown
+  inside the redraw tick, because the two are uncorrelated: `Inserted` dismisses itself and does
+  not animate; `Recording` animates and never dismisses itself. `apply` cancels any pending dwell
+  before applying a new state, or a fast second dictation would inherit the previous one's
+  countdown and hide its own recording pill partway through.
+- **`dwell()` returns `None` for three different reasons** and that is deliberate: `Hidden` has
+  nothing to dismiss, `Recording` and `Transcribing` are caller-driven, and `Failed`/`Blocked`
+  will want to persist until acknowledged. Only §8.1's "brief" rows return `Some`. The clipboard
+  variant dwells longer (2600 ms vs 1400 ms) because it carries strictly more to read, and a
+  disclosure the user cannot finish reading is not a disclosure.
+- **`Renderer::draw` dispatches on an exhaustive `match`,** replacing a `let ... else` that
+  returned `Ok(())` for anything that was not `Recording`. That construct would have accepted a
+  new §8.1 row silently and drawn an empty pill — a rendering bug that presents as a window bug.
+  A missing arm is now a compile error.
+- **Every error path in the harness after key-up now hides the overlay explicitly.** There are
+  six, and before this change they were harmless because the overlay was already hidden. §8.1's
+  `Failed` row is what they should show; it needs the retry that Phase 5's spool provides, and
+  hiding is the honest placeholder rather than leaving `Transcribing` up claiming work is still
+  in flight after it has failed.
+
+Alternatives considered: building `Blocked` first instead. It is the higher-stakes state — G2
+refusing an injection is currently visible only in a console — but it needs real click handling
+(hit testing, mouse messages, a control, and a channel back to the caller), which is its own
+piece of work rather than a rider on this one. It is the next one to build.
+
+Tradeoff: four of §8.1's eight rows now exist, and the two that remain unbuildable
+(`Failed`, `Refining`) are blocked on later phases rather than on the overlay. The cost is that
+`Transcribing` is a partial implementation of its row, which is a thing that can rot into being
+mistaken for the finished article — hence the variant's own doc comment listing precisely what is
+missing and why.
+
+Applies To:
+- `capture-overlay::state::OverlayState` (`Inserted`, `Transcribing`, `dwell`)
+- `capture-overlay::render` (per-state draw dispatch), `capture-overlay::window` (`TIMER_DWELL`)
+- `CLAUDE.md` invariant 5 (the clipboard disclosure now has its overlay surface)
+- `PRODUCT.md` §8.1; supersedes the "unbuildable" note in the 2026-07-29 Phase 3 entry

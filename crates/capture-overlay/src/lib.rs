@@ -22,17 +22,26 @@
 //! updates tens of times a second and a channel message per frame would be a queue that
 //! only ever grows under load.
 //!
+//! ## What is here
+//!
+//! §8.1 lists eight states. Four are implemented, and together they cover a whole
+//! successful dictation without the pill ever leaving the screen: **Recording** (with its
+//! **Locked** indicator), **Transcribing**, and **Inserted**.
+//!
+//! That continuity is the design constraint, not a coincidence. `Inserted` was built
+//! second; adding it alone would have made the overlay hide at key-up, stay gone for a
+//! network round trip, then flash back for a moment — worse than not having it. So
+//! `Transcribing` was built at the same time, in the reduced form documented on
+//! [`state::OverlayState::Transcribing`], purely to close that gap.
+//!
 //! ## What is not here yet
 //!
-//! §8.1 lists eight states. This implements **Recording**, including its lock indicator.
-//! The others are deliberately absent rather than stubbed:
-//!
-//! - **Transcribing** shows a rolling partial transcript, which needs streaming
-//!   transcription (§5.1). No realtime deployment exists on the configured resource, so
-//!   that row is currently unbuildable rather than merely unbuilt. See `DECISIONS.md`,
-//!   2026-07-29.
 //! - **Preview** and **Blocked** carry controls the user has to click, which collides with
-//!   the click-through style this window is created with. See [`state::OverlayState`].
+//!   the click-through style this window is created with. The per-state mechanism for that
+//!   exists ([`state::OverlayState::click_through`]) but nothing exercises it yet.
+//!   `Blocked` is the next one worth building: G2 refusing an injection is currently
+//!   visible only in a console.
+//! - **Failed** needs a retry that does not lose the audio, which is Phase 5's spool.
 //! - **Refining** belongs to Phase 4, which has no transform pass yet.
 
 #![cfg(windows)]
