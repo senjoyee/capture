@@ -524,10 +524,16 @@ impl Renderer {
         // §7.6: name the window the text was *meant* for, not whatever stole focus. On a
         // retry the sentence becomes an instruction, because the user has already pressed
         // the button once and Windows declined to move focus for us.
+        // Shorter than §8.1's illustrative "Focus changed — Slack is no longer active".
+        // That wording is ~330 DIP at this weight and size, against a message column of
+        // ~346 once the two controls are placed — and the executable name can be twice the
+        // length of the example's. The trimming added for `Inserted` would then quietly eat
+        // the end of the sentence, which is the half that carries the meaning. What is left
+        // says the same thing: the window is not focused, so nothing was inserted.
         let message = if retried {
             format!("Click {intended}, then paste again")
         } else {
-            format!("Focus changed — {intended} is no longer active")
+            format!("{intended} is no longer focused")
         };
         let label: Vec<u16> = message.encode_utf16().collect();
         // The message column ends where the controls begin.

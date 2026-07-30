@@ -1167,6 +1167,27 @@ Consequences and the smaller calls inside this one:
   negative — every click would land far outside every target and the buttons would simply stop
   working on one screen.
 
+**A persistent pill that swallows clicks is its own defect, and `WM_NCHITTEST` is the way out.**
+`Blocked` does not dismiss itself, which is right — a timer that hid it would either discard held
+text or leave it unreachable, and neither is a decision to make on the user's behalf. But
+"persists" plus `WS_EX_TRANSPARENT` cleared plus `WS_EX_TOPMOST` means a 560×64 strip at the
+bottom of the screen where clicks silently stop working, indefinitely, for a user who may not
+have noticed the pill at all. That is not a fair trade for holding text.
+
+`WS_EX_TRANSPARENT` is all-or-nothing, so it cannot express what is actually wanted. `WM_NCHITTEST`
+can: the window procedure answers per pixel, returning `HTCLIENT` over the two controls and
+`HTTRANSPARENT` everywhere else, and Windows keeps looking underneath for the rest. The pill
+therefore intercepts the mouse over ~142 DIP of buttons and nowhere else. The extended style
+remains the coarse switch that decides whether the window is hit-tested at all; this is the fine
+one inside it.
+
+Two consequences worth recording. `WM_NCHITTEST` is **sent**, not posted, so it is the first
+message this window must answer in the window procedure rather than in the message loop — the
+module's "the window procedure is deliberately almost empty" note now has a stated exception. The
+regions live in a thread-local rather than behind a `GWLP_USERDATA` pointer, because the window
+procedure only ever runs on the thread that owns `Win`; the pointer round-trip would buy nothing
+and would hand the procedure a raw pointer to state the message loop holds a `&mut` to.
+
 Known hole, stated rather than hidden: the harness holds **one** blocked dictation, and a new
 dictation replaces it with a console warning. §7.6 says "and keep it in history", which needs
 Phase 5's spool. The warning is the interim, because losing a transcript the user was told was

@@ -196,10 +196,12 @@ mod platform {
             return false;
         }
         let hwnd = HWND(hwnd as *mut _);
-        // A minimised window would be restored to the foreground still minimised, so the
-        // paste would land in a window the user cannot see. `ShowWindow(SW_RESTORE)` is a
-        // no-op when the window is not minimised, so it is unconditional rather than
-        // guarded by `IsIconic`.
+        // A minimised window would come to the foreground still minimised, so the paste
+        // would land somewhere the user cannot see.
+        //
+        // The `IsIconic` guard is required, not defensive: `SW_RESTORE` against a
+        // *maximised* window un-maximises it. Calling it unconditionally would resize the
+        // user's window as a side effect of pasting into it.
         // SAFETY: hwnd is non-null. Both calls report failure by return value; neither is
         // unsound against a stale handle, which is the case `verify` catches afterwards.
         unsafe {

@@ -17,17 +17,22 @@
 //! - `WS_EX_NOACTIVATE` — the overlay must never take focus. G2 binds the target window at
 //!   record start and re-verifies before injecting; an overlay that stole focus would make
 //!   *itself* the foreground window and block every dictation.
-//! - `WS_EX_TRANSPARENT` — clicks pass through to whatever is underneath (§8.1).
+//! - `WS_EX_TRANSPARENT` — clicks pass through to whatever is underneath (§8.1). Toggled
+//!   per state, and it is only the coarse control: states that carry buttons clear it and
+//!   then answer `WM_NCHITTEST` per pixel, so the pill intercepts the mouse over its
+//!   controls and nowhere else. See `nc_hit_test`.
 //! - `WS_EX_TOOLWINDOW` — keeps it out of the taskbar and out of Alt-Tab.
 //! - `WS_EX_TOPMOST` — above the application being dictated into.
 
+use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, GetMonitorInfoW,
+    ScreenToClient,
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -35,16 +40,18 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE,
     GetForegroundWindow, GetMessageW, GetWindowLongPtrW, HWND_TOPMOST, KillTimer, MSG,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER,
     SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, SW_HIDE, SW_SHOWNOACTIVATE,
-    TranslateMessage, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONUP, WM_TIMER, WNDCLASSEXW,
+    TranslateMessage, HTCLIENT, HTTRANSPARENT, IDC_ARROW, LoadCursorW, SWP_FRAMECHANGED,
+    WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONUP, WM_NCHITTEST, WM_TIMER, WNDCLASSEXW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
 use crate::render::Renderer;
-use crate::state::Hit;
+use crate::state::{Hit, Rect};
 use crate::{Overlay, OverlayError, OverlayEvent, OverlayState};
 
 /// Posted to wake the message loop when a command has been queued.
@@ -196,14 +203,21 @@ fn create(level: Arc<AtomicU32>, events: Sender<OverlayEvent>) -> Result<Win, Ov
         .map_err(|e| OverlayError::Window(e.to_string()))?;
 
     let class = w!("CaptureOverlayWindow");
+    // SAFETY: a null instance with a system cursor id loads the shared system cursor,
+    // which needs no cleanup.
+    let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
     let wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
         lpfnWndProc: Some(wndproc),
         hInstance: instance.into(),
         lpszClassName: class,
-        // No background brush and no cursor: this window never receives WM_ERASEBKGND
-        // (its pixels come from UpdateLayeredWindow) and never receives mouse messages
-        // (WS_EX_TRANSPARENT).
+        // A real cursor, because `Blocked` has buttons. With a null class cursor the
+        // pointer keeps whatever shape the previous window set — so hovering a button
+        // could show a text caret or a resize arrow, which reads as the pointer being
+        // stuck rather than as a control being hoverable.
+        hCursor: cursor,
+        // No background brush: this window never receives WM_ERASEBKGND, because its
+        // pixels come from UpdateLayeredWindow rather than from painting.
         ..Default::default()
     };
     // SAFETY: `wc` is fully initialised and `class` is a static wide string. Registering
@@ -337,6 +351,13 @@ fn apply(win: &mut Win, state: OverlayState) {
     // reads the renderer's pixel size to centre the pill.
     rebuild_if_needed(win);
 
+    // Publish the controls for `WM_NCHITTEST`, which is answered in the window procedure
+    // and so cannot reach `win`. Empty for every click-through state, which is what makes
+    // the pill transparent to the mouse again when it stops asking anything.
+    let regions = win.state.hit_targets();
+    let dpi = win.dpi;
+    HIT_REGIONS.with(|h| *h.borrow_mut() = (dpi, regions));
+
     if !visible {
         stop_animating(win);
         // SAFETY: the window exists and this thread owns it.
@@ -394,6 +415,12 @@ fn client_point(lparam: LPARAM) -> (i32, i32) {
     (x as i32, y as i32)
 }
 
+/// Toggle the all-or-nothing mouse-transparency style.
+///
+/// This is the coarse switch; `WM_NCHITTEST` is the fine one. `WS_EX_TRANSPARENT` removes
+/// the window from hit-testing entirely, so with it set the window procedure is never even
+/// asked. Clearing it is what lets `nc_hit_test` answer per pixel — which is why states
+/// with controls clear it and every other state keeps it.
 fn set_click_through(hwnd: HWND, on: bool) {
     // SAFETY: reading and writing this window's extended style.
     unsafe {
@@ -402,6 +429,20 @@ fn set_click_through(hwnd: HWND, on: bool) {
         let next = if on { cur | bit } else { cur & !bit };
         if next != cur {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+            // Documented requirement, not superstition: extended styles set with
+            // `SetWindowLongPtrW` are not guaranteed to take effect until the frame is
+            // recalculated. Without this the pill can keep swallowing — or keep passing —
+            // clicks after the state has already changed, which presents as buttons that
+            // do nothing.
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
         }
     }
 }
@@ -547,15 +588,64 @@ pub(crate) fn scale(dip: f32, dpi: u32) -> i32 {
     (dip * dpi as f32 / 96.0).round() as i32
 }
 
+thread_local! {
+    /// Where the current state's controls are, for `WM_NCHITTEST`.
+    ///
+    /// A thread-local rather than a pointer stashed in `GWLP_USERDATA`, because the window
+    /// procedure is only ever called on the thread that created the window — the same
+    /// thread that owns `Win`. That makes the round-trip unnecessary and, more usefully,
+    /// avoids handing the window procedure a raw pointer to state the message loop is
+    /// holding a `&mut` to.
+    static HIT_REGIONS: RefCell<(u32, Vec<(Hit, Rect)>)> =
+        const { RefCell::new((96, Vec::new())) };
+}
+
 /// The window procedure.
 ///
-/// Deliberately almost empty. The message loop above handles what matters, because it has
-/// the `Win` state to hand and a window procedure would need a pointer round-trip through
-/// `GWLP_USERDATA` to reach it. The messages this window cares about are all posted to the
-/// thread queue rather than sent, so they are visible in the loop.
+/// Almost empty, and for the reason given at the top of this module: the messages this
+/// window cares about are *posted* to the thread queue, so the loop can handle them with
+/// `Win` to hand. `WM_NCHITTEST` is the exception, because it is **sent** — Windows asks
+/// synchronously and needs the answer before it will deliver anything else.
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_NCHITTEST {
+        return nc_hit_test(hwnd, lp);
+    }
     // SAFETY: forwarding unhandled messages, which is what a window procedure must do.
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+/// Answer "is this point yours?" per pixel, so only the controls intercept the mouse.
+///
+/// `WS_EX_TRANSPARENT` is all-or-nothing: with it the whole window is invisible to the
+/// mouse, and without it the whole window swallows clicks. Neither is right for `Blocked`,
+/// which persists until the user decides — an all-or-nothing window would leave a
+/// permanently topmost 560×64 strip at the bottom of the screen where clicks silently stop
+/// working, with no explanation and no relationship to what the user was doing.
+///
+/// Returning `HTTRANSPARENT` tells Windows to keep looking underneath, so the pill is
+/// click-through everywhere except the two buttons. The alternative — dismissing the pill
+/// on a timer to free the screen — would either discard held text or leave it unreachable,
+/// which is why this is worth a message handler rather than a compromise.
+fn nc_hit_test(hwnd: HWND, lp: LPARAM) -> LRESULT {
+    // `WM_NCHITTEST` carries **screen** coordinates, unlike the client coordinates every
+    // other mouse message uses. Hit-testing without converting would be wrong by the
+    // window's position on the desktop — and correct only when the pill happened to sit at
+    // the origin.
+    let (x, y) = client_point(lp);
+    let mut pt = POINT { x, y };
+    // SAFETY: the window exists and `pt` is a valid in/out parameter.
+    let converted = unsafe { ScreenToClient(hwnd, &mut pt) }.as_bool();
+    if !converted {
+        return LRESULT(HTTRANSPARENT as isize);
+    }
+
+    let over_control = HIT_REGIONS.with(|regions| {
+        let regions = regions.borrow();
+        let (dpi, targets) = &*regions;
+        targets.iter().any(|(_, r)| r.contains_px(pt.x, pt.y, *dpi))
+    });
+
+    LRESULT(if over_control { HTCLIENT as isize } else { HTTRANSPARENT as isize })
 }
 
 #[cfg(test)]

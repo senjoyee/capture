@@ -29,8 +29,13 @@ const INSERTED_DWELL_CLIPBOARD: Duration = Duration::from_millis(2600);
 /// width is per-state rather than one constant.
 pub(crate) const DEFAULT_WIDTH_DIP: f32 = 380.0;
 pub(crate) const DEFAULT_HEIGHT_DIP: f32 = 64.0;
-/// Wide enough for §8.1's example copy plus a paste-anyway button and a dismiss control.
-pub(crate) const BLOCKED_WIDTH_DIP: f32 = 520.0;
+/// Wide enough for the message plus a paste-anyway button and a dismiss control.
+///
+/// Sized against the *longest* case, not the example: the message names an executable, and
+/// `msedgewebview2.exe` is twice `slack.exe`. The copy in `render` is also deliberately
+/// shorter than §8.1's illustrative wording — the ellipsis trimming would otherwise eat the
+/// end of the sentence, which is where the meaning is.
+pub(crate) const BLOCKED_WIDTH_DIP: f32 = 560.0;
 
 // Guards against a units mix-up: these are DIPs, so they must be plausible as logical
 // sizes rather than as pixels on any particular display. Checked at compile time, in every
@@ -451,6 +456,29 @@ mod tests {
         // discard text they were just told was being kept.
         assert_eq!(blocked(false).dwell(), None);
         assert_eq!(blocked(true).dwell(), None);
+    }
+
+    #[test]
+    fn the_message_column_fits_a_realistic_sentence() {
+        // Twice now a text column has turned out too narrow for real content, and both
+        // times the symptom was cosmetic-looking (wrapped text, then a silent ellipsis)
+        // while the cause was arithmetic. This pins the arithmetic.
+        //
+        // The message is "<exe> is no longer focused". The worst realistic executable name
+        // is around 20 characters (`msedgewebview2.exe`), giving ~38 characters, and Segoe
+        // UI semi-bold at 15 DIP averages a shade over 7 DIP per character.
+        let state = blocked(false);
+        let (w, _) = state.size_dip();
+        let controls_left =
+            state.hit_targets().iter().map(|(_, r)| r.left).fold(w, f32::min);
+        // Mirrors `render`'s TEXT_LEFT_DIP; duplicated rather than exported because this is
+        // asserting the two modules agree, and importing the value would assume it.
+        let text_left = 46.0;
+        let column = controls_left - text_left;
+        assert!(
+            column >= 38.0 * 7.2,
+            "message column is {column:.0} DIP, too narrow for a long executable name"
+        );
     }
 
     #[test]
