@@ -1070,3 +1070,40 @@ Applies To:
 - `capture-overlay::render` (per-state draw dispatch), `capture-overlay::window` (`TIMER_DWELL`)
 - `CLAUDE.md` invariant 5 (the clipboard disclosure now has its overlay surface)
 - `PRODUCT.md` §8.1; supersedes the "unbuildable" note in the 2026-07-29 Phase 3 entry
+
+---
+
+### 2026-07-30 - Inserted and Transcribing verified; first non-Notepad injection
+
+Decision: none. A verification record, and one observation that belongs to §9.4 rather than to
+the overlay.
+
+The continuity property the previous entry was built to get is confirmed on real hardware: the
+pill stays on screen for the whole dictation and the Recording → Transcribing → Inserted
+transitions read as one pill changing rather than as separate pills appearing. That was the
+open question, because it is the only part of the reasoning that could not be settled by a test —
+`state.rs` can assert every stage is visible, but not that the result looks continuous. It does.
+The clipboard disclosure was legible within its 2600 ms dwell, so that number stands rather than
+being provisional.
+
+**A non-Notepad target was dictated into successfully, and rendered correctly.** This is the
+first time in the project that anything other than Notepad has been on the receiving end. Two
+distinct things follow, and only one of them is settled:
+
+- The `Inserted` row's ellipsis trimming was added specifically because `notepad.exe` fits its
+  column and longer executable names do not. It was reviewed into existence rather than
+  discovered, so this is the first evidence it was needed. The name rendered cleanly.
+- **§9.4's injection matrix is not thereby closed.** One additional application is a second data
+  point, not a matrix — and the application was not recorded at the time, so this cannot even be
+  entered as a row. `PASTE_SETTLE`'s 60 ms remains provisional for exactly the reason it always
+  did. The matrix still needs running deliberately, with the target application named per row,
+  and that is Phase 3 work only insofar as the overlay must report it; the injection side of it
+  is §9.4's own exercise.
+
+Phase 3's exit criterion in `PRODUCT.md` §10 remains open, and for the same reasons as this
+morning's entry: §9.6's mixed-DPI, hotplug and RDP cases are untested, and `Blocked`, `Failed`,
+`Preview` and `Refining` are unbuilt. Four of §8.1's eight rows now exist.
+
+Applies To:
+- `crates/capture-overlay` (verification only, no code change)
+- `PRODUCT.md` §9.4 (one data point, matrix still open), §9.6, §10 Phase 3
