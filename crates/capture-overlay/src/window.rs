@@ -262,7 +262,17 @@ fn message_loop(win: &mut Win, rx: &Receiver<Command>) {
             // A "brief" state's time is up. The overlay dismisses itself rather than
             // waiting to be told, so a caller that shows `Inserted` and then never speaks
             // again does not leave a pill on screen forever.
-            WM_TIMER if msg.wParam.0 == TIMER_DWELL => apply(win, OverlayState::Hidden),
+            //
+            // The `win.dwelling` guard is load-bearing, not defensive. `KillTimer` stops
+            // future firings but does **not** remove a `WM_TIMER` already posted to this
+            // queue, so a dwell that expired microseconds before the next dictation started
+            // is still waiting to be dispatched — and without this check it would hide the
+            // fresh recording pill while the user was mid-sentence. That failure looks like
+            // the compositor dropping the window, which is a long way from where the bug
+            // actually is. No unit test can reach this: it needs a real message queue.
+            WM_TIMER if msg.wParam.0 == TIMER_DWELL && win.dwelling => {
+                apply(win, OverlayState::Hidden)
+            }
             // Either the DPI changed under the window, or a monitor was added, removed or
             // rearranged. Both invalidate the render target's scale and the pill's
             // position, and both are §9.6's subject matter.

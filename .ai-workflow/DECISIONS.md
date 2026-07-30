@@ -1035,6 +1035,25 @@ Consequences worth having written down:
   hiding is the honest placeholder rather than leaving `Transcribing` up claiming work is still
   in flight after it has failed.
 
+Two defects found in review of this change, both fixed here and both worth recording because
+neither is reachable by a unit test in this crate:
+
+- **`KillTimer` does not drain the queue.** A `WM_TIMER` already posted when the dwell expired
+  survives the `KillTimer` in `stop_dwelling`, so a dictation started in that gap would have its
+  fresh `Recording` pill hidden by the *previous* dictation's expiry. The handler is now guarded
+  on `win.dwelling`, which `apply` clears before any new state, so a stale message is inert
+  rather than authoritative. The symptom would have been "the pill disappeared while I was
+  talking" — indistinguishable from a compositing fault, and a long way from the timer.
+- **The executable name overflowed its column.** `Inserted`'s text column was 176 DIP;
+  `notepad.exe` fits and `msedgewebview2.exe` does not, and DirectWrite's default wrapping would
+  have put it on two lines inside a 64-DIP pill. Every test in this project to date has been
+  Notepad — §9.4's injection matrix being untested beyond it is already a known gap — so this
+  would have surfaced as a rendering bug the first time the matrix widened. Fixed with no-wrap
+  plus ellipsis trimming, a narrower hint column for the two-word clipboard disclosure, and by
+  putting the name before the character count so trimming costs the count rather than the answer
+  to "where did it go". The const-asserts on the layout check that a column exists, not that
+  content fits it; that distinction is now stated next to them.
+
 Alternatives considered: building `Blocked` first instead. It is the higher-stakes state — G2
 refusing an injection is currently visible only in a console — but it needs real click handling
 (hit testing, mouse messages, a control, and a channel back to the caller), which is its own

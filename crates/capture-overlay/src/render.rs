@@ -39,7 +39,8 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWriteCreateFactory,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory,
     IDWriteFactory, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -78,14 +79,27 @@ const RADIUS_DIP: f32 = OVERLAY_HEIGHT_DIP / 2.0;
 const DOT_X_DIP: f32 = 26.0;
 const TEXT_LEFT_DIP: f32 = 46.0;
 /// Width of the right-hand hint column, and its inset from the pill's edge.
+///
+/// Two widths: the recording hints are sentences ("locked · Esc to cancel"), while
+/// `Inserted`'s clipboard disclosure is two words. Giving the short one the wide column
+/// would take 50 DIP away from the executable name, which is §8.1's entire content for that
+/// row and the thing that overflows first.
 const HINT_WIDE_DIP: f32 = 150.0;
+const HINT_NARROW_DIP: f32 = 100.0;
 const HINT_RIGHT_MARGIN_DIP: f32 = 22.0;
+/// Gap between the text column and the hint column, so they never touch.
+const COLUMN_GAP_DIP: f32 = 8.0;
 
 // The text column and the hint column must not overlap, or the longest label in each will
 // collide at some DPI and the bug will look like a font-rendering problem. Checked in every
 // build rather than under `cargo test`, like the pill dimensions above.
+//
+// These assert a usable column *exists*; they cannot assert the content fits it, because
+// that depends on the font and the string. Overflow is handled at the other end, by the
+// no-wrap-plus-ellipsis trimming set on `body` in `Renderer::new`.
 const _: () = assert!(TEXT_LEFT_DIP + 60.0 < OVERLAY_WIDTH_DIP - HINT_WIDE_DIP);
-const _: () = assert!(HINT_RIGHT_MARGIN_DIP < HINT_WIDE_DIP);
+const _: () = assert!(HINT_RIGHT_MARGIN_DIP < HINT_NARROW_DIP);
+const _: () = assert!(HINT_NARROW_DIP < HINT_WIDE_DIP);
 
 /// Level meter geometry.
 const BARS: usize = 24;
@@ -206,6 +220,25 @@ impl Renderer {
             body.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER).map_err(err)?;
             hint.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING).map_err(err)?;
             hint.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER).map_err(err)?;
+
+            // Never wrap. DirectWrite's default wraps on overflow, and in a 64-DIP pill
+            // that means two cramped lines rather than a legible one. The pill is a fixed
+            // width by design, so overflow is a real case: `Inserted` prints an executable
+            // name, and while `notepad.exe` fits comfortably, `msedgewebview2.exe` does
+            // not. Every test in this project so far has been Notepad, which is exactly
+            // why this would otherwise have gone unnoticed until §9.4's injection matrix.
+            body.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP).map_err(err)?;
+            hint.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP).map_err(err)?;
+
+            // With wrapping off, overflow clips mid-glyph unless it is trimmed. An ellipsis
+            // says "there was more" where a clean cut looks like the name itself.
+            let ellipsis = dwrite.CreateEllipsisTrimmingSign(&body).map_err(err)?;
+            let trimming = DWRITE_TRIMMING {
+                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                delimiter: 0,
+                delimiterCount: 0,
+            };
+            body.SetTrimming(&trimming, &ellipsis).map_err(err)?;
         }
 
         let (dc, dib, bits) = create_dib(width_px, height_px)?;
@@ -392,14 +425,20 @@ impl Renderer {
         // The target application, which is the whole content of §8.1's Inserted row. It is
         // the re-verified identity from G2, so this is also the user's confirmation that
         // the text went where they meant it to.
+        //
+        // The name comes first and the count second, deliberately: the text is trimmed with
+        // an ellipsis when it will not fit, and this ordering means a long executable name
+        // costs the user the character count rather than the answer to "where did it go".
         let text = self.brush(rgba(245, 245, 247, 1.0))?;
-        let label: Vec<u16> = format!("{chars} chars → {app}").encode_utf16().collect();
-        let rect = D2D_RECT_F {
-            left: TEXT_LEFT_DIP,
-            top: 0.0,
-            right: OVERLAY_WIDTH_DIP - HINT_WIDE_DIP - 8.0,
-            bottom: h,
+        let label: Vec<u16> = format!("{app} · {chars} chars").encode_utf16().collect();
+        // The hint column only exists when there is a disclosure to put in it; without one
+        // the name gets the rest of the pill.
+        let right = if clipboard {
+            OVERLAY_WIDTH_DIP - HINT_NARROW_DIP - COLUMN_GAP_DIP
+        } else {
+            OVERLAY_WIDTH_DIP - HINT_RIGHT_MARGIN_DIP
         };
+        let rect = D2D_RECT_F { left: TEXT_LEFT_DIP, top: 0.0, right, bottom: h };
         // SAFETY: `label` outlives the call; the rect and format are valid.
         unsafe {
             self.target.DrawText(
@@ -419,7 +458,7 @@ impl Renderer {
             let warn = self.brush(rgba(250, 190, 60, 0.95))?;
             let hint: Vec<u16> = "clipboard used".encode_utf16().collect();
             let rect = D2D_RECT_F {
-                left: OVERLAY_WIDTH_DIP - HINT_WIDE_DIP,
+                left: OVERLAY_WIDTH_DIP - HINT_NARROW_DIP,
                 top: 0.0,
                 right: OVERLAY_WIDTH_DIP - HINT_RIGHT_MARGIN_DIP,
                 bottom: h,
