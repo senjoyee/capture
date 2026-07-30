@@ -943,3 +943,38 @@ Applies To:
 - `capture-overlay` (new crate); `PRODUCT.md` §7.2, §8.1, §9.6
 - `capture-core::ptt::Action::Locked`
 - `CLAUDE.md`'s Structure section
+
+---
+
+### 2026-07-30 - Recording-state overlay verified on real hardware; Phase 3 not yet closed
+
+Decision: none — this is a record of what got exercised, and a note that it stops short of §10's
+Phase 3 exit criterion, so the gap doesn't get papered over the next time this file is read.
+
+10 real dictations against the harness, `Ctrl+C`-free session, second monitor in use for part of
+it. Confirmed, by eye, everything the previous entry's decisions were betting on: the pill appears
+on the correct monitor (the `MONITOR_DEFAULTTONEAREST`-from-foreground-window choice holds, not
+just on paper); `Esc` while held hides it immediately, with the console showing `✗ cancelled`
+and no `■ captured` line, i.e. the state machine drops the recording before it reaches the audio
+consumer; double-tap latches the lock indicator (amber dot, ring) and the elapsed counter keeps
+running rather than resetting, confirming `since` really does carry over across the
+`Action::Locked` transition (`dictate.rs`'s `overlay.show` call for that arm); the level meter
+visibly tracks loud vs. quiet speech.
+
+Latency with the overlay running, 9 successful dictations (one discard, one empty transcript, not
+counted): p50 750 ms, p95 1127 ms. Both under the revised G1 budget (800 ms / 1200 ms). Recorded
+as "consistent with the budget holding," not as "G1 re-verified" — the Phase 2 entry that set the
+budget used 20 dictations specifically so a single unlucky tail sample couldn't be mistaken for
+the distribution; 9 is better than the 2 an earlier pass in this session had, but it is not that
+bar, and this file should not quietly lower it.
+
+What this does *not* cover, so the next reader doesn't assume it does: mixed-DPI (same monitor,
+different scale factor), display hotplug, and RDP — the three specific cases §9.6 names, none of
+which a single-session desk test exercises. Nor does it touch any state besides `Recording`:
+`Transcribing`, `Preview`, `Blocked`, and `Refining` remain absent, per the previous entry. Phase
+3's exit criterion in `PRODUCT.md` §10 is the full matrix across all states, not one state
+working on one desk.
+
+Applies To:
+- `crates/capture-overlay` (verification only, no code change)
+- `PRODUCT.md` §9.6, §10 Phase 3 (exit criterion still open)
