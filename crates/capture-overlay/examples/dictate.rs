@@ -310,11 +310,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if wants_preview(&t, force_preview) {
                     println!("⏸ preview — {} chars held for {}", text.chars().count(), t.exe);
                     println!("  accept or discard in the overlay (not counted towards G1)");
+                    // One owned value, shown and held. This is the only place in the
+                    // program where the text on screen and the text that will be injected
+                    // are separate values, and §5.4's entire guarantee is that they are
+                    // the same string — a preview of something other than what lands is
+                    // worse than no preview, because it is trusted.
+                    let previewed = text.to_owned();
                     overlay.show(OverlayState::Preview {
-                        text: text.into(),
+                        text: previewed.as_str().into(),
                         app: t.exe.as_str().into(),
                     });
-                    held = Some((text.to_owned(), t));
+                    held = Some((previewed, t));
                     continue;
                 }
 
@@ -446,6 +452,13 @@ const FOCUS_SETTLE: Duration = Duration::from_millis(400);
 const FOCUS_POLL: Duration = Duration::from_millis(10);
 
 /// Act on a click the user made on the overlay.
+///
+/// `held` is one slot serving two states: a `Preview` awaiting a decision and a `Blocked`
+/// dictation awaiting a rescue. Dispatch is on the *event*, not on what is showing, which
+/// is sound only because the two states emit disjoint events — `Preview` offers
+/// `Accept`/`Dismiss` and `Blocked` offers `PasteAnyway`/`Dismiss`. A third text-carrying
+/// state that reused an existing event would land in the wrong arm here, so it would need
+/// the slot tagged with which state filled it.
 ///
 /// **Paste-anyway does not bypass G2, and the shape of this function is the argument.** It
 /// restores the condition `inject` tests and then calls `inject` exactly as the normal path
