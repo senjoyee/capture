@@ -24,10 +24,11 @@
 //!
 //! ## What is here
 //!
-//! §8.1 lists eight states. Five are implemented. Four of them cover a whole successful
-//! dictation without the pill ever leaving the screen — **Recording** (with its **Locked**
-//! indicator), **Transcribing**, and **Inserted** — and **Blocked** covers the one failure
-//! G2 produces by design.
+//! §8.1 lists eight states. Six are implemented. Four cover a whole successful dictation
+//! without the pill ever leaving the screen — **Recording** (with its **Locked**
+//! indicator), **Transcribing**, and **Inserted**. **Blocked** covers the one failure G2
+//! produces by design, and **Preview** (§5.4) holds a transcript for a decision before
+//! anything is injected.
 //!
 //! That continuity is the design constraint, not a coincidence. `Inserted` was built
 //! second; adding it alone would have made the overlay hide at key-up, stay gone for a
@@ -37,11 +38,11 @@
 //!
 //! ## What is not here yet
 //!
-//! - **Preview** (§5.4: the text, with accept/discard/edit) needs the text itself on the
-//!   pill and a third control. The click plumbing `Blocked` introduced is what it will be
-//!   built on.
 //! - **Failed** needs a retry that does not lose the audio, which is Phase 5's spool.
 //! - **Refining** belongs to Phase 4, which has no transform pass yet.
+//! - **Preview's `edit`** — §5.4 asks for accept/discard/**edit**, and only the first two
+//!   exist. Editing needs this window to take keyboard input, which it never has, and a
+//!   caret and selection with it. See [`state::OverlayState::Preview`].
 
 #![cfg(windows)]
 
@@ -56,12 +57,20 @@ pub use state::{Hit, OverlayState, Rect};
 
 /// Something the user did to the overlay.
 ///
-/// Only `Blocked` produces these today. The overlay reports the click and decides nothing:
-/// what "paste anyway" *means* — restore focus to the intended window, then run the normal
-/// injection path so G2 re-verifies — is the pipeline's business, and putting it here would
-/// give the renderer a say in where text lands.
+/// Produced by `Blocked` and `Preview`, the two states that ask rather than report. The
+/// overlay reports the click and decides nothing: what "paste anyway" *means* — restore
+/// focus to the intended window, then run the normal injection path so G2 re-verifies — is
+/// the pipeline's business, and putting it here would give the renderer a say in where text
+/// lands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayEvent {
+    /// The user accepted a previewed transcript (§5.4).
+    ///
+    /// The consumer runs the ordinary `inject` path — **not** `request_focus` first. If
+    /// focus moved while the user was deciding, G2 must refuse and escalate to
+    /// [`OverlayState::Blocked`], where restoring focus is an explicit second choice rather
+    /// than something Accept did on the user's behalf.
+    Accept,
     /// The user asked for the held text to be delivered to the window it was meant for.
     ///
     /// **Not an instruction to bypass G2.** The consumer is expected to call

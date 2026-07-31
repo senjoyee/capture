@@ -393,6 +393,7 @@ fn on_click(win: &mut Win, lparam: LPARAM) {
         return;
     };
     let event = match hit {
+        Hit::Accept => OverlayEvent::Accept,
         Hit::PasteAnyway => OverlayEvent::PasteAnyway,
         Hit::Dismiss => OverlayEvent::Dismiss,
     };
@@ -573,8 +574,10 @@ fn redraw(win: &mut Win) {
         OverlayState::Recording { since, .. } | OverlayState::Transcribing { since } => {
             since.elapsed()
         }
-        // Neither shows a counter, so there is nothing to compute.
-        OverlayState::Inserted { .. } | OverlayState::Blocked { .. } => std::time::Duration::ZERO,
+        // None of these show a counter, so there is nothing to compute.
+        OverlayState::Inserted { .. }
+        | OverlayState::Blocked { .. }
+        | OverlayState::Preview { .. } => std::time::Duration::ZERO,
         OverlayState::Hidden => return,
     };
     // Cloned rather than borrowed: `draw` takes `&mut self` on the renderer, which lives in

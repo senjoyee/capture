@@ -39,6 +39,7 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
     DWRITE_TRIMMING,
     DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory,
@@ -95,6 +96,32 @@ const _: () = assert!(TEXT_LEFT_DIP + 60.0 < DEFAULT_WIDTH_DIP - HINT_WIDE_DIP);
 const _: () = assert!(HINT_RIGHT_MARGIN_DIP < HINT_NARROW_DIP);
 const _: () = assert!(HINT_NARROW_DIP < HINT_WIDE_DIP);
 
+/// How much of a transcript `Preview` shows.
+///
+/// Chosen from the box rather than guessed: ~512 DIP of text width at 15 DIP semi-bold is
+/// roughly 70 characters a line, and the text area holds about four lines. 260 leaves a
+/// margin for wide characters — and comfortably clears the longest real dictation recorded
+/// during testing so far (201 characters), so ordinary sentences are never cut.
+///
+/// The cap is applied here rather than left to DirectWrite. With wrapping on, trimming
+/// applies to the last line and overflowing text is simply clipped, neither of which yields
+/// a count of what was hidden — and a silent cut is the one thing §5.4's safety property
+/// cannot afford.
+const PREVIEW_MAX_CHARS: usize = 260;
+
+/// Split a transcript into what `Preview` displays and how many characters it hides.
+///
+/// Counts `char`s, not bytes: a byte-based cut can land inside a multi-byte character, and
+/// the count reported to the user would be in units they do not have.
+fn truncate_for_preview(text: &str) -> (String, usize) {
+    let total = text.chars().count();
+    if total <= PREVIEW_MAX_CHARS {
+        return (text.to_owned(), 0);
+    }
+    let shown: String = text.chars().take(PREVIEW_MAX_CHARS).collect();
+    (shown + "…", total - PREVIEW_MAX_CHARS)
+}
+
 /// Level meter geometry.
 const BARS: usize = 24;
 const BAR_WIDTH_DIP: f32 = 3.0;
@@ -136,6 +163,11 @@ pub(crate) struct Renderer {
     hint: IDWriteTextFormat,
     /// Centred, for text inside a button rather than laid out along the pill.
     button: IDWriteTextFormat,
+    /// Wrapping and top-aligned, for `Preview`'s multi-line transcript. The only format
+    /// that wraps — every other row is deliberately one line.
+    preview: IDWriteTextFormat,
+    /// Like `hint`, but left-aligned, for the note under `Preview`'s transcript.
+    hint_left: IDWriteTextFormat,
 
     /// Memory DC holding `dib`, handed to `UpdateLayeredWindow`.
     dc: HDC,
@@ -215,6 +247,8 @@ impl Renderer {
         let body = text_format(&dwrite, 15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
         let hint = text_format(&dwrite, 12.0, DWRITE_FONT_WEIGHT_NORMAL)?;
         let button = text_format(&dwrite, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
+        let preview = text_format(&dwrite, 15.0, DWRITE_FONT_WEIGHT_NORMAL)?;
+        let hint_left = text_format(&dwrite, 12.0, DWRITE_FONT_WEIGHT_NORMAL)?;
         // SAFETY: both formats were just created.
         unsafe {
             body.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING).map_err(err)?;
@@ -236,6 +270,17 @@ impl Renderer {
             body.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP).map_err(err)?;
             hint.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP).map_err(err)?;
             button.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP).map_err(err)?;
+
+            // Preview is the exception: a transcript is a sentence, not a label, so it
+            // wraps and starts at the top of its box rather than being centred in it.
+            // Deliberately no trimming — the character cap is applied in `truncate_for_preview`
+            // so the overflow can be counted and reported.
+            preview.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING).map_err(err)?;
+            preview.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR).map_err(err)?;
+
+            hint_left.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING).map_err(err)?;
+            hint_left.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER).map_err(err)?;
+            hint_left.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP).map_err(err)?;
 
             // With wrapping off, overflow clips mid-glyph unless it is trimmed. An ellipsis
             // says "there was more" where a clean cut looks like the name itself.
@@ -263,6 +308,8 @@ impl Renderer {
             body,
             hint,
             button,
+            preview,
+            hint_left,
             dc,
             dib,
             bits,
@@ -303,7 +350,8 @@ impl Renderer {
             OverlayState::Recording { .. }
             | OverlayState::Transcribing { .. }
             | OverlayState::Inserted { .. }
-            | OverlayState::Blocked { .. } => {}
+            | OverlayState::Blocked { .. }
+            | OverlayState::Preview { .. } => {}
         }
 
         // SAFETY: the target is valid and BeginDraw is balanced by EndDraw below.
@@ -324,6 +372,7 @@ impl Renderer {
             OverlayState::Blocked { intended, retried } => {
                 self.draw_blocked(state, intended, *retried)?
             }
+            OverlayState::Preview { text, app } => self.draw_preview(state, text, app)?,
         }
 
         // Only Recording has a live microphone behind it. Drawing the meter anywhere else
@@ -560,6 +609,16 @@ impl Renderer {
             );
         }
 
+        self.draw_controls(state)
+    }
+
+    /// Draw every control the state declares, from the state's own geometry.
+    ///
+    /// Shared by `Blocked` and `Preview` rather than written per state, for the same reason
+    /// the geometry is defined once: a second copy would drift, and the symptom would be a
+    /// button drawn where it cannot be clicked.
+    fn draw_controls(&mut self, state: &OverlayState) -> Result<(), OverlayError> {
+        let text = self.brush(rgba(245, 245, 247, 1.0))?;
         for (hit, r) in state.hit_targets() {
             let rect = D2D_RECT_F {
                 left: r.left,
@@ -568,10 +627,17 @@ impl Renderer {
                 bottom: r.bottom,
             };
             let (fill, label) = match hit {
-                // The affirmative action gets the filled button. It is also the
-                // irreversible one, which is why it is not the one under the cursor by
-                // accident: it sits inboard of the dismiss control, away from the edge.
+                // The affirmative actions get the filled button. They are also the
+                // irreversible ones, which is why neither sits at the outer edge where a
+                // click aimed past the pill would land.
                 Hit::PasteAnyway => (rgba(70, 120, 200, 0.95), "Paste anyway"),
+                Hit::Accept => (rgba(70, 120, 200, 0.95), "Accept"),
+                // Labelled where it stands beside `Accept` and glyph-only where it stands
+                // beside `Paste anyway`: `Preview` presents a genuine choice between two
+                // actions, and a bare ✕ against a worded button would imply a default.
+                Hit::Dismiss if state.text_area().is_some() => {
+                    (rgba(255, 255, 255, 0.10), "Discard")
+                }
                 Hit::Dismiss => (rgba(255, 255, 255, 0.10), "✕"),
             };
             let button = D2D1_ROUNDED_RECT {
@@ -597,6 +663,76 @@ impl Renderer {
             }
         }
         Ok(())
+    }
+
+    /// §8.1's Preview row (§5.4): the transcript, with accept and discard.
+    ///
+    /// The controls come from `state.hit_targets()` and the text box from
+    /// `state.text_area()`, so what is drawn and what is clickable are the same geometry.
+    fn draw_preview(
+        &mut self,
+        state: &OverlayState,
+        text: &str,
+        app: &str,
+    ) -> Result<(), OverlayError> {
+        let area = state.text_area().expect("Preview defines a text area");
+
+        // The transcript, which is the whole content of this row.
+        let (shown, hidden) = truncate_for_preview(text);
+        let brush = self.brush(rgba(245, 245, 247, 1.0))?;
+        let label: Vec<u16> = shown.encode_utf16().collect();
+        let rect = D2D_RECT_F {
+            left: area.left,
+            top: area.top,
+            right: area.right,
+            bottom: area.bottom,
+        };
+        // SAFETY: `label` outlives the call; the rect and format are valid.
+        unsafe {
+            self.target.DrawText(
+                &label,
+                &self.preview,
+                &rect,
+                &brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                Default::default(),
+            );
+        }
+
+        // Destination, bottom-left, opposite the controls. §5.4's danger is app-specific —
+        // a wrong paste into a shell runs — so which application is about to receive this
+        // is part of the decision, not decoration.
+        //
+        // When the transcript did not fit, the count of what is hidden replaces it and is
+        // drawn in amber. Accept stays pressable on text the user cannot fully see, which
+        // is a real weakening of the guarantee in the case it exists for; the least it can
+        // do is not pretend the text ended where the box did.
+        let (note, colour) = match hidden {
+            0 => (format!("→ {app}"), rgba(245, 245, 247, 0.55)),
+            n => (format!("+{n} more characters not shown"), rgba(250, 190, 60, 0.95)),
+        };
+        let note_brush = self.brush(colour)?;
+        let note: Vec<u16> = note.encode_utf16().collect();
+        let controls_top = state.hit_targets().iter().map(|(_, r)| r.top).fold(0.0, f32::max);
+        let rect = D2D_RECT_F {
+            left: area.left,
+            top: controls_top,
+            right: area.right,
+            bottom: self.height_dip,
+        };
+        // SAFETY: as above.
+        unsafe {
+            self.target.DrawText(
+                &note,
+                &self.hint_left,
+                &rect,
+                &note_brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                Default::default(),
+            );
+        }
+
+        self.draw_controls(state)
     }
 
     /// The status dot, in the same place in every state so it reads as one indicator
@@ -831,3 +967,57 @@ const _: fn() = || {
     fn assert_interface<T: Interface>() {}
     assert_interface::<IWICBitmap>();
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_ordinary_dictation_is_never_truncated() {
+        // The longest real dictation recorded during testing was 201 characters. If a
+        // normal sentence truncates, the count under the box becomes noise the user learns
+        // to ignore — and then it will not be read on the one occasion it matters.
+        let ordinary = concat!(
+            "Let's say something fancy. Let's talk about the videos that I watched on ",
+            "YouTube about how loving solitude is important, but feeling lonely is a ",
+            "completely different thing. Well, let's see how it goes.",
+        );
+        assert_eq!(ordinary.chars().count(), 201, "this is the real 201-character dictation");
+        let (shown, hidden) = truncate_for_preview(ordinary);
+        assert_eq!(hidden, 0);
+        assert_eq!(shown, ordinary);
+    }
+
+    #[test]
+    fn a_long_transcript_reports_exactly_what_it_hides() {
+        // §5.4's guarantee is weakened whenever Accept is pressable on text the user cannot
+        // see. The count is the mitigation, so it has to be right rather than approximate.
+        let long: String = "a".repeat(PREVIEW_MAX_CHARS + 43);
+        let (shown, hidden) = truncate_for_preview(&long);
+        assert_eq!(hidden, 43);
+        assert_eq!(shown.chars().count(), PREVIEW_MAX_CHARS + 1, "shown text plus the ellipsis");
+        assert!(shown.ends_with('…'));
+    }
+
+    #[test]
+    fn truncation_counts_characters_not_bytes() {
+        // A byte-based cut can land inside a multi-byte character, and a byte-based count
+        // would report a number in units the user does not have. Emoji are four bytes each.
+        let text: String = "🙂".repeat(PREVIEW_MAX_CHARS + 10);
+        let (shown, hidden) = truncate_for_preview(&text);
+        assert_eq!(hidden, 10, "ten characters hidden, not forty bytes");
+        assert_eq!(shown.chars().filter(|c| *c == '🙂').count(), PREVIEW_MAX_CHARS);
+    }
+
+    #[test]
+    fn text_exactly_at_the_cap_is_shown_whole() {
+        // The boundary, because an off-by-one here appends an ellipsis to complete text and
+        // claims characters are hidden when none are.
+        let text: String = "b".repeat(PREVIEW_MAX_CHARS);
+        let (shown, hidden) = truncate_for_preview(&text);
+        assert_eq!(hidden, 0);
+        assert_eq!(shown, text);
+        assert!(!shown.ends_with('…'));
+    }
+}
+

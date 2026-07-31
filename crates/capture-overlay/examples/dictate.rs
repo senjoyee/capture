@@ -57,10 +57,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // later would leave the overlay correctly scaled and everything else silently wrong.
     capture_overlay::set_process_dpi_aware();
 
+    // Flags first, deployment name second. Splitting them matters: the deployment lookup
+    // below exits the process on an unrecognised name, so parsing `--preview` as one would
+    // kill the harness at startup and look exactly like the flag being broken.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let force_preview = args.iter().any(|a| a == "--preview");
+    let deployment = args.iter().find(|a| !a.starts_with("--")).cloned();
+
     // An optional deployment name, so the two audio deployments on the resource can be
     // compared without a rebuild. The name is resolved against the config table rather
     // than passed through, so an unknown one fails here instead of as a 404 per dictation.
-    let transcriber = match std::env::args().nth(1) {
+    let transcriber = match deployment {
         None => AzureTranscriber::from_env()?,
         Some(name) => {
             let Some(d) = capture_core::stt::azure_audio_deployment(&name) else {
@@ -84,6 +91,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("  transcriber Azure deployment `{}`", transcriber.name());
     println!("  hold        {binding}   (double-tap to lock, Esc while held to cancel)");
     println!("  overlay     bottom-centre of the focused monitor, while recording");
+    if force_preview {
+        println!("  preview     forced ON for every application (--preview)");
+    } else {
+        println!("  preview     terminals only ({}); --preview forces it", PREVIEW_BY_DEFAULT[0]);
+    }
     println!("  quit        Ctrl+C\n");
     println!("Click into the window you want text to land in, then hold the key and speak.");
 
@@ -286,6 +298,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     continue;
                 };
 
+                // §5.4: hold it for a decision instead of injecting. Deliberately *before*
+                // `inject`, which is the whole feature — in a terminal a wrong paste does
+                // not insert wrong text, it runs it, so the check has to happen while the
+                // text is still only a string.
+                //
+                // The timeline is abandoned rather than recorded. Everything after this
+                // point includes however long a human took to read and decide, and folding
+                // that into G1's percentiles would make the latency budget meaningless
+                // (§2). A previewed dictation is not a measurement of Capture's speed.
+                if wants_preview(&t, force_preview) {
+                    println!("⏸ preview — {} chars held for {}", text.chars().count(), t.exe);
+                    println!("  accept or discard in the overlay (not counted towards G1)");
+                    overlay.show(OverlayState::Preview {
+                        text: text.into(),
+                        app: t.exe.as_str().into(),
+                    });
+                    held = Some((text.to_owned(), t));
+                    continue;
+                }
+
                 // Clipboard rather than SendInput: synthesised typing corrupted a
                 // 92-character dictation into Notepad, dropping most characters and
                 // repeating one. §7.6 designates the clipboard as the fallback for hosts
@@ -371,6 +403,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Applications that get §5.4's preview by default.
+///
+/// **This list belongs in settings (Phase 6, §8.2's Apps tab), not in a harness.** It is
+/// here because there is no settings store yet and a hardcoded default is honest about
+/// that, where a new `capture-core` module for one list that Phase 6 deletes would not be.
+///
+/// §5.4 names `wt.exe`, `powershell.exe`, `cmd.exe` and ssh. That list is **not** what to
+/// match on, and checking rather than copying it is the point: these are compared against
+/// `TargetIdentity::exe`, which is the image name of the process that *owns the window*.
+/// For Windows Terminal that is `windowsterminal.exe` — `wt.exe` is a launcher stub that
+/// owns no window, so §5.4's spelling would have matched nothing, silently, forever.
+/// Verified by enumerating window-owning processes on this machine.
+///
+/// The classic-console entries below are **not** verified: modern Windows hosts those
+/// windows through `conhost.exe`/`openconsole.exe`, and which process ends up owning the
+/// HWND varies. They are included because a false positive here costs a confirmation step
+/// and a false negative costs the guarantee. The harness prints the exe on every dictation
+/// (`▶ recording — target: ...`), which is how any of these get confirmed.
+const PREVIEW_BY_DEFAULT: &[&str] = &[
+    "windowsterminal.exe", // verified: owns the window for Windows Terminal
+    "wt.exe",              // §5.4's spelling; kept in case a configuration does own a window
+    "powershell.exe",      // unverified
+    "pwsh.exe",            // unverified
+    "cmd.exe",             // unverified
+    "conhost.exe",         // unverified; the classic console host
+    "openconsole.exe",     // unverified; Windows Terminal's console host
+];
+
+/// Whether this dictation should be previewed before it is injected (§5.4).
+fn wants_preview(target: &TargetIdentity, forced: bool) -> bool {
+    forced || PREVIEW_BY_DEFAULT.contains(&target.exe.as_str())
+}
+
 /// How long to wait for focus to actually land on the window after asking for it.
 ///
 /// `SetForegroundWindow` returning true does not mean the change is complete, so the
@@ -400,6 +465,38 @@ fn on_overlay_event(
                 let _ = t;
             }
             overlay.hide();
+        }
+        OverlayEvent::Accept => {
+            let Some((text, target)) = held.take() else {
+                overlay.hide();
+                return;
+            };
+            // The ordinary path, with no focus restoration first. If the user wandered off
+            // while deciding, G2 must refuse — and the refusal escalates to `Blocked`,
+            // where restoring focus becomes an explicit second decision rather than
+            // something Accept quietly did on their behalf.
+            match inject(&text, &target, Method::Clipboard) {
+                Ok(Injection::Inserted { chars, method }) => {
+                    overlay.show(OverlayState::Inserted {
+                        app: target.exe.as_str().into(),
+                        chars,
+                        clipboard: method.touches_clipboard(),
+                    });
+                    println!("✓ accepted — {chars} chars into {}", target.exe);
+                }
+                Ok(Injection::Blocked { .. }) => {
+                    println!("✗ focus moved while previewing — {} is no longer active", target.exe);
+                    overlay.show(OverlayState::Blocked {
+                        intended: target.exe.as_str().into(),
+                        retried: false,
+                    });
+                    *held = Some((text, target));
+                }
+                Err(e) => {
+                    println!("✗ injection failed: {e}");
+                    overlay.hide();
+                }
+            }
         }
         OverlayEvent::PasteAnyway => {
             let Some((text, target)) = held.take() else {

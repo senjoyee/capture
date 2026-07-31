@@ -29,6 +29,11 @@ const INSERTED_DWELL_CLIPBOARD: Duration = Duration::from_millis(2600);
 /// width is per-state rather than one constant.
 pub(crate) const DEFAULT_WIDTH_DIP: f32 = 380.0;
 pub(crate) const DEFAULT_HEIGHT_DIP: f32 = 64.0;
+/// Preview shows a transcript over several lines, so it is the one state that is also
+/// taller. See `render`'s `PREVIEW_MAX_CHARS` for what happens when the text does not fit.
+pub(crate) const PREVIEW_WIDTH_DIP: f32 = 560.0;
+pub(crate) const PREVIEW_HEIGHT_DIP: f32 = 168.0;
+
 /// Wide enough for the message plus a paste-anyway button and a dismiss control.
 ///
 /// Sized against the *longest* case, not the example: the message names an executable, and
@@ -43,6 +48,7 @@ pub(crate) const BLOCKED_WIDTH_DIP: f32 = 560.0;
 const _: () = assert!(DEFAULT_WIDTH_DIP > 100.0 && DEFAULT_WIDTH_DIP < 800.0);
 const _: () = assert!(DEFAULT_HEIGHT_DIP > 20.0 && DEFAULT_HEIGHT_DIP < 200.0);
 const _: () = assert!(BLOCKED_WIDTH_DIP > DEFAULT_WIDTH_DIP && BLOCKED_WIDTH_DIP < 900.0);
+const _: () = assert!(PREVIEW_HEIGHT_DIP > DEFAULT_HEIGHT_DIP && PREVIEW_HEIGHT_DIP < 400.0);
 
 /// Whether the overlay is showing, and as what.
 ///
@@ -93,6 +99,37 @@ pub enum OverlayState {
         /// elapsed counter runs continuously across the transition instead of resetting to
         /// zero at the exact moment the user is watching it.
         since: Instant,
+    },
+
+    /// §8.1's Preview row (§5.4): the transcript, held for the user to accept or discard
+    /// **before** anything is injected.
+    ///
+    /// Off by default for speed — it deliberately breaks G1's latency promise by putting a
+    /// human decision in the middle — and on by default for terminals, where §5.4's
+    /// justification is specific: a wrong paste into a shell does not merely insert wrong
+    /// text, it *runs* it.
+    ///
+    /// ## Two limitations, stated because both weaken the reason this exists
+    ///
+    /// - **`edit` is not built.** §5.4 asks for accept/discard/edit. Editing needs the
+    ///   window to take keyboard input, which it has never done, and a caret and selection
+    ///   with it. Accept and discard are the two that make the safety property work at all.
+    /// - **Long transcripts are truncated for display** (see `render`), and Accept remains
+    ///   pressable on text the user can only partly see. That is a real weakening of the
+    ///   guarantee in exactly the case it was built for, so the truncation is shown with a
+    ///   count of what is hidden rather than a bare ellipsis — the user is told the text is
+    ///   longer than the box, not left to infer it.
+    ///
+    /// `Esc` does not discard, for the same reason it does not dismiss `Blocked`:
+    /// `Ptt::consumes_escape` is false once the key is released, so `Esc` belongs to the
+    /// application underneath. Backing out of a confirmation with `Esc` is a strong reflex,
+    /// and here it would go to the wrong place — which is why Discard is a visible control.
+    Preview {
+        /// The transcript, exactly as it would be injected.
+        text: Arc<str>,
+        /// Where it will go if accepted. Shown because the decision is partly about
+        /// destination, and G2 will re-check this identity when Accept runs.
+        app: Arc<str>,
     },
 
     /// §8.1's Blocked row: G2 refused the injection because focus moved.
@@ -174,6 +211,7 @@ impl OverlayState {
     pub fn size_dip(&self) -> (f32, f32) {
         match self {
             OverlayState::Blocked { .. } => (BLOCKED_WIDTH_DIP, DEFAULT_HEIGHT_DIP),
+            OverlayState::Preview { .. } => (PREVIEW_WIDTH_DIP, PREVIEW_HEIGHT_DIP),
             OverlayState::Hidden
             | OverlayState::Recording { .. }
             | OverlayState::Transcribing { .. }
@@ -198,9 +236,12 @@ impl OverlayState {
             OverlayState::Hidden
             | OverlayState::Recording { .. }
             | OverlayState::Transcribing { .. }
-            // Holding a dictation the user has not decided about. Timing out would discard
-            // text they were told was being kept.
-            | OverlayState::Blocked { .. } => None,
+            // Both hold a dictation the user has not decided about. Timing out would
+            // discard text on a clock — and for `Preview`, would also mean a dictation
+            // could be injected or dropped by inaction, which is the opposite of the
+            // point.
+            | OverlayState::Blocked { .. }
+            | OverlayState::Preview { .. } => None,
         }
     }
 
@@ -219,9 +260,9 @@ impl OverlayState {
             | OverlayState::Recording { .. }
             | OverlayState::Transcribing { .. }
             | OverlayState::Inserted { .. } => true,
-            // The state this method was written for. Every other row reports; this one
-            // asks, and a click-through window cannot be answered.
-            OverlayState::Blocked { .. } => false,
+            // The states this method was written for. Every other row reports; these two
+            // ask, and a click-through window cannot be answered.
+            OverlayState::Blocked { .. } | OverlayState::Preview { .. } => false,
         }
     }
 }
@@ -255,15 +296,26 @@ impl Rect {
 /// What a click on the overlay landed on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hit {
+    /// `Preview`: inject the transcript. Runs the ordinary `inject` path, so G2 still
+    /// re-verifies and a focus change during deliberation escalates to `Blocked`.
+    Accept,
+    /// `Blocked`: restore focus to the intended window, then inject.
     PasteAnyway,
+    /// Drop the held text and hide. Shared by both states, because "discard this preview"
+    /// and "dismiss this blocked dictation" are the same action on the same slot.
     Dismiss,
 }
 
-/// Height of the controls on the `Blocked` row, and their inset from the pill's edge.
+/// Height of the controls, and their inset from the pill's edge.
 const BUTTON_HEIGHT_DIP: f32 = 30.0;
 const BUTTON_MARGIN_DIP: f32 = 12.0;
 const PASTE_WIDTH_DIP: f32 = 108.0;
 const DISMISS_WIDTH_DIP: f32 = 34.0;
+/// `Preview`'s two controls are both labelled words rather than a word and a glyph, because
+/// the choice they present is symmetrical: neither accepting nor discarding is the obvious
+/// default, and a bare `✕` next to `Accept` would imply one.
+const PREVIEW_BUTTON_WIDTH_DIP: f32 = 96.0;
+const PREVIEW_BUTTON_GAP_DIP: f32 = 8.0;
 
 impl OverlayState {
     /// The clickable regions of this state, in DIPs.
@@ -299,10 +351,62 @@ impl OverlayState {
                     }),
                 ]
             }
+            // Preview's controls sit on a bottom row rather than centred, because the pill
+            // is tall and the transcript occupies the space above them.
+            OverlayState::Preview { .. } => {
+                let (w, h) = self.size_dip();
+                let bottom = h - BUTTON_MARGIN_DIP - 4.0;
+                let top = bottom - BUTTON_HEIGHT_DIP;
+
+                let accept_right = w - BUTTON_MARGIN_DIP - 4.0;
+                let accept_left = accept_right - PREVIEW_BUTTON_WIDTH_DIP;
+                let discard_right = accept_left - PREVIEW_BUTTON_GAP_DIP;
+                let discard_left = discard_right - PREVIEW_BUTTON_WIDTH_DIP;
+
+                vec![
+                    (Hit::Accept, Rect {
+                        left: accept_left,
+                        top,
+                        right: accept_right,
+                        bottom,
+                    }),
+                    (Hit::Dismiss, Rect {
+                        left: discard_left,
+                        top,
+                        right: discard_right,
+                        bottom,
+                    }),
+                ]
+            }
             OverlayState::Hidden
             | OverlayState::Recording { .. }
             | OverlayState::Transcribing { .. }
             | OverlayState::Inserted { .. } => Vec::new(),
+        }
+    }
+
+    /// The area the transcript is drawn into, for [`OverlayState::Preview`].
+    ///
+    /// Defined here beside the controls so the text box and the buttons cannot overlap by
+    /// drifting apart — the same reason the hit geometry lives in this module.
+    #[must_use]
+    pub fn text_area(&self) -> Option<Rect> {
+        match self {
+            OverlayState::Preview { .. } => {
+                let (w, h) = self.size_dip();
+                let controls_top = self
+                    .hit_targets()
+                    .iter()
+                    .map(|(_, r)| r.top)
+                    .fold(h, f32::min);
+                Some(Rect {
+                    left: 24.0,
+                    top: 18.0,
+                    right: w - 24.0,
+                    bottom: controls_top - 10.0,
+                })
+            }
+            _ => None,
         }
     }
 
@@ -422,6 +526,70 @@ mod tests {
         OverlayState::Blocked { intended: "slack.exe".into(), retried }
     }
 
+    fn preview() -> OverlayState {
+        OverlayState::Preview {
+            text: "git push --force origin main".into(),
+            app: "windowsterminal.exe".into(),
+        }
+    }
+
+    #[test]
+    fn preview_holds_until_the_user_decides() {
+        // The whole point (§5.4). A dwell here would mean a dictation could be injected or
+        // dropped by inaction, in the one situation where the user was asked to choose.
+        assert_eq!(preview().dwell(), None);
+        assert!(!preview().click_through());
+        assert!(preview().is_visible());
+        assert!(!preview().animates());
+    }
+
+    #[test]
+    fn preview_offers_accept_and_discard_and_nothing_else() {
+        // Not `PasteAnyway`: that restores focus, which would be wrong here. If focus has
+        // moved during deliberation, Accept must fail G2 and escalate to `Blocked`.
+        let hits: Vec<Hit> = preview().hit_targets().into_iter().map(|(h, _)| h).collect();
+        assert_eq!(hits, vec![Hit::Accept, Hit::Dismiss]);
+    }
+
+    #[test]
+    fn previews_text_area_does_not_collide_with_its_buttons() {
+        // The transcript is the content of this row; a text box overlapping the controls
+        // would put words under a button and make the button hard to read.
+        let state = preview();
+        let (w, h) = state.size_dip();
+        let area = state.text_area().expect("preview has a text area");
+        assert!(area.left >= 0.0 && area.right <= w);
+        assert!(area.top >= 0.0 && area.bottom <= h);
+        assert!(area.left < area.right && area.top < area.bottom);
+        for (hit, r) in state.hit_targets() {
+            assert!(area.bottom <= r.top, "the text area overlaps {hit:?}");
+        }
+    }
+
+    #[test]
+    fn only_preview_has_a_text_area() {
+        for state in [
+            OverlayState::Hidden,
+            OverlayState::Recording { since: Instant::now(), locked: false },
+            OverlayState::Transcribing { since: Instant::now() },
+            inserted(false),
+            blocked(false),
+        ] {
+            assert!(state.text_area().is_none(), "{state:?} should not have a text area");
+        }
+    }
+
+    #[test]
+    fn preview_is_the_only_state_that_is_taller() {
+        // Every other row is one line. Preview carries a transcript, so it is the state
+        // that made height per-state rather than constant.
+        let (_, preview_h) = preview().size_dip();
+        let (_, default_h) = inserted(false).size_dip();
+        let (_, blocked_h) = blocked(false).size_dip();
+        assert!(preview_h > default_h);
+        assert_eq!(blocked_h, default_h, "Blocked widened but did not grow taller");
+    }
+
     #[test]
     fn blocked_takes_clicks_and_every_other_state_does_not() {
         // The reason `click_through` was made a per-state method in the first place, back
@@ -441,6 +609,7 @@ mod tests {
             inserted(true),
             blocked(false),
             blocked(true),
+            preview(),
         ] {
             assert_eq!(
                 state.click_through(),

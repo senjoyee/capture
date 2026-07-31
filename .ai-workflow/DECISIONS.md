@@ -1235,3 +1235,68 @@ evidence about which outcome occurs here.
 Applies To:
 - `crates/capture-overlay` (verification only, no code change)
 - `capture-core::target::TargetIdentity::request_focus` (still untested against a real refusal)
+
+---
+
+### 2026-07-30 - Preview, accept and discard only; §5.4's app list was wrong and is now verified
+
+Decision: §8.1's `Preview` row is built with **accept and discard**. `edit` is not built.
+Accept runs the ordinary `inject`, so a focus change during deliberation escalates to `Blocked`
+rather than being silently worked around.
+
+**§5.4's application list does not match what the code compares against, and copying it would
+have produced a default that never fired.** The list is tested against `TargetIdentity::exe`,
+which is the image name of the process that *owns the window*. §5.4 names `wt.exe` — but `wt.exe`
+is a launcher stub that owns no window; enumerating window-owning processes on this machine shows
+Windows Terminal's window belongs to `windowsterminal.exe`. A preview default that silently never
+triggers is worse than no default at all, because the feature would appear to exist. The classic
+console entries (`powershell.exe`, `cmd.exe`, `conhost.exe`, `openconsole.exe`) are included but
+marked unverified: modern Windows hosts those windows through a console host process and which
+one owns the HWND varies. A false positive costs a confirmation step; a false negative costs the
+guarantee, so the list errs wide. The harness prints the exe on every dictation, which is the
+mechanism for confirming any of them.
+
+This is a specific instance of the charter's "verify before you write", and worth recording
+because the failure would have been invisible: everything compiles, tests pass, and the feature
+simply never happens.
+
+**Accept does not restore focus, and that asymmetry with paste-anyway is deliberate.** Both end
+in the same `inject`, but `Blocked`'s paste-anyway calls `request_focus` first and `Preview`'s
+accept does not. Accept means "yes, send this where I said" — if the user has since moved to
+another window, G2 should refuse, and the refusal escalates to `Blocked` where restoring focus is
+an explicit second decision. Folding the focus restore into Accept would make one click do two
+things, the second of which the user never asked for.
+
+**Previewed dictations are excluded from the latency percentiles.** Everything after the preview
+appears includes however long a human took to read and decide. Recording that in `Latencies`
+would put human deliberation inside G1's distribution and make §2's budget meaningless — the
+numbers would drift upward for a reason that has nothing to do with Capture's speed. The harness
+abandons the timeline and says so on the console.
+
+Two limitations, both stated in the variant's own doc comment because both weaken the reason the
+feature exists:
+
+- **`edit` is absent.** It needs the overlay to accept keyboard input, which it has never done,
+  and a caret and selection with it. Accept and discard are what make the safety property work at
+  all; edit is a convenience on top of it.
+- **Long transcripts are truncated for display, and Accept stays pressable on text the user
+  cannot fully see.** That is a real weakening in precisely the case §5.4 exists for. The
+  mitigation is that truncation is never silent: the note under the box switches from the
+  destination to "+N more characters not shown", in amber. The cap is 260 characters, chosen
+  against the box rather than guessed, and the longest real dictation recorded during testing
+  (201 characters) is pinned in a test so ordinary sentences never truncate — a count that fires
+  on normal use is a count that stops being read.
+
+The cap is applied in `truncate_for_preview` rather than left to DirectWrite. With wrapping
+enabled, trimming applies to the last line and overflow is simply clipped; neither yields a count
+of what was hidden, and a silent cut is the one thing this row cannot afford.
+
+Also fixed while wiring this up: the harness read `args().nth(1)` as a deployment name and exits
+the process on an unrecognised one, so `--preview` would have killed it at startup and looked
+exactly like a broken flag. Flags are now stripped before the deployment is resolved.
+
+Applies To:
+- `capture-overlay::state::OverlayState::Preview`, `Hit::Accept`, `text_area`
+- `capture-overlay::OverlayEvent::Accept`; `render::truncate_for_preview`, `draw_controls`
+- `PRODUCT.md` §5.4, §8.1; §2's latency budget (previewed dictations excluded)
+- `PREVIEW_BY_DEFAULT` in the harness — belongs in Phase 6's settings (§8.2's Apps tab)
