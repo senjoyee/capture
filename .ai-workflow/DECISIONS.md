@@ -1203,3 +1203,35 @@ Applies To:
 - `capture-overlay::state` (`Blocked`, `size_dip`, `Rect`, `Hit`, `hit_targets`, `hit_test`)
 - `capture-overlay::OverlayEvent`; `Overlay::spawn` signature
 - `CLAUDE.md` invariant 4 (unchanged, and this entry is why), `PRODUCT.md` §7.6, §8.1
+
+---
+
+### 2026-07-30 - Blocked verified as far as the button; paste-anyway itself still unexercised
+
+Decision: none. A verification record, written now because what was confirmed and what was not
+are easy to conflate, and the gap is the interesting half.
+
+Reproduced deliberately, using double-tap lock to widen the window in which focus can change
+(a plain hold-and-release leaves roughly 600 ms, which is not a reliable manual repro — worth
+remembering the next time this state needs testing). Confirmed:
+
+- `Blocked` appears when G2 refuses an injection, and the message renders in full rather than
+  being truncated. The width and copy changes made after review were the right size.
+- **Clicks pass through the pill everywhere except its controls.** This is the `WM_NCHITTEST`
+  work, and it is the part that could not be unit-tested — `hit_test` is exercised at two DPIs
+  in `state.rs`, but whether Windows honours a per-pixel `HTTRANSPARENT` on a layered,
+  `WS_EX_NOACTIVATE`, topmost window is not something a test can answer. It does. The persistent
+  pill therefore does not cost the user a strip of their screen, which was the objection that
+  motivated the handler.
+
+**Not confirmed: the paste-anyway path itself.** The button was never pressed, so
+`request_focus`, the `verify` poll, the second `inject`, and the `retried` copy are all still
+unexercised outside the type checker. That leaves the one empirical unknown in the design exactly
+where it was: whether Windows grants this process the foreground change when the click on a
+`WS_EX_NOACTIVATE` window is the last input event. The design is safe either way — a denial ends
+in `verify` refusing again — but "safe under both outcomes" is a property of the design, not
+evidence about which outcome occurs here.
+
+Applies To:
+- `crates/capture-overlay` (verification only, no code change)
+- `capture-core::target::TargetIdentity::request_focus` (still untested against a real refusal)
