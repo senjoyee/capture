@@ -38,7 +38,8 @@ use std::time::Instant;
 
 use capture_overlay::{Overlay, OverlayState};
 
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 /// A transcript long enough to trip `render`'s `PREVIEW_MAX_CHARS`, so the amber overflow
@@ -188,14 +189,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Print the DPI of the monitor the foreground window is on.
+/// Print the DPI of the monitor the foreground window is on, and the foreground window's
+/// own reported DPI, which are **not** the same question.
 ///
-/// This is what `position` uses to choose the pill's display, so it is the number to
-/// compare against where the pill actually appeared. A mismatch between this and the screen
-/// is the mixed-DPI half of §9.6 failing.
+/// This started as `GetDpiForWindow(GetForegroundWindow())` alone, and that was wrong in a
+/// way that quietly invalidated the first mixed-DPI attempt: it reported 96 on both
+/// monitors while their scalings genuinely differed, and the walk read as a product bug.
+///
+/// `GetDpiForWindow` returns the DPI a window is being *rendered* at, which depends on that
+/// window's own awareness level. A terminal that is only system-DPI-aware reports the
+/// system DPI everywhere, whatever the monitor is set to. The overlay calls the same
+/// function on **its own** window, which is per-monitor-v2 aware, so it sees the real
+/// value — a number this example could not observe by asking the terminal.
+///
+/// `GetDpiForMonitor` asks the display itself and is awareness-independent, so it is the
+/// ground truth here. Both are printed: monitor DPI is what the overlay should be scaling
+/// to, and the gap between the two is the artifact that caused the confusion, worth seeing
+/// rather than hiding.
 fn report_dpi() {
-    // SAFETY: a null foreground window is accepted by GetDpiForWindow, which then returns
-    // 0 — clamped below, because 0 would make every conversion nonsense.
-    let dpi = unsafe { GetDpiForWindow(GetForegroundWindow()) }.max(96);
-    println!("  foreground window dpi: {dpi} ({}%)", dpi * 100 / 96);
+    // SAFETY: no arguments; returns null when nothing is focused, which both calls below
+    // accept.
+    let hwnd = unsafe { GetForegroundWindow() };
+    // SAFETY: a null window is accepted and returns 0, clamped here because 0 would make
+    // every conversion nonsense.
+    let window_dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    // SAFETY: MONITOR_DEFAULTTONEAREST guarantees a valid monitor handle even for a null
+    // window.
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+
+    let (mut x, mut y) = (0u32, 0u32);
+    // SAFETY: `monitor` is valid; both out-parameters are live locals.
+    let monitor_dpi = match unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y) }
+    {
+        Ok(()) => x.max(96),
+        Err(_) => window_dpi,
+    };
+
+    println!(
+        "  monitor dpi: {monitor_dpi} ({}%)   [foreground window reports {window_dpi} — \
+         differs when that window is not per-monitor aware]",
+        monitor_dpi * 100 / 96,
+    );
 }
