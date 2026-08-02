@@ -42,6 +42,13 @@ pub(crate) const PREVIEW_HEIGHT_DIP: f32 = 168.0;
 /// end of the sentence, which is where the meaning is.
 pub(crate) const BLOCKED_WIDTH_DIP: f32 = 560.0;
 
+/// `Failed` carries an error message, which is the least predictable string the overlay
+/// ever shows — it comes from a transport, a provider, or Windows, and none of them were
+/// written with a 560 DIP pill in mind. It gets the same width as `Blocked` and relies on
+/// the same ellipsis trimming; the *reason* is one line and the recovery is the button, so
+/// a trimmed message costs detail rather than meaning.
+pub(crate) const FAILED_WIDTH_DIP: f32 = BLOCKED_WIDTH_DIP;
+
 // Guards against a units mix-up: these are DIPs, so they must be plausible as logical
 // sizes rather than as pixels on any particular display. Checked at compile time, in every
 // build, not just under `cargo test`.
@@ -174,6 +181,49 @@ pub enum OverlayState {
         /// which satisfied the letter of nothing.
         clipboard: bool,
     },
+
+    /// §8.1's Failed row: "Error, plus retry. Never a dead end (G3)."
+    ///
+    /// ## What the retry actually promises, and what it does not
+    ///
+    /// G3 is a durability guarantee: a failed dictation is retryable *including after a
+    /// restart*, without the user speaking again. That needs Phase 5's spool, which does
+    /// not exist. What exists is weaker and is stated here rather than implied: the
+    /// captured audio is still in memory in the running process, so a transcription that
+    /// failed can be run again **within the session**. Quit, crash, or start a new
+    /// dictation and it is gone.
+    ///
+    /// That is worth building now anyway. Before this variant, every failure path hid the
+    /// overlay and the audio was discarded on the spot — so the case G3 exists to prevent
+    /// was not merely undurable, it was unrecoverable even with the bytes still in hand.
+    /// Phase 5 replaces the memory with a spool and the same button starts surviving
+    /// restarts; nothing on screen changes.
+    ///
+    /// ## Why `retryable` is a field and not an assumption
+    ///
+    /// Not every failure has something to run again. A transcription error does — the
+    /// audio is held. An injection error does not, under this variant: re-running an
+    /// injection is a different operation on different state, and one button that means
+    /// two things would eventually run the wrong one. Those failures are still *shown*
+    /// here, with the reason, because hiding the overlay told the user nothing at all;
+    /// they simply do not offer a button.
+    ///
+    /// Like `Blocked`, this never dismisses itself. It is the only thing standing between
+    /// the user and a dictation they would otherwise have to speak again.
+    Failed {
+        /// One line saying what went wrong, in the user's terms where possible.
+        ///
+        /// Trimmed with an ellipsis when it will not fit (see `render`), which is why the
+        /// caller should put the *kind* of failure first and the provider's detail second
+        /// — the trimming eats the end.
+        reason: Arc<str>,
+        /// Whether the caller is holding what a retry would need.
+        ///
+        /// The button appears only when this is true. A Retry that cannot retry is worse
+        /// than no button: it teaches the user that the recovery path does not work, in
+        /// the one state whose entire purpose is that there is a recovery path.
+        retryable: bool,
+    },
 }
 
 impl OverlayState {
@@ -211,6 +261,7 @@ impl OverlayState {
     pub fn size_dip(&self) -> (f32, f32) {
         match self {
             OverlayState::Blocked { .. } => (BLOCKED_WIDTH_DIP, DEFAULT_HEIGHT_DIP),
+            OverlayState::Failed { .. } => (FAILED_WIDTH_DIP, DEFAULT_HEIGHT_DIP),
             OverlayState::Preview { .. } => (PREVIEW_WIDTH_DIP, PREVIEW_HEIGHT_DIP),
             OverlayState::Hidden
             | OverlayState::Recording { .. }
@@ -241,7 +292,11 @@ impl OverlayState {
             // could be injected or dropped by inaction, which is the opposite of the
             // point.
             | OverlayState::Blocked { .. }
-            | OverlayState::Preview { .. } => None,
+            | OverlayState::Preview { .. }
+            // And `Failed` is holding the only remaining copy of a dictation. A dwell here
+            // would throw away audio the user was just offered the chance to retry —
+            // §8.1's "never a dead end" turned into a dead end on a timer.
+            | OverlayState::Failed { .. } => None,
         }
     }
 
@@ -260,9 +315,16 @@ impl OverlayState {
             | OverlayState::Recording { .. }
             | OverlayState::Transcribing { .. }
             | OverlayState::Inserted { .. } => true,
-            // The states this method was written for. Every other row reports; these two
-            // ask, and a click-through window cannot be answered.
-            OverlayState::Blocked { .. } | OverlayState::Preview { .. } => false,
+            // The states this method was written for. Every other row reports; these ask,
+            // and a click-through window cannot be answered.
+            //
+            // `Failed` is here even when it is not retryable, because it still carries a
+            // dismiss control — and it has to. `Esc` is unavailable once the key is
+            // released (`Ptt::consumes_escape` is false), so a click is the only way to
+            // clear a pill that never dismisses itself.
+            OverlayState::Blocked { .. }
+            | OverlayState::Preview { .. }
+            | OverlayState::Failed { .. } => false,
         }
     }
 }
@@ -301,6 +363,12 @@ pub enum Hit {
     Accept,
     /// `Blocked`: restore focus to the intended window, then inject.
     PasteAnyway,
+    /// `Failed`: run the failed operation again with what the caller is still holding.
+    ///
+    /// Only ever produced by a state with `retryable: true`, and that flag is only set by
+    /// a caller that has the input in hand. The overlay does not know what the operation
+    /// *is* — see [`OverlayState::Failed`] for why that is one operation and not two.
+    Retry,
     /// Drop the held text and hide. Shared by both states, because "discard this preview"
     /// and "dismiss this blocked dictation" are the same action on the same slot.
     Dismiss,
@@ -310,6 +378,10 @@ pub enum Hit {
 const BUTTON_HEIGHT_DIP: f32 = 30.0;
 const BUTTON_MARGIN_DIP: f32 = 12.0;
 const PASTE_WIDTH_DIP: f32 = 108.0;
+/// Narrower than `Paste anyway` because the label is one short word, and deliberately not
+/// a glyph: a circular-arrow icon beside a `✕` reads as a pair of decorations, and this is
+/// the one control in the product that stands between the user and speaking again.
+const RETRY_WIDTH_DIP: f32 = 76.0;
 const DISMISS_WIDTH_DIP: f32 = 34.0;
 /// `Preview`'s two controls are both labelled words rather than a word and a glyph, because
 /// the choice they present is symmetrical: neither accepting nor discarding is the obvious
@@ -318,6 +390,33 @@ const PREVIEW_BUTTON_WIDTH_DIP: f32 = 96.0;
 const PREVIEW_BUTTON_GAP_DIP: f32 = 8.0;
 
 impl OverlayState {
+    /// Lay controls out along the pill's vertical centre, packed against the right edge.
+    ///
+    /// Takes them left-to-right as they will read on screen and returns them the same way,
+    /// so the order in the call is the order on the pill. Shared by `Blocked` and `Failed`
+    /// rather than written twice: these two rows are the same shape — a sentence, then
+    /// controls — and the second copy of this arithmetic is where the drawn button and the
+    /// clickable button would start to drift.
+    fn centred_row(&self, controls: &[(Hit, f32)]) -> Vec<(Hit, Rect)> {
+        let (w, h) = self.size_dip();
+        let top = (h - BUTTON_HEIGHT_DIP) / 2.0;
+        let bottom = top + BUTTON_HEIGHT_DIP;
+
+        // Placed from the right edge inwards, then reversed, because the rightmost
+        // control's position is the one that is fixed. Laying out from the left would make
+        // every button's position depend on the total width and shift them all whenever a
+        // control appeared or vanished — which for `Failed` it does.
+        let mut right = w - BUTTON_MARGIN_DIP;
+        let mut out = Vec::with_capacity(controls.len());
+        for (hit, width) in controls.iter().rev() {
+            let left = right - width;
+            out.push((*hit, Rect { left, top, right, bottom }));
+            right = left - BUTTON_MARGIN_DIP / 2.0;
+        }
+        out.reverse();
+        out
+    }
+
     /// The clickable regions of this state, in DIPs.
     ///
     /// Empty for every click-through state, which is the invariant that keeps the two
@@ -327,29 +426,15 @@ impl OverlayState {
     pub fn hit_targets(&self) -> Vec<(Hit, Rect)> {
         match self {
             OverlayState::Blocked { .. } => {
-                let (w, h) = self.size_dip();
-                let top = (h - BUTTON_HEIGHT_DIP) / 2.0;
-                let bottom = top + BUTTON_HEIGHT_DIP;
-
-                let dismiss_right = w - BUTTON_MARGIN_DIP;
-                let dismiss_left = dismiss_right - DISMISS_WIDTH_DIP;
-                let paste_right = dismiss_left - BUTTON_MARGIN_DIP / 2.0;
-                let paste_left = paste_right - PASTE_WIDTH_DIP;
-
-                vec![
-                    (Hit::PasteAnyway, Rect {
-                        left: paste_left,
-                        top,
-                        right: paste_right,
-                        bottom,
-                    }),
-                    (Hit::Dismiss, Rect {
-                        left: dismiss_left,
-                        top,
-                        right: dismiss_right,
-                        bottom,
-                    }),
-                ]
+                self.centred_row(&[(Hit::PasteAnyway, PASTE_WIDTH_DIP), (Hit::Dismiss, DISMISS_WIDTH_DIP)])
+            }
+            // The one state whose controls depend on its own contents: a failure with
+            // nothing to run again offers only the way out. See [`OverlayState::Failed`].
+            OverlayState::Failed { retryable: true, .. } => {
+                self.centred_row(&[(Hit::Retry, RETRY_WIDTH_DIP), (Hit::Dismiss, DISMISS_WIDTH_DIP)])
+            }
+            OverlayState::Failed { retryable: false, .. } => {
+                self.centred_row(&[(Hit::Dismiss, DISMISS_WIDTH_DIP)])
             }
             // Preview's controls sit on a bottom row rather than centred, because the pill
             // is tall and the transcript occupies the space above them.
@@ -383,6 +468,18 @@ impl OverlayState {
             | OverlayState::Transcribing { .. }
             | OverlayState::Inserted { .. } => Vec::new(),
         }
+    }
+
+    /// Whether this state's dismiss control clears a held dictation rather than just the
+    /// pill, which is what decides the label on it.
+    ///
+    /// `Preview` and `Failed` both hold something the user would have to speak again;
+    /// `Blocked` does too. The distinction the *label* needs is narrower: "Discard" belongs
+    /// next to a second worded button offering the opposite choice, and a bare `✕` belongs
+    /// where the dismiss is the only worded thing in reach. See `render`'s `draw_controls`.
+    #[must_use]
+    pub fn dismiss_is_a_choice(&self) -> bool {
+        matches!(self, OverlayState::Preview { .. })
     }
 
     /// The area the transcript is drawn into, for [`OverlayState::Preview`].
@@ -526,6 +623,15 @@ mod tests {
         OverlayState::Blocked { intended: "slack.exe".into(), retried }
     }
 
+    /// A realistic reason string, not a short one. See
+    /// `the_failure_message_column_fits_a_real_provider_error`.
+    fn failed(retryable: bool) -> OverlayState {
+        OverlayState::Failed {
+            reason: "transcription failed — the request timed out".into(),
+            retryable,
+        }
+    }
+
     fn preview() -> OverlayState {
         OverlayState::Preview {
             text: "git push --force origin main".into(),
@@ -574,6 +680,11 @@ mod tests {
             OverlayState::Transcribing { since: Instant::now() },
             inserted(false),
             blocked(false),
+            // Deliberately: an error message is closer to a transcript than to a label, so
+            // giving `Failed` a text area is the natural mistake. It would also relabel its
+            // dismiss button "Discard" — see `render`'s `draw_controls`.
+            failed(true),
+            failed(false),
         ] {
             assert!(state.text_area().is_none(), "{state:?} should not have a text area");
         }
@@ -610,6 +721,8 @@ mod tests {
             blocked(false),
             blocked(true),
             preview(),
+            failed(true),
+            failed(false),
         ] {
             assert_eq!(
                 state.click_through(),
@@ -710,6 +823,133 @@ mod tests {
         let state = OverlayState::Recording { since: Instant::now(), locked: false };
         for (x, y) in [(0, 0), (100, 30), (379, 63)] {
             assert_eq!(state.hit_test(x, y, 96), None);
+        }
+    }
+
+    #[test]
+    fn a_retryable_failure_offers_the_retry_and_a_way_out() {
+        // §8.1: "Error, plus retry. Never a dead end (G3)." The retry is the row's reason
+        // to exist, and the dismiss is what keeps a state that never times out from
+        // becoming a permanent strip across the bottom of the screen.
+        let hits: Vec<Hit> = failed(true).hit_targets().into_iter().map(|(h, _)| h).collect();
+        assert_eq!(hits, vec![Hit::Retry, Hit::Dismiss]);
+    }
+
+    #[test]
+    fn an_unretryable_failure_offers_no_button_that_cannot_work() {
+        // A Retry that cannot retry teaches the user the recovery path is broken, in the
+        // one state whose entire purpose is that a recovery path exists.
+        let hits: Vec<Hit> = failed(false).hit_targets().into_iter().map(|(h, _)| h).collect();
+        assert_eq!(hits, vec![Hit::Dismiss]);
+    }
+
+    #[test]
+    fn the_dismiss_stays_put_when_the_retry_disappears() {
+        // The two `Failed` shapes differ by one control, and the user sees both — a retry
+        // that fails again can land on the unretryable form. If the dismiss shifted, the
+        // click aimed at it would land on nothing, or worse, on Retry.
+        let with = failed(true).hit_targets();
+        let without = failed(false).hit_targets();
+        assert_eq!(with.last().unwrap().1, without.last().unwrap().1);
+    }
+
+    #[test]
+    fn failure_never_dismisses_itself() {
+        // It is holding the only remaining copy of a dictation. Hiding on a timer would
+        // discard audio the user was just offered the chance to re-submit.
+        assert_eq!(failed(true).dwell(), None);
+        assert_eq!(failed(false).dwell(), None);
+        assert!(failed(true).is_visible());
+        assert!(!failed(true).animates());
+    }
+
+    #[test]
+    fn failure_dismisses_rather_than_discards() {
+        // The label test. `Preview` asks the user to choose between two actions, so its
+        // dismiss is worded; `Failed` reports something that already went wrong, and
+        // "Discard" on it would name a decision nobody made.
+        assert!(preview().dismiss_is_a_choice());
+        assert!(!failed(true).dismiss_is_a_choice());
+        assert!(!failed(false).dismiss_is_a_choice());
+        assert!(!blocked(false).dismiss_is_a_choice());
+    }
+
+    #[test]
+    fn the_failure_message_column_fits_a_real_provider_error() {
+        // Third time a text column is being pinned by arithmetic rather than by eye, and
+        // this is the worst of the three: the string comes from a transport or a provider
+        // and was not written for a 560 DIP pill. The column must hold the part that
+        // carries the meaning — the kind of failure and a short cause — with the two
+        // controls placed. ~44 characters at a shade over 7 DIP each.
+        //
+        // The retryable form is the tighter of the two, because it is the one with a
+        // second button in the row.
+        let state = failed(true);
+        let (w, _) = state.size_dip();
+        let controls_left = state.hit_targets().iter().map(|(_, r)| r.left).fold(w, f32::min);
+        // Mirrors `render`'s TEXT_LEFT_DIP, duplicated for the same reason the `Blocked`
+        // test duplicates it: this asserts the two modules agree, and importing the value
+        // would assume it.
+        let text_left = 46.0;
+        let column = controls_left - text_left;
+        assert!(
+            column >= 44.0 * 7.2,
+            "failure message column is {column:.0} DIP, too narrow for a real error string"
+        );
+    }
+
+    #[test]
+    fn failures_controls_sit_inside_the_pill_and_do_not_overlap() {
+        // Same guard as `Blocked`'s, run over both shapes: a control drawn outside the
+        // bitmap is invisible and still clickable.
+        for state in [failed(true), failed(false)] {
+            let (w, h) = state.size_dip();
+            let targets = state.hit_targets();
+            for (hit, r) in &targets {
+                assert!(r.left >= 0.0 && r.right <= w, "{hit:?} escapes the pill horizontally");
+                assert!(r.top >= 0.0 && r.bottom <= h, "{hit:?} escapes the pill vertically");
+                assert!(r.left < r.right && r.top < r.bottom, "{hit:?} is inside out");
+            }
+            for pair in targets.windows(2) {
+                assert!(pair[0].1.right <= pair[1].1.left, "controls overlap in {state:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn clicks_on_a_failures_retry_land_on_it_at_both_scalings() {
+        // The DIP-to-pixel conversion, which is what silently breaks on a secondary
+        // monitor. Retry is the button that must work: the alternative to it working is
+        // the user speaking the whole dictation again.
+        let state = failed(true);
+        let retry = state.hit_targets()[0].1;
+        let cx = ((retry.left + retry.right) / 2.0) as i32;
+        let cy = ((retry.top + retry.bottom) / 2.0) as i32;
+        assert_eq!(state.hit_test(cx, cy, 96), Some(Hit::Retry));
+        assert_eq!(
+            state.hit_test((cx as f32 * 1.5) as i32, (cy as f32 * 1.5) as i32, 144),
+            Some(Hit::Retry)
+        );
+    }
+
+    #[test]
+    fn a_click_where_the_retry_would_be_does_not_dismiss_an_unretryable_failure() {
+        // The two shapes overlap in screen space, and the wrong answer here would throw
+        // away a dictation because the user clicked at a remembered position.
+        let retry = failed(true).hit_targets()[0].1;
+        let cx = ((retry.left + retry.right) / 2.0) as i32;
+        let cy = ((retry.top + retry.bottom) / 2.0) as i32;
+        assert_eq!(failed(false).hit_test(cx, cy, 96), None);
+    }
+
+    #[test]
+    fn a_dictation_that_fails_still_has_something_on_screen() {
+        // The companion to `the_whole_dictation_is_covered_by_a_visible_state`, for the
+        // path that does not succeed. Before this state every failure hid the overlay, so
+        // the pill vanished and the user was left to work out from an empty screen whether
+        // anything had happened.
+        for stage in [failed(true), failed(false)] {
+            assert!(stage.is_visible(), "{stage:?} leaves the user with a blank screen");
         }
     }
 

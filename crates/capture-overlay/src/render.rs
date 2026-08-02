@@ -351,7 +351,8 @@ impl Renderer {
             | OverlayState::Transcribing { .. }
             | OverlayState::Inserted { .. }
             | OverlayState::Blocked { .. }
-            | OverlayState::Preview { .. } => {}
+            | OverlayState::Preview { .. }
+            | OverlayState::Failed { .. } => {}
         }
 
         // SAFETY: the target is valid and BeginDraw is balanced by EndDraw below.
@@ -373,6 +374,7 @@ impl Renderer {
                 self.draw_blocked(state, intended, *retried)?
             }
             OverlayState::Preview { text, app } => self.draw_preview(state, text, app)?,
+            OverlayState::Failed { reason, .. } => self.draw_failed(state, reason)?,
         }
 
         // Only Recording has a live microphone behind it. Drawing the meter anywhere else
@@ -563,13 +565,11 @@ impl Renderer {
         intended: &str,
         retried: bool,
     ) -> Result<(), OverlayError> {
-        let h = self.height_dip;
-
         // Amber, not red: nothing failed and nothing was lost. G2 did exactly its job, and
-        // the text is being held. Red would read as an error the user has to recover from.
+        // the text is being held. Red would read as an error the user has to recover from —
+        // and red is now `Failed`'s, which is the state this one must not be mistaken for.
         self.draw_dot(rgba(250, 190, 60, 1.0))?;
 
-        let text = self.brush(rgba(245, 245, 247, 1.0))?;
         // §7.6: name the window the text was *meant* for, not whatever stole focus. On a
         // retry the sentence becomes an instruction, because the user has already pressed
         // the button once and Windows declined to move focus for us.
@@ -584,8 +584,40 @@ impl Renderer {
         } else {
             format!("{intended} is no longer focused")
         };
+        self.draw_message_row(state, &message)
+    }
+
+    /// §8.1's Failed row: "Error, plus retry. Never a dead end (G3)."
+    ///
+    /// Red, and the only state that uses it. `Blocked` is amber precisely because nothing
+    /// went wrong there — G2 did its job and the text is safe. Here something did go wrong,
+    /// and the two must not look alike: they arrive at the same moment in the pipeline, sit
+    /// in the same place on screen, and say roughly the same number of words. Colour is the
+    /// fastest thing the user reads, so it has to be the thing that separates them.
+    ///
+    /// The reason is drawn with the same trimming as every other row, which means a long
+    /// provider error is cut. That is why the caller is asked to put the kind of failure
+    /// first — "transcription failed: …" survives the cut; "… HTTP 503 from eastus" does
+    /// not, and does not need to.
+    fn draw_failed(&mut self, state: &OverlayState, reason: &str) -> Result<(), OverlayError> {
+        self.draw_dot(rgba(235, 60, 60, 1.0))?;
+        self.draw_message_row(state, reason)
+    }
+
+    /// A sentence in the text column, ending where the state's controls begin, then the
+    /// controls themselves.
+    ///
+    /// The shape `Blocked` and `Failed` share. The column's right edge is derived from
+    /// `hit_targets()` rather than from a constant, so a state that gains or loses a
+    /// control — which `Failed` does, depending on `retryable` — gets a message column that
+    /// grows or shrinks to match instead of leaving a gap or overlapping a button.
+    fn draw_message_row(
+        &mut self,
+        state: &OverlayState,
+        message: &str,
+    ) -> Result<(), OverlayError> {
+        let text = self.brush(rgba(245, 245, 247, 1.0))?;
         let label: Vec<u16> = message.encode_utf16().collect();
-        // The message column ends where the controls begin.
         let controls_left = state
             .hit_targets()
             .iter()
@@ -595,7 +627,7 @@ impl Renderer {
             left: TEXT_LEFT_DIP,
             top: 0.0,
             right: controls_left - COLUMN_GAP_DIP,
-            bottom: h,
+            bottom: self.height_dip,
         };
         // SAFETY: `label` outlives the call; the rect and format are valid.
         unsafe {
@@ -632,10 +664,21 @@ impl Renderer {
                 // click aimed past the pill would land.
                 Hit::PasteAnyway => (rgba(70, 120, 200, 0.95), "Paste anyway"),
                 Hit::Accept => (rgba(70, 120, 200, 0.95), "Accept"),
-                // Labelled where it stands beside `Accept` and glyph-only where it stands
-                // beside `Paste anyway`: `Preview` presents a genuine choice between two
-                // actions, and a bare ✕ against a worded button would imply a default.
-                Hit::Dismiss if state.text_area().is_some() => {
+                // Retry is affirmative but not irreversible — it re-runs work that already
+                // failed — so it gets the filled treatment without the caution the other
+                // two earn by landing text somewhere.
+                Hit::Retry => (rgba(70, 120, 200, 0.95), "Retry"),
+                // Labelled where it stands beside `Accept` and glyph-only elsewhere:
+                // `Preview` presents a genuine choice between two actions, and a bare ✕
+                // against a worded button would imply a default.
+                //
+                // Asked of the state rather than inferred from `text_area().is_some()`,
+                // which is what this used to test. That worked only while `Preview` was the
+                // one state with a text area; it was a proxy, and `Failed` is where the
+                // proxy would have broken — an error message is closer to a transcript than
+                // to a label, so a text area there would have put "Discard" on a button
+                // that discards a *failure*, which is not a choice anyone is making.
+                Hit::Dismiss if state.dismiss_is_a_choice() => {
                     (rgba(255, 255, 255, 0.10), "Discard")
                 }
                 Hit::Dismiss => (rgba(255, 255, 255, 0.10), "✕"),

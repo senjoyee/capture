@@ -395,6 +395,7 @@ fn on_click(win: &mut Win, lparam: LPARAM) {
     let event = match hit {
         Hit::Accept => OverlayEvent::Accept,
         Hit::PasteAnyway => OverlayEvent::PasteAnyway,
+        Hit::Retry => OverlayEvent::Retry,
         Hit::Dismiss => OverlayEvent::Dismiss,
     };
     // A dead receiver means the consumer has gone away, which is not this thread's problem
@@ -577,7 +578,8 @@ fn redraw(win: &mut Win) {
         // None of these show a counter, so there is nothing to compute.
         OverlayState::Inserted { .. }
         | OverlayState::Blocked { .. }
-        | OverlayState::Preview { .. } => std::time::Duration::ZERO,
+        | OverlayState::Preview { .. }
+        | OverlayState::Failed { .. } => std::time::Duration::ZERO,
         OverlayState::Hidden => return,
     };
     // Cloned rather than borrowed: `draw` takes `&mut self` on the renderer, which lives in

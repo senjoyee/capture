@@ -114,13 +114,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // warm connection or paid for a new proxy tunnel and TLS handshake depends on this
     // gap, and without it the two cases are indistinguishable in the output.
     let mut last_finished: Option<Instant> = None;
-    // A dictation G2 refused to deliver, kept until the user pastes it or dismisses it
-    // (§7.6: "hold the text"). One slot, not a queue: a second blocked dictation replaces
-    // the first, which is a real hole — §7.6 also says "and keep it in history", and the
-    // durable version of this is Phase 5's spool. The replacement is announced rather than
-    // silent, because losing a transcript the user was told was being held is exactly the
-    // kind of thing that should not happen quietly.
-    let mut held: Option<(String, TargetIdentity)> = None;
+    // A dictation the user still has to decide about, kept until they do (§7.6: "hold the
+    // text"). One slot, not a queue: a second dictation replaces the first, which is a real
+    // hole — §7.6 also says "and keep it in history", and the durable version of this is
+    // Phase 5's spool. The replacement is announced rather than silent, because losing
+    // something the user was told was being held is exactly the kind of thing that should
+    // not happen quietly.
+    let mut held: Option<Held> = None;
 
     loop {
         let action = match actions.recv_timeout(POLL) {
@@ -136,7 +136,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // select, and at a 25 ms poll a click is answered fast enough that no one
                 // could tell the difference from a blocking wait.
                 while let Ok(event) = overlay_events.try_recv() {
-                    on_overlay_event(event, &overlay, &mut held);
+                    on_overlay_event(
+                        event,
+                        &overlay,
+                        &mut held,
+                        &transcriber,
+                        force_preview,
+                    );
                 }
                 continue;
             }
@@ -148,12 +154,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // A new dictation displaces any held one. §7.6 wants it kept in history
                 // instead, which needs Phase 5's spool; until then the loss is announced
                 // rather than silent, because the user was told this text was being held.
-                if let Some((lost, t)) = held.take() {
-                    println!(
-                        "  ⚠ discarding the {} chars held for {} — a new dictation replaces it",
-                        lost.chars().count(),
-                        t.exe
-                    );
+                if let Some(lost) = held.take() {
+                    println!("  ⚠ discarding {} — a new dictation replaces it", lost.describe());
                 }
 
                 // §7.3 t+0: bind the target's identity *now*, not after transcription.
@@ -209,13 +211,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let finished = engine.end(Outcome::Process)?;
                 timeline.mark(Stage::Capture);
                 let spoke_for = started.take().map(|s| s.elapsed()).unwrap_or_default();
-                // Every exit from here on hides the overlay explicitly. §8.1's `Failed` row
-                // is what these paths should eventually show — it needs the retry that
-                // Phase 5's spool provides — and until it exists, hiding is the honest
-                // fallback. Leaving `Transcribing` on screen would claim work is still in
-                // flight when it has already failed.
+                // Every exit from here on shows §8.1's `Failed` row. These paths used to
+                // hide the overlay, which was the honest fallback while the row did not
+                // exist and is no longer: the pill vanishing mid-dictation says nothing at
+                // all, where leaving `Transcribing` up would claim work is still in flight
+                // after it has already failed.
                 let Some(a) = audio.take() else {
-                    overlay.hide();
+                    show_failure(&overlay, "no audio captured — nothing to transcribe");
                     continue;
                 };
 
@@ -252,14 +254,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let text = match transcriber.transcribe(&mono, MonoAudio::format()) {
                     Ok(t) => t,
                     Err(e) => {
-                        // G3 in Phase 1 is only partly honoured: the audio is still in
-                        // memory but there is no spool yet, so a failure here does lose
-                        // it. That is Phase 5's job, and this message says so plainly
-                        // rather than pretending otherwise.
-                        println!("✗ transcription failed: {e}");
-                        println!("  (audio is lost — the durable queue is Phase 5)");
-                        overlay.hide();
-                        target = None;
+                        // The one retryable failure, and the reason §8.1's Failed row was
+                        // built now rather than with Phase 5. The audio is in memory and
+                        // was, until this state existed, dropped here — so the case G3
+                        // exists to prevent was not merely undurable, it was unrecoverable
+                        // with the bytes still in hand.
+                        //
+                        // What this buys is a retry within the session. G3 asks for one
+                        // that survives a restart, and that needs Phase 5's spool; the
+                        // second line says so rather than letting a button imply otherwise.
+                        //
+                        // The reason string leads with the kind of failure. `Failed` trims
+                        // with an ellipsis, and the provider's detail is the half that can
+                        // be lost without losing the meaning.
+                        let reason = format!("transcription failed: {e}");
+                        println!("✗ {reason}");
+                        println!("  audio held in memory — retry or dismiss in the overlay");
+                        println!("  (a restart still loses it — the durable queue is Phase 5)");
+                        overlay
+                            .show(OverlayState::Failed { reason: reason.into(), retryable: true });
+                        // `target` is moved into the slot rather than dropped. It is not a
+                        // G2 weakening: `inject` re-verifies unconditionally (invariant 4),
+                        // so a target that has gone stale while the pill sat on screen
+                        // escalates to `Blocked` exactly as it would on the first attempt.
+                        // Dropping it instead would make every retry land nowhere.
+                        held = Some(Held::Failed { audio: mono, target: target.take() });
                         continue;
                     }
                 };
@@ -269,8 +288,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 let text = text.trim();
                 if text.is_empty() {
-                    println!("✗ empty transcript — nothing to inject");
-                    overlay.hide();
+                    // Not retryable, even though the audio is still here: the request
+                    // succeeded and returned silence, so running it again returns silence
+                    // again. A Retry button that reliably does nothing is worse than none.
+                    show_failure(&overlay, "empty transcript — nothing was said, or heard");
                     target = None;
                     continue;
                 }
@@ -293,72 +314,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
 
                 let Some(t) = target.take() else {
-                    println!("✗ no bound target — refusing to inject");
-                    overlay.hide();
+                    show_failure(&overlay, "no bound target — refusing to inject");
                     continue;
                 };
 
-                // §5.4: hold it for a decision instead of injecting. Deliberately *before*
-                // `inject`, which is the whole feature — in a terminal a wrong paste does
-                // not insert wrong text, it runs it, so the check has to happen while the
-                // text is still only a string.
-                //
-                // The timeline is abandoned rather than recorded. Everything after this
-                // point includes however long a human took to read and decide, and folding
-                // that into G1's percentiles would make the latency budget meaningless
-                // (§2). A previewed dictation is not a measurement of Capture's speed.
-                if wants_preview(&t, force_preview) {
-                    println!("⏸ preview — {} chars held for {}", text.chars().count(), t.exe);
-                    println!("  accept or discard in the overlay (not counted towards G1)");
-                    // One owned value, shown and held. This is the only place in the
-                    // program where the text on screen and the text that will be injected
-                    // are separate values, and §5.4's entire guarantee is that they are
-                    // the same string — a preview of something other than what lands is
-                    // worse than no preview, because it is trusted.
-                    let previewed = text.to_owned();
-                    overlay.show(OverlayState::Preview {
-                        text: previewed.as_str().into(),
-                        app: t.exe.as_str().into(),
-                    });
-                    held = Some((previewed, t));
-                    continue;
-                }
-
-                // Clipboard rather than SendInput: synthesised typing corrupted a
-                // 92-character dictation into Notepad, dropping most characters and
-                // repeating one. §7.6 designates the clipboard as the fallback for hosts
-                // where typing fails, and one paste is a single operation regardless of
-                // length. It also touches the user's clipboard, which §7.6 requires be
-                // disclosed — the line printed below is Phase 1's version of that.
-                let injected = inject(text, &t, Method::Clipboard);
-                // Verification happens inside inject(), so this covers both it and the
-                // paste. Splitting them would mean exposing a path that injects without
-                // verifying, which invariant 4 forbids.
-                timeline.mark(Stage::Inject);
-
-                match injected {
-                    Ok(Injection::Inserted { chars, method }) => {
-                        // After `timeline.mark(Stage::Inject)` above, deliberately: the
-                        // confirmation is feedback about work already finished, and must
-                        // never appear inside G1's measurement.
-                        //
-                        // `clipboard` is invariant 5's disclosure. It was a `println!` to a
-                        // console the user is not looking at until this state existed; the
-                        // invariant says "tell the user in the overlay", and this is where
-                        // that finally happens.
-                        overlay.show(OverlayState::Inserted {
-                            app: t.exe.as_str().into(),
-                            chars,
-                            clipboard: method.touches_clipboard(),
-                        });
-
-                        println!("✓ inserted {chars} chars into {}", t.exe);
-                        if method.touches_clipboard() {
-                            println!(
-                                "  note: pasted via the clipboard, which was saved and \
-                                 restored. A clipboard manager will have kept a copy."
-                            );
-                        }
+                match deliver(text, t, &overlay, &mut held, force_preview, Some(&mut timeline)) {
+                    // After `timeline.mark(Stage::Inject)` inside `deliver`, deliberately:
+                    // the summary is feedback about work already finished, and must never
+                    // appear inside G1's measurement.
+                    Delivered::Inserted => {
                         println!(
                             "  spoke {:.1}s, waited {stt_ms} ms after release",
                             spoke_for.as_secs_f64()
@@ -373,24 +337,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             );
                         }
                     }
-                    Ok(Injection::Blocked { current }) => {
-                        // G2 holding, and now visibly. Until §8.1's Blocked row existed
-                        // this was a console line only: the guarantee worked and the user
-                        // was never told, so a dictation they were "holding" was one they
-                        // had no way to reach.
-                        let now = current.map(|c| c.exe).unwrap_or_else(|| "nothing".into());
-                        println!("✗ BLOCKED — {} is no longer focused ({now} is)", t.exe);
-                        println!("  text held — paste anyway or dismiss in the overlay");
-                        overlay.show(OverlayState::Blocked {
-                            intended: t.exe.as_str().into(),
-                            retried: false,
-                        });
-                        held = Some((text.to_owned(), t));
-                    }
-                    Err(e) => {
-                        overlay.hide();
-                        println!("✗ injection failed: {e}");
-                    }
+                    // The timeline is abandoned rather than recorded. A preview includes
+                    // however long a human took to decide, and a blocked or failed
+                    // dictation did not finish — folding either into G1's percentiles
+                    // would make the latency budget meaningless (§2).
+                    Delivered::Held | Delivered::Failed => {}
                 }
             }
 
@@ -407,6 +358,170 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+/// What the overlay is currently holding on the user's behalf.
+///
+/// This used to be `Option<(String, TargetIdentity)>` — one untagged slot serving `Preview`
+/// and `Blocked` — with a comment recording exactly why that was sound and exactly what
+/// would break it: *"A third text-carrying state that reused an existing event would land
+/// in the wrong arm here, so it would need the slot tagged with which state filled it."*
+///
+/// `Failed` is that third state, and it is worse than the comment anticipated. It does not
+/// carry text at all: a failed transcription is holding **audio**, which is a different
+/// type, a different size, and a different recovery. Dispatching on the event alone would
+/// have had `Dismiss` reach into a tuple that no longer held what it expected.
+///
+/// So the slot is tagged now. Each variant names the state that filled it and carries only
+/// what that state's recovery needs, and [`on_overlay_event`] matches on the pair — the
+/// event says what the user asked for, this says what there is to do it with. A click that
+/// does not match what is held is ignored rather than guessed at.
+enum Held {
+    /// §5.4: a transcript shown before injection, awaiting accept or discard.
+    Preview { text: String, target: TargetIdentity },
+    /// §7.6: a transcript G2 refused to deliver, awaiting paste-anyway or dismiss.
+    Blocked { text: String, target: TargetIdentity },
+    /// §8.1's Failed row: a transcription that failed, awaiting retry or dismiss.
+    ///
+    /// The audio, at 16 kHz mono, exactly as it was submitted. **In memory only** — this
+    /// is the honest half of G3 and not the durable one; a restart loses it, and Phase 5's
+    /// spool is what makes the same button survive that.
+    ///
+    /// The target is kept alongside it because a retry that succeeds still has to deliver
+    /// somewhere, and re-reading focus at that point would be the exact defect invariant 4
+    /// exists to prevent. It is `Option` because a dictation can fail with no target bound
+    /// (`TargetIdentity::capture` can itself fail), and that failure is still worth showing.
+    Failed { audio: Vec<f32>, target: Option<TargetIdentity> },
+}
+
+impl Held {
+    /// A line describing what is about to be thrown away, for the announcement when a new
+    /// dictation displaces this one.
+    fn describe(&self) -> String {
+        match self {
+            Held::Preview { text, target } | Held::Blocked { text, target } => {
+                format!("the {} chars held for {}", text.chars().count(), target.exe)
+            }
+            Held::Failed { audio, .. } => format!(
+                "the {:.1}s of audio held for retry",
+                audio.len() as f64 / MonoAudio::format().samples_per_second() as f64
+            ),
+        }
+    }
+}
+
+/// What became of a transcript handed to [`deliver`].
+///
+/// Only [`Delivered::Inserted`] means the dictation finished, and so only it means the
+/// timeline is a measurement of anything.
+enum Delivered {
+    /// The text landed in the target window.
+    Inserted,
+    /// It is in the `held` slot awaiting a decision — previewed, or blocked by G2.
+    Held,
+    /// Something went wrong that is not retryable, and `Failed` is on screen saying so.
+    Failed,
+}
+
+/// Everything between having a transcript and the text being somewhere.
+///
+/// Extracted when `Retry` arrived, because a retried transcription has to reach a window by
+/// exactly the same route as a first-attempt one: the §5.4 preview check, then `inject`,
+/// then G2's verdict. A second copy of this for the retry path would be two implementations
+/// of where text lands, and the one that drifted would be the one nobody was testing.
+///
+/// `timeline` is `Some` only on the measured path. A retry is not a measurement of
+/// Capture's speed — it includes a failed request, a human noticing, and a click — so the
+/// retry path passes `None` and marks nothing.
+fn deliver(
+    text: &str,
+    t: TargetIdentity,
+    overlay: &Overlay,
+    held: &mut Option<Held>,
+    force_preview: bool,
+    timeline: Option<&mut Timeline>,
+) -> Delivered {
+    // §5.4: hold it for a decision instead of injecting. Deliberately *before* `inject`,
+    // which is the whole feature — in a terminal a wrong paste does not insert wrong text,
+    // it runs it, so the check has to happen while the text is still only a string.
+    if wants_preview(&t, force_preview) {
+        println!("⏸ preview — {} chars held for {}", text.chars().count(), t.exe);
+        println!("  accept or discard in the overlay (not counted towards G1)");
+        // One owned value, shown and held. §5.4's entire guarantee is that the text on
+        // screen and the text that will be injected are the same string — a preview of
+        // something other than what lands is worse than no preview, because it is trusted.
+        let previewed = text.to_owned();
+        overlay.show(OverlayState::Preview {
+            text: previewed.as_str().into(),
+            app: t.exe.as_str().into(),
+        });
+        *held = Some(Held::Preview { text: previewed, target: t });
+        return Delivered::Held;
+    }
+
+    // Clipboard rather than SendInput: synthesised typing corrupted a 92-character
+    // dictation into Notepad, dropping most characters and repeating one. §7.6 designates
+    // the clipboard as the fallback for hosts where typing fails, and one paste is a single
+    // operation regardless of length. It also touches the user's clipboard, which §7.6
+    // requires be disclosed — the line printed below is Phase 1's version of that.
+    let injected = inject(text, &t, Method::Clipboard);
+    // Verification happens inside inject(), so this covers both it and the paste. Splitting
+    // them would mean exposing a path that injects without verifying, which invariant 4
+    // forbids.
+    if let Some(tl) = timeline {
+        tl.mark(Stage::Inject);
+    }
+
+    match injected {
+        Ok(Injection::Inserted { chars, method }) => {
+            // `clipboard` is invariant 5's disclosure. It was a `println!` to a console the
+            // user is not looking at until this state existed; the invariant says "tell the
+            // user in the overlay", and this is where that finally happens.
+            overlay.show(OverlayState::Inserted {
+                app: t.exe.as_str().into(),
+                chars,
+                clipboard: method.touches_clipboard(),
+            });
+            println!("✓ inserted {chars} chars into {}", t.exe);
+            if method.touches_clipboard() {
+                println!(
+                    "  note: pasted via the clipboard, which was saved and restored. A \
+                     clipboard manager will have kept a copy."
+                );
+            }
+            Delivered::Inserted
+        }
+        Ok(Injection::Blocked { current }) => {
+            // G2 holding, and now visibly. Until §8.1's Blocked row existed this was a
+            // console line only: the guarantee worked and the user was never told, so a
+            // dictation they were "holding" was one they had no way to reach.
+            let now = current.map(|c| c.exe).unwrap_or_else(|| "nothing".into());
+            println!("✗ BLOCKED — {} is no longer focused ({now} is)", t.exe);
+            println!("  text held — paste anyway or dismiss in the overlay");
+            overlay.show(OverlayState::Blocked {
+                intended: t.exe.as_str().into(),
+                retried: false,
+            });
+            *held = Some(Held::Blocked { text: text.to_owned(), target: t });
+            Delivered::Held
+        }
+        Err(e) => {
+            show_failure(overlay, &format!("injection failed: {e}"));
+            Delivered::Failed
+        }
+    }
+}
+
+/// Show §8.1's Failed row for something that cannot be retried.
+///
+/// Every one of these paths used to call `overlay.hide()`, which told the user nothing: the
+/// pill vanished mid-dictation and the only account of what happened went to a console
+/// nobody is looking at. None of them gains a retry — see [`OverlayState::Failed`] for why
+/// re-running an injection is a different operation and not this button — but all of them
+/// gain a screen that says what went wrong.
+fn show_failure(overlay: &Overlay, reason: &str) {
+    println!("✗ {reason}");
+    overlay.show(OverlayState::Failed { reason: reason.into(), retryable: false });
 }
 
 /// Applications that get §5.4's preview by default.
@@ -453,12 +568,17 @@ const FOCUS_POLL: Duration = Duration::from_millis(10);
 
 /// Act on a click the user made on the overlay.
 ///
-/// `held` is one slot serving two states: a `Preview` awaiting a decision and a `Blocked`
-/// dictation awaiting a rescue. Dispatch is on the *event*, not on what is showing, which
-/// is sound only because the two states emit disjoint events — `Preview` offers
-/// `Accept`/`Dismiss` and `Blocked` offers `PasteAnyway`/`Dismiss`. A third text-carrying
-/// state that reused an existing event would land in the wrong arm here, so it would need
-/// the slot tagged with which state filled it.
+/// Dispatch is on the **pair** — what the user asked for, and what [`Held`] says there is
+/// to do it with. It used to be on the event alone, which was sound only while `Preview`
+/// and `Blocked` were the only two states asking anything and their events were disjoint.
+/// `Failed` broke that: it holds audio rather than text, so an event arriving against the
+/// wrong variant would have reached for something that is not there. See [`Held`].
+///
+/// A pairing with no arm is ignored and the overlay hidden, rather than guessed at. Those
+/// combinations should not occur — the overlay only offers controls the current state
+/// declares — but a click that arrives against a slot emptied by a race is a click whose
+/// intent is genuinely unknown, and acting on an unknown intent is how text lands somewhere
+/// nobody asked for.
 ///
 /// **Paste-anyway does not bypass G2, and the shape of this function is the argument.** It
 /// restores the condition `inject` tests and then calls `inject` exactly as the normal path
@@ -469,21 +589,56 @@ const FOCUS_POLL: Duration = Duration::from_millis(10);
 fn on_overlay_event(
     event: OverlayEvent,
     overlay: &Overlay,
-    held: &mut Option<(String, TargetIdentity)>,
+    held: &mut Option<Held>,
+    transcriber: &dyn Transcriber,
+    force_preview: bool,
 ) {
-    match event {
-        OverlayEvent::Dismiss => {
-            if let Some((text, t)) = held.take() {
-                println!("✗ dismissed — {} chars discarded, not injected", text.chars().count());
-                let _ = t;
+    match (event, held.take()) {
+        (OverlayEvent::Dismiss, slot) => {
+            if let Some(lost) = slot {
+                println!("✗ dismissed — {} discarded", lost.describe());
             }
             overlay.hide();
         }
-        OverlayEvent::Accept => {
-            let Some((text, target)) = held.take() else {
-                overlay.hide();
+
+        // §8.1's Failed row, doing the thing that makes it "never a dead end": submit the
+        // held audio again. Nothing else about the dictation is re-run — the recording
+        // happened, the target was bound at the time, and only the request failed.
+        (OverlayEvent::Retry, Some(Held::Failed { audio, target })) => {
+            println!("↻ retrying — resubmitting {} samples", audio.len());
+            let text = match transcriber.transcribe(&audio, MonoAudio::format()) {
+                Ok(t) => t,
+                Err(e) => {
+                    // Straight back into the same state, still retryable, with the audio
+                    // put back. A failure that emptied the slot would turn the second
+                    // attempt into the dead end the first one was saved from.
+                    let reason = format!("retry failed: {e}");
+                    println!("✗ {reason}");
+                    overlay.show(OverlayState::Failed { reason: reason.into(), retryable: true });
+                    *held = Some(Held::Failed { audio, target });
+                    return;
+                }
+            };
+            let text = text.trim();
+            if text.is_empty() {
+                show_failure(overlay, "retry returned an empty transcript");
+                return;
+            }
+            println!("  transcript on retry: {text}");
+            let Some(target) = target else {
+                // Transcribed, but there is nowhere to put it. Not injected into whatever
+                // happens to be focused now — invariant 4 binds the destination at record
+                // start, and this dictation never had one.
+                show_failure(overlay, "no bound target — refusing to inject the retry");
                 return;
             };
+            // The same route a first attempt takes, preview check included, and
+            // unmeasured: a retry contains a failed request and a human noticing it, so
+            // folding it into G1 would flatter nothing and distort the percentiles.
+            let _ = deliver(text, target, overlay, held, force_preview, None);
+        }
+
+        (OverlayEvent::Accept, Some(Held::Preview { text, target })) => {
             // The ordinary path, with no focus restoration first. If the user wandered off
             // while deciding, G2 must refuse — and the refusal escalates to `Blocked`,
             // where restoring focus becomes an explicit second decision rather than
@@ -503,19 +658,15 @@ fn on_overlay_event(
                         intended: target.exe.as_str().into(),
                         retried: false,
                     });
-                    *held = Some((text, target));
+                    *held = Some(Held::Blocked { text, target });
                 }
                 Err(e) => {
-                    println!("✗ injection failed: {e}");
-                    overlay.hide();
+                    show_failure(overlay, &format!("injection failed: {e}"));
                 }
             }
         }
-        OverlayEvent::PasteAnyway => {
-            let Some((text, target)) = held.take() else {
-                overlay.hide();
-                return;
-            };
+
+        (OverlayEvent::PasteAnyway, Some(Held::Blocked { text, target })) => {
 
             // Ask for focus back. The click that got us here is what earns the right to
             // this call — "the calling process received the last input event" is one of the
@@ -555,13 +706,25 @@ fn on_overlay_event(
                         intended: target.exe.as_str().into(),
                         retried: true,
                     });
-                    *held = Some((text, target));
+                    *held = Some(Held::Blocked { text, target });
                 }
                 Err(e) => {
-                    println!("✗ paste-anyway failed: {e}");
-                    overlay.hide();
+                    show_failure(overlay, &format!("paste-anyway failed: {e}"));
                 }
             }
+        }
+
+        // A control that does not match what is held. The overlay only draws controls the
+        // showing state declares, so this needs the slot to have changed underneath a click
+        // already in flight — and the honest response to a click whose meaning is no longer
+        // knowable is to do nothing with the text and clear the pill.
+        (event, slot) => {
+            if let Some(lost) = slot {
+                println!("  ⚠ ignoring {event:?} — what was held is {}", lost.describe());
+                *held = Some(lost);
+                return;
+            }
+            overlay.hide();
         }
     }
 }

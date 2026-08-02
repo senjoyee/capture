@@ -24,11 +24,12 @@
 //!
 //! ## What is here
 //!
-//! §8.1 lists eight states. Six are implemented. Four cover a whole successful dictation
+//! §8.1 lists eight states. Seven are implemented. Four cover a whole successful dictation
 //! without the pill ever leaving the screen — **Recording** (with its **Locked**
 //! indicator), **Transcribing**, and **Inserted**. **Blocked** covers the one failure G2
-//! produces by design, and **Preview** (§5.4) holds a transcript for a decision before
-//! anything is injected.
+//! produces by design, **Preview** (§5.4) holds a transcript for a decision before anything
+//! is injected, and **Failed** covers the failures nobody designed, with the retry §8.1
+//! requires so that none of them is a dead end.
 //!
 //! That continuity is the design constraint, not a coincidence. `Inserted` was built
 //! second; adding it alone would have made the overlay hide at key-up, stay gone for a
@@ -38,11 +39,15 @@
 //!
 //! ## What is not here yet
 //!
-//! - **Failed** needs a retry that does not lose the audio, which is Phase 5's spool.
 //! - **Refining** belongs to Phase 4, which has no transform pass yet.
 //! - **Preview's `edit`** — §5.4 asks for accept/discard/**edit**, and only the first two
 //!   exist. Editing needs this window to take keyboard input, which it never has, and a
 //!   caret and selection with it. See [`state::OverlayState::Preview`].
+//! - **`Failed`'s retry is in-session only.** The audio it re-submits is in memory, so it
+//!   survives a failed request but not a restart — and G3 asks for the restart. Phase 5's
+//!   spool is what closes that, and closing it changes nothing on screen. Stated here
+//!   rather than left to be discovered, because a retry button is exactly the kind of thing
+//!   a reader assumes is durable. See [`state::OverlayState::Failed`].
 
 #![cfg(windows)]
 
@@ -77,6 +82,13 @@ pub enum OverlayEvent {
     /// `TargetIdentity::request_focus` and then `inject` unchanged, so re-verification
     /// still runs and still has the final say (charter invariant 4).
     PasteAnyway,
+    /// The user asked for a failed operation to be run again (§8.1's Failed row, G3).
+    ///
+    /// Only reachable from [`OverlayState::Failed`] with `retryable: true`, which the
+    /// consumer sets only when it is still holding whatever the operation needs. The
+    /// overlay does not know what is being retried and deliberately cannot say — see
+    /// [`OverlayState::Failed`] for why that is one operation rather than a choice of two.
+    Retry,
     /// The user dismissed the overlay. Whatever was being held can be dropped.
     Dismiss,
 }
