@@ -56,6 +56,10 @@ crates/capture-overlay/         native Win32 layered window (§8.1, invariant 16
                                 is per-state because Preview/Blocked will need clicks.
   examples/dictate.rs           the end-to-end harness, moved here from capture-core when
                                 showing the overlay meant depending on this crate.
+  examples/states.rs            parks any state on screen for §9.6's display matrix. Its
+                                own example, not a flag on dictate: that one demands an API
+                                key, hooks the keyboard and holds the mic open, none of
+                                which belongs in a monitor-unplugging session.
 ```
 
 Where the next things go: `transform` (phase 4), `queue` (phase 5), `store` (phase 6) — all

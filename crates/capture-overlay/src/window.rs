@@ -351,12 +351,7 @@ fn apply(win: &mut Win, state: OverlayState) {
     // reads the renderer's pixel size to centre the pill.
     rebuild_if_needed(win);
 
-    // Publish the controls for `WM_NCHITTEST`, which is answered in the window procedure
-    // and so cannot reach `win`. Empty for every click-through state, which is what makes
-    // the pill transparent to the mouse again when it stops asking anything.
-    let regions = win.state.hit_targets();
-    let dpi = win.dpi;
-    HIT_REGIONS.with(|h| *h.borrow_mut() = (dpi, regions));
+    publish_hit_regions(win);
 
     if !visible {
         stop_animating(win);
@@ -380,6 +375,30 @@ fn apply(win: &mut Win, state: OverlayState) {
     if let Some(d) = dwell {
         start_dwelling(win, d);
     }
+}
+
+/// Publish the current state's controls, and the scale they were computed at, for
+/// `WM_NCHITTEST`.
+///
+/// The window procedure is answered synchronously and cannot reach `Win`, so the geometry
+/// has to be cached where it can. Empty for every click-through state, which is what makes
+/// the pill transparent to the mouse again when it stops asking anything.
+///
+/// **The DPI is cached with the regions, so anything that changes the DPI must call this
+/// again.** It is a function rather than three lines inside `apply` for exactly that
+/// reason: `rescale` used to update `win.dpi` and leave this cache holding the old scale,
+/// and `contains_px` then divided the click by the wrong factor. The window answered
+/// `HTTRANSPARENT` over its own drawn buttons — so it never received `WM_LBUTTONUP` at all,
+/// and `on_click`, which reads the fresh `win.dpi` and would have been right, never ran.
+///
+/// The consequence was confined to the three states that never dismiss themselves —
+/// `Blocked`, `Preview`, `Failed` — leaving the user a pill they could not click and could
+/// not clear, holding a dictation. Invisible on a single-monitor machine at one scaling,
+/// which is every test this project has run.
+fn publish_hit_regions(win: &Win) {
+    let regions = win.state.hit_targets();
+    let dpi = win.dpi;
+    HIT_REGIONS.with(|h| *h.borrow_mut() = (dpi, regions));
 }
 
 /// Translate a click into an [`OverlayEvent`], if it landed on a control.
@@ -504,6 +523,10 @@ fn rescale(win: &mut Win) {
     let dpi = unsafe { GetDpiForWindow(win.hwnd) }.max(96);
     win.dpi = dpi;
     rebuild_if_needed(win);
+    // The controls did not move in DIPs, but the scale used to convert a click into DIPs
+    // just changed, and that scale is cached alongside them. Omitting this leaves the
+    // interactive states unclickable after a scaling change — see `publish_hit_regions`.
+    publish_hit_regions(win);
     if win.state.is_visible() {
         position(win);
         redraw(win);
@@ -662,5 +685,36 @@ mod tests {
         assert_eq!(scale(100.0, 96), 100, "96 dpi is 1:1 by definition");
         assert_eq!(scale(100.0, 144), 150, "150% scaling");
         assert_eq!(scale(100.0, 192), 200, "200% scaling");
+    }
+
+    #[test]
+    fn a_stale_scale_makes_a_control_unclickable() {
+        // The arithmetic behind the `rescale` defect, pinned. `HIT_REGIONS` caches the
+        // controls together with the DPI they are converted at, and `rescale` used to
+        // update `win.dpi` without republishing that cache.
+        //
+        // Neither the thread-local nor the window is reachable from a unit test, so this
+        // asserts the consequence instead: converting a real click with the wrong scale
+        // misses the control it landed on. The window's answer to that miss is
+        // `HTTRANSPARENT`, which means it never receives the click at all — and the states
+        // this affects are the ones that never dismiss themselves.
+        let state = OverlayState::Blocked { intended: "slack.exe".into(), retried: false };
+        let paste = state.hit_targets()[0].1;
+
+        // Where the user clicks after the display moves to 150%: the control is drawn at
+        // 1.5x its DIP position, so that is where the pointer physically is.
+        let cx = (((paste.left + paste.right) / 2.0) * 1.5) as i32;
+        let cy = (((paste.top + paste.bottom) / 2.0) * 1.5) as i32;
+
+        assert_eq!(
+            state.hit_test(cx, cy, 144),
+            Some(Hit::PasteAnyway),
+            "the fresh scale finds the control the user clicked"
+        );
+        assert_eq!(
+            state.hit_test(cx, cy, 96),
+            None,
+            "the stale scale does not — this is the pill that cannot be clicked or cleared"
+        );
     }
 }
