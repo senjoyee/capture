@@ -606,6 +606,23 @@ fn on_overlay_event(
         // happened, the target was bound at the time, and only the request failed.
         (OverlayEvent::Retry, Some(Held::Failed { audio, target })) => {
             println!("↻ retrying — resubmitting {} samples", audio.len());
+            // Back to `Transcribing` for the length of the request, and this is not
+            // cosmetic. `transcribe` blocks this thread, and the Azure client retries
+            // internally with backoff — so without this the pill would go on reading
+            // "transcription failed … [Retry]" for seconds while that very request was in
+            // flight. `Transcribing` exists precisely to fill a network round trip; leaving
+            // `Failed` up is worse than the gap it was built to close, because a stale
+            // screen that contradicts what is happening is read as true.
+            //
+            // It also debounces the second click. A user who sees nothing happen clicks
+            // again, and that second `Retry` would arrive after the slot was emptied, land
+            // in the catch-all below, and hide an `Inserted` confirmation partway through
+            // its dwell. `Transcribing` is click-through with no hit targets, so the click
+            // never becomes an event at all.
+            //
+            // `Instant::now()`, not the original `since`: the counter should measure this
+            // attempt, not add up the time since a dictation that already failed.
+            overlay.show(OverlayState::Transcribing { since: Instant::now() });
             let text = match transcriber.transcribe(&audio, MonoAudio::format()) {
                 Ok(t) => t,
                 Err(e) => {
