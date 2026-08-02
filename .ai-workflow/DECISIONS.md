@@ -1300,3 +1300,41 @@ Applies To:
 - `capture-overlay::OverlayEvent::Accept`; `render::truncate_for_preview`, `draw_controls`
 - `PRODUCT.md` §5.4, §8.1; §2's latency budget (previewed dictations excluded)
 - `PREVIEW_BY_DEFAULT` in the harness — belongs in Phase 6's settings (§8.2's Apps tab)
+
+---
+
+### 2026-07-31 - Preview verified with --preview; the app-list defaults are still unexercised
+
+Decision: none. A verification record, plus one process note that cost a round of testing.
+
+Confirmed on real hardware with `--preview`: the `Preview` pill appears in place of injection,
+shows the transcript, and both controls do what they claim — Accept injects, Discard drops. That
+is §5.4's accept/discard path working end to end, and it is the second state to be driven by
+clicks rather than by the pipeline.
+
+Still unexercised, and worth keeping visible because each is a different kind of gap:
+
+- **`PREVIEW_BY_DEFAULT` has never fired.** `--preview` forces preview for every application and
+  so proves nothing about the list. `windowsterminal.exe` is verified only as the window-owning
+  process name, not as a value that actually triggers preview; the classic-console entries remain
+  guesses. Confirming this needs two dictations without the flag — one into Windows Terminal, one
+  into a classic PowerShell console — reading the harness's own `▶ recording — target:` line.
+- **The truncation path.** Needs a dictation over 260 characters, which is 45 seconds or so of
+  speech. It is the weakest point in the design (Accept stays pressable on partly-visible text),
+  so seeing it once matters more than its rarity suggests.
+- **Accept after focus has moved.** Should refuse and escalate to `Blocked`. Two features
+  composing, designed for and never run.
+- **`Blocked`'s paste-anyway button**, still unpressed since the 2026-07-30 entry.
+
+**Process note.** The first test round reported Preview as missing. It was not: the test message
+offered four numbered checks across two nearly identical commands differing only by a trailing
+`-- --preview`, and the wrong one was run. The banner already prints which mode is active, and
+one glance at it would have settled the question — but only if the instructions had asked for
+that one line instead of four outcomes at once. Recorded because the cost was a full round of
+testing and a false defect report, and because this project's user is explicitly not a full-time
+developer: batching near-identical commands is a failure of the instructions, not of the tester.
+One command and one check per message.
+
+Applies To:
+- `crates/capture-overlay` (verification only, no code change)
+- `PREVIEW_BY_DEFAULT`, `render::truncate_for_preview` (both still unexercised)
