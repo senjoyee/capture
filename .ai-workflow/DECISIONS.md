@@ -1338,3 +1338,180 @@ One command and one check per message.
 Applies To:
 - `crates/capture-overlay` (verification only, no code change)
 - `PREVIEW_BY_DEFAULT`, `render::truncate_for_preview` (both still unexercised)
+
+---
+
+### 2026-08-03 - Sent messages are routed through wndproc; two §9.6 results were taken against dead code
+
+Decision: `wndproc` converts `WM_DPICHANGED` and `WM_DISPLAYCHANGE` into a posted
+`WM_OVERLAY_RESCALE` (a new `WM_APP + 2`), and `message_loop` matches on that instead of on the
+two originals.
+
+**`rescale()` had never run. Not once, on any machine.** `message_loop`'s `match msg.message`
+sees only messages *posted* to the thread queue and returned by `GetMessageW`. Both of those
+messages are **sent** — Windows hands them to the window procedure from inside
+`GetMessageW`/`DispatchMessageW`, and they never surface as an `MSG`. The arm was unreachable
+from the day it was written. Verified against current MSDN rather than from memory:
+`WM_DISPLAYCHANGE` is "sent to top-level windows" and the overlay is a null-parent `WS_POPUP`;
+`WM_DPICHANGED` is documented as "Sent"; and the process does declare
+`DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` (`lib.rs:126`), so the message genuinely is
+delivered — just not where the code was looking.
+
+The design was already right and the module doc already stated the posted-vs-sent rule, naming
+`WM_NCHITTEST` as "the exception, because it is **sent**." Two messages were simply filed on the
+wrong side of a distinction the file itself documents.
+
+Consequence beyond the missed rescale: `win.dpi` is written in exactly two places, `create()`
+and `rescale()`. With `rescale()` dead, **`win.dpi` was frozen at its creation-time value for the
+life of the process** — so the pill was drawn at the launch monitor's scale on every screen.
+
+Alternatives considered:
+
+- **Handle it inside `wndproc` directly.** Rejected: the response needs `&mut Win`, which the
+  message loop holds. Reaching it from the window procedure means a raw pointer in window user
+  data, which the module's design deliberately avoids.
+- **Re-post `WM_DPICHANGED` itself rather than a new id.** Rejected outright: `DispatchMessageW`
+  would hand it back to `wndproc`, which would post it again, forever.
+- **Adopt the suggested `RECT` in `WM_DPICHANGED`'s `lParam`,** as MSDN expects. Deliberately
+  not done, and said so in the comment so it does not read as an oversight: the pill is not a
+  window the user positioned, it is anchored to a monitor work area, and `position()` recomputes
+  that from `GetMonitorInfoW` at the new scale. Scaling the old rectangle is the right answer
+  only when the window is already where it belongs.
+
+Tradeoff: a hotplug sends several of these, so several `WM_OVERLAY_RESCALE` posts can queue.
+`rebuild_if_needed` no-ops once the renderer matches, so the repeats are cheap. No coalescing
+flag and no delayed-reposition timer — `KillTimer` semantics already bit this codebase once.
+
+**The more interesting repeat is self-triggered, and it is the mechanism by which the withdrawn
+"correct size on each monitor" result now gets satisfied.** `apply()` does not refresh `win.dpi`,
+so a cross-monitor show rebuilds the renderer at the *previous* monitor's scale, and then
+`position()`'s `SetWindowPos` moves the pill across — which is itself what makes Windows send
+`WM_DPICHANGED` to a PMv2 window. The posted `WM_OVERLAY_RESCALE` then corrects the size after
+`apply()` has already returned. So the correction is **asynchronous**, and a brief wrong-sized
+frame on a cross-monitor show is structurally expected rather than a compositor artifact. It
+converges: the second `SetWindowPos` is same-monitor, so no further `WM_DPICHANGED` follows and
+there is no oscillation. Whether to refresh the DPI inside `apply()` and settle in one step is
+left open until the flash is observed on hardware — it is a judgement call, not a defect.
+
+Division of labour worth stating, because the two calls look contradictory: `position()` passes
+`SWP_NOSIZE` and only moves the window; the resize happens in `redraw()`, because
+`UpdateLayeredWindow` takes the new size as its `psize` argument and applies it. Neither call is
+missing anything.
+
+**Why it survived testing, and what changed.** The unit test
+`a_stale_scale_makes_a_control_unclickable` calls the arithmetic directly, so it passed
+throughout. A test for a function is not a test for its wiring. The new test
+`a_sent_display_message_is_reposted_to_the_loop` asserts the half that was broken: it sends the
+real messages to a throwaway message-only window whose class points at the real `wndproc`, then
+`PeekMessageW`s for `WM_OVERLAY_RESCALE`. It was confirmed to fail with the fix disabled and pass
+with it enabled, and it needs no monitor, no scaling change and no hardware.
+
+**Two recorded §9.6 results were taken against the dead path and are withdrawn.** Neither is a
+new defect; both were vacuous measurements:
+
+- **`a620de1` "DPI change, single monitor" — does not discriminate.** With `rescale()` dead,
+  `win.dpi`, the renderer, `HIT_REGIONS` and the window's physical geometry all stayed mutually
+  consistent at the *old* value, so the click landed. The test passes identically whether the
+  fix works or the code path is dead. Do not cite it as evidence.
+- **`889cad9` "correct size on each monitor" — withdrawn.** `win.dpi` was frozen, so the pill was
+  drawn at the creation-time scale on every screen. The *other* half of that entry stands: the
+  pill appearing on the correct monitor goes through `apply()`, reached by a posted
+  `WM_OVERLAY_COMMAND`, which always worked.
+
+Two observations previously explained away are predicted exactly by the frozen DPI and should not
+be re-rationalised: the 125%→100% change that "was not visually obvious" (it never resized), and
+the pill looking physically small on the laptop panel.
+
+`db472a1`'s code fix — republishing hit regions in `rescale()` — is correct, but its hardware
+verification was vacuous for the same reason. The stale-hit-region defect becomes reachable for
+the first time now, with its fix already in place.
+
+**`position()`'s null-foreground fallback is kept, with its rationale corrected.** It was written
+while a display-hotplug failure was attributed to `MonitorFromWindow(NULL, …)` returning the
+primary monitor. That attribution was wrong: `position()` was never reached during a display
+change at all. The guard is still right and becomes load-bearing now that `position()` runs
+mid-transition for the first time, so the comment now says that plainly rather than asserting a
+cause that was never observed. Leaving the original wording would have been exactly the drifted
+documentation the charter exists to prevent.
+
+**Hardware confirmation (2026-08-03)**, on a 125% laptop primary and a 100% external secondary.
+Geometry, so the traces can be read without re-measuring: primary work `(0,0)-(1920,1140)` at dpi
+120, secondary work `(1920,0)-(3840,1032)` at dpi 96. The overlay window is created at `(0,0)`
+with zero size, so `GetDpiForWindow` at creation always resolves to the **primary** — 120 on this
+machine, wherever the terminal is. **Any `[position]` line reporting a dpi other than 120
+therefore proves `rescale()` ran.** That is what makes these traces discriminating, and it is the
+reasoning not to re-derive.
+
+Run 1, the pill shown on the secondary:
+
+```
+[position] dpi 96  pill 560x64px -> (2600,920)  work (1920,0)-(3840,1032)  anchor foreground
+```
+
+`win.dpi` at 96 with a 560x64 px pill (560x64 DIP x 1.0), against 700x80 px on the primary
+(x 1.25) — the renderer genuinely rebuilt. Position arithmetic checks:
+`1920 + (1920-560)/2 = 2600`, `1032 - 48 - 64 = 920`, the same 48-DIP bottom margin that scales
+to 60 px on the primary. **This is what re-earns the size claim withdrawn from `889cad9`** — as a
+new result from a new run, not a rehabilitation of the old one.
+
+Run 2, the secondary's scaling changed 100% → 125% with the pill sitting untouched. This is the
+case a window *move* does not cover, a move across monitors being itself what makes Windows send
+`WM_DPICHANGED` to a PMv2 window:
+
+```
+[position] dpi 96  pill 560x64px -> (2600,920)  work (1920,0)-(3840,1032)  anchor foreground
+[position] dpi 96  pill 560x64px -> (680,1028)  work (0,0)-(1920,1140)     anchor foreground
+[position] dpi 120 pill 700x80px -> (610,1000)  work (0,0)-(1920,1140)     anchor foreground
+```
+
+Line 1 is `apply()`; lines 2 and 3 are `rescale()`. `96 → 120` and `560x64 → 700x80` prove the
+rescale path fires from an in-place scaling change and not merely from a move.
+
+`Paste anyway` was then clicked on the resulting pill and the harness printed
+`← overlay event: PasteAnyway`. The chain therefore runs end to end on hardware: sent message →
+posted `WM_OVERLAY_RESCALE` → `rescale` → renderer rebuilt at the new scale → hit regions
+republished → `WM_NCHITTEST` answers `HTCLIENT` → `on_click` → event. It also re-runs `a620de1`'s
+click-after-scaling check against live code; `a620de1`'s own result stays withdrawn, because what
+was wrong with it was the run, not the intent.
+
+**How far that click discriminates — stated precisely rather than claimed clean.** It is evidence
+for `db472a1`'s republish, but it is not airtight at this scale pair. `Blocked`'s `Paste anyway`
+is `{400,17,508,47}` in DIPs, drawn at 120 dpi across px `[500,635) x [21,59)`. Under a stale 96
+the raw pixel is compared against the DIP rect, so a click in the band `x ∈ [514,548)`,
+`y ∈ [21,47)` — about 17% of the button, at its left edge — falls inside **`Dismiss`'s** DIP rect;
+`nc_hit_test` would answer `HTCLIENT` anyway, and `on_click`, which reads the fresh `win.dpi`,
+would then reach the right control. A centre click, which is where a user aims, misses under a
+stale cache and so does discriminate. `a_stale_scale_makes_a_control_unclickable` now pins the
+125% case alongside 150% for exactly this reason: **the miss gets less certain as the scale change
+gets smaller**, and 150% alone does not imply 125%.
+
+**A finding this trace surfaced, recorded and deliberately not fixed: `position()` can settle on a
+transient work area.** The full run went to 18 `[position]` lines as the shell rebuilt,
+alternating between `work (0,0)-(1920,1140)` and `work (0,0)-(1920,1200)` — the latter being the
+screen with no taskbar reservation. The **last** message won, and it was a 1200 reading:
+
+```
+[position] dpi 120 pill 700x80px -> (610,1060)  work (0,0)-(1920,1200)  anchor foreground
+```
+
+`1200 - 60 - 80 = 1060`, so the pill came to rest with its bottom edge at 1140 — flush against the
+taskbar's top edge, with none of its 48-DIP margin. Cosmetic in itself, and the next show corrects
+it.
+
+The mechanism is what matters, because it turns the open hotplug question into a specific
+hypothesis: **`position()` reads the work area at whichever instant a display message happens to
+arrive, and nothing re-reads it once the shell settles.** A transient read that costs 60 px during
+a scaling change can, during a hotplug, name coordinates on a monitor that has just left — and
+`Blocked`, `Preview` and `Failed` never dismiss themselves, so that is the unreachable-pill
+failure arrived at from a third direction. Not fixed here because the obvious remedy is a delayed
+reposition and `KillTimer` semantics already bit this codebase once; the hotplug walk should now
+be run against this hypothesis rather than as a fresh observation.
+
+Applies To:
+- `capture-overlay::window` — `WM_OVERLAY_RESCALE`, `wndproc`, `message_loop`, `position`
+- `PRODUCT.md` §9 open question 6 (mixed-DPI multi-monitor, hotplug, RDP)
+- Withdraws the verification claims in commits `a620de1` and `889cad9`
+- Records new hardware results for both, taken against the fixed code
+- Open, unfixed: `position()`'s transient work-area read, above
+- The standing rule this cost: before adding a message to `message_loop`'s match, check MSDN
+  for the word "sent"

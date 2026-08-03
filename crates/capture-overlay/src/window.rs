@@ -61,6 +61,19 @@ use crate::{Overlay, OverlayError, OverlayEvent, OverlayState};
 /// arrived.
 const WM_OVERLAY_COMMAND: u32 = WM_APP + 1;
 
+/// Posted by `wndproc` to ask the message loop to re-read the DPI and rebuild.
+///
+/// This exists because `WM_DPICHANGED` and `WM_DISPLAYCHANGE` are **sent**, not posted.
+/// `GetMessageW` returns only posted messages — a sent message is handed straight to
+/// `wndproc` from inside `GetMessageW`/`DispatchMessageW` and never appears as an `MSG`. So
+/// `message_loop` matching on them directly was unreachable code, and `rescale` had never
+/// run on any machine. `wndproc` converts them into this post, which *does* reach the loop,
+/// where `&mut Win` is in hand and no raw pointer has to cross into the window procedure.
+///
+/// A distinct `WM_APP` offset rather than re-posting `WM_DPICHANGED` itself: re-posting it
+/// would have `DispatchMessageW` hand it back to `wndproc`, which would post it again.
+const WM_OVERLAY_RESCALE: u32 = WM_APP + 2;
+
 /// Redraw timer id.
 const TIMER_ANIMATE: usize = 1;
 
@@ -301,7 +314,16 @@ fn message_loop(win: &mut Win, rx: &Receiver<Command>) {
             // Either the DPI changed under the window, or a monitor was added, removed or
             // rearranged. Both invalidate the render target's scale and the pill's
             // position, and both are §9.6's subject matter.
-            WM_DPICHANGED | WM_DISPLAYCHANGE => rescale(win),
+            //
+            // Note what is *not* matched here: `WM_DPICHANGED` and `WM_DISPLAYCHANGE`
+            // themselves. They are sent, so they never reach this match — see
+            // `WM_OVERLAY_RESCALE`, which `wndproc` posts on their behalf. Putting them
+            // back would be dead code that reads as a working handler.
+            //
+            // A hotplug sends several of these, so several posts can queue up.
+            // `rebuild_if_needed` no-ops once the renderer already matches, so the repeats
+            // are cheap; deliberately no coalescing flag and no delayed-reposition timer.
+            WM_OVERLAY_RESCALE => rescale(win),
             // A control was clicked. Only reachable when the current state is not
             // click-through — `WS_EX_TRANSPARENT` means these messages go to the window
             // underneath instead, which is why `set_click_through` and `hit_targets` have
@@ -548,17 +570,41 @@ fn rebuild_if_needed(win: &mut Win) {
 
 /// Put the pill at the bottom-centre of the monitor the user is actually looking at.
 ///
-/// The monitor is chosen from the **foreground** window with `MONITOR_DEFAULTTONEAREST`.
-/// Whispr used `MONITOR_DEFAULTTOPRIMARY` (`overlay_win.rs:45`), which parks the overlay on
-/// the primary display no matter which screen the user is typing on — a bug that is
-/// invisible on a laptop and obvious on a desk.
+/// The monitor is chosen from the **foreground** window with `MONITOR_DEFAULTTONEAREST`,
+/// falling back to the overlay's own window when there is no foreground window. Whispr used
+/// `MONITOR_DEFAULTTOPRIMARY` (`overlay_win.rs:45`), which parks the overlay on the primary
+/// display no matter which screen the user is typing on — a bug that is invisible on a
+/// laptop and obvious on a desk.
 fn position(win: &mut Win) {
     let (w, h) = win.renderer.pixel_size();
 
-    // SAFETY: a null handle is accepted and yields the primary monitor, which is the right
-    // fallback when nothing is focused.
-    let monitor: HMONITOR =
-        unsafe { MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONEAREST) };
+    // SAFETY: no arguments; returns null when nothing is focused, which is the case this
+    // function has to be careful about — see below.
+    let foreground = unsafe { GetForegroundWindow() };
+
+    // **Not** `GetForegroundWindow()` unconditionally. A null handle does not mean "nearest
+    // to the overlay": `MonitorFromWindow(NULL, …)` yields the *primary* monitor.
+    //
+    // This is a guard, not a fix for an observed bug — say so plainly, because it was
+    // written while a display-hotplug failure was wrongly attributed to it. The real cause
+    // of that failure was the routing defect described at `WM_OVERLAY_RESCALE`: nothing
+    // called `rescale`, so `position` was never reached during a display change at all, and
+    // a null foreground window could not have been what moved the pill.
+    //
+    // It becomes load-bearing now that the routing works, because `position` runs mid-
+    // transition for the first time. During a hotplug the foreground window is being
+    // relocated and can briefly be null; taking the primary monitor then is wrong in the
+    // worst direction, since on an undock the primary is often the display that just left.
+    // `Blocked`, `Preview` and `Failed` never dismiss themselves, so the result would be a
+    // dictation the user can neither see nor reach — the same unreachable-pill failure as
+    // the stale hit-region defect, arrived at from a different direction.
+    //
+    // Falling back to the overlay's own window is correct because it is always somewhere:
+    // after a display change Windows has already moved it onto a surviving monitor, so
+    // `MONITOR_DEFAULTTONEAREST` on it names a real screen.
+    let anchor = if foreground.is_invalid() { win.hwnd } else { foreground };
+    // SAFETY: `anchor` is a live window handle and NEAREST always returns a valid monitor.
+    let monitor: HMONITOR = unsafe { MonitorFromWindow(anchor, MONITOR_DEFAULTTONEAREST) };
 
     let mut info = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -575,6 +621,26 @@ fn position(win: &mut Win) {
     let margin = scale(BOTTOM_MARGIN_DIP, win.dpi);
     let x = area.left + ((area.right - area.left) - w) / 2;
     let y = area.bottom - margin - h;
+
+    // Where the pill was actually put, and what it was derived from. Off by default and
+    // read from the environment rather than a build flag, so a display-hotplug repro can be
+    // captured on a machine without a rebuild.
+    //
+    // This exists because the hotplug failure cannot be diagnosed by watching the screen:
+    // a pill positioned onto a departed monitor and a pill that failed to render are the
+    // same observation — nothing there — and they have nothing else in common.
+    if std::env::var_os("CAPTURE_OVERLAY_DEBUG_POSITION").is_some() {
+        println!(
+            "  [position] dpi {} pill {w}x{h}px -> ({x},{y})  work \
+             ({},{})-({},{})  anchor {}",
+            win.dpi,
+            area.left,
+            area.top,
+            area.right,
+            area.bottom,
+            if foreground.is_invalid() { "overlay (no foreground window)" } else { "foreground" },
+        );
+    }
 
     // SAFETY: the window exists and this thread owns it.
     unsafe {
@@ -630,14 +696,42 @@ thread_local! {
 
 /// The window procedure.
 ///
-/// Almost empty, and for the reason given at the top of this module: the messages this
-/// window cares about are *posted* to the thread queue, so the loop can handle them with
-/// `Win` to hand. `WM_NCHITTEST` is the exception, because it is **sent** — Windows asks
-/// synchronously and needs the answer before it will deliver anything else.
+/// Almost empty, and for the reason given at the top of this module: most of the messages
+/// this window cares about are *posted* to the thread queue, so the loop can handle them
+/// with `Win` to hand. The exceptions are the messages Windows **sends**, which never reach
+/// `GetMessageW` as an `MSG` and so have to be dealt with here:
+///
+/// - `WM_NCHITTEST` — answered on the spot. Windows asks synchronously and needs the reply
+///   before it will deliver anything else.
+/// - `WM_DPICHANGED` / `WM_DISPLAYCHANGE` — converted into a posted `WM_OVERLAY_RESCALE`,
+///   because the response needs `&mut Win`, which only the loop holds.
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_NCHITTEST {
         return nc_hit_test(hwnd, lp);
     }
+
+    // The DPI changed under this window, or a monitor was added, removed or rearranged.
+    //
+    // `lParam` carries a suggested window `RECT` for `WM_DPICHANGED`, and MSDN expects an
+    // application to adopt it. This overlay deliberately ignores it: the pill is not a
+    // document window the user positioned, it is anchored to the bottom centre of a monitor
+    // work area, and `position()` recomputes that from `GetMonitorInfoW` at the new scale.
+    // Adopting the suggestion would scale the *old* rectangle, which is only the right
+    // answer while the window is already where it belongs.
+    if msg == WM_DPICHANGED || msg == WM_DISPLAYCHANGE {
+        // SAFETY: posting an application-defined message with no pointer payload, to the
+        // queue of the thread that owns this window — which is the thread running
+        // `message_loop`. A failed post means the window is going away, which is fine.
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_OVERLAY_RESCALE, WPARAM(0), LPARAM(0));
+        }
+        if msg == WM_DPICHANGED {
+            return LRESULT(0); // handled
+        }
+        // `WM_DISPLAYCHANGE` still goes on to `DefWindowProcW`: it is a broadcast, and
+        // swallowing it is not this window's call to make.
+    }
+
     // SAFETY: forwarding unhandled messages, which is what a window procedure must do.
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
@@ -716,5 +810,102 @@ mod tests {
             None,
             "the stale scale does not — this is the pill that cannot be clicked or cleared"
         );
+
+        // The same property at 125%, which is the pair the hardware run actually exercised
+        // (96 → 120 on this machine). Pinned separately because the miss is not guaranteed
+        // by the 150% case: the smaller the scale change, the closer the stale reading lands
+        // to the real control, and at some factor it stops missing. See the commentary in
+        // `DECISIONS.md` — at 1.25x a click on the *left edge* of `Paste anyway` reads, under
+        // a stale 96, as a click on `Dismiss`, so `nc_hit_test` would answer `HTCLIENT` and
+        // mask the defect. The centre, which is where a user aims, still misses.
+        let cx = (((paste.left + paste.right) / 2.0) * 1.25) as i32;
+        let cy = (((paste.top + paste.bottom) / 2.0) * 1.25) as i32;
+        assert_eq!(state.hit_test(cx, cy, 120), Some(Hit::PasteAnyway), "fresh at 125%");
+        assert_eq!(state.hit_test(cx, cy, 96), None, "stale at 125% misses at the centre");
+    }
+
+    /// The wiring test. `a_stale_scale_makes_a_control_unclickable` above calls `rescale`
+    /// through its own arithmetic, and `rescale` itself was reachable only from a match arm
+    /// that Windows never triggered — so every test in this file passed while the DPI
+    /// handling had never once run. A test for a function is not a test for its wiring.
+    ///
+    /// What this asserts is the half that was broken: that a **sent** `WM_DPICHANGED` or
+    /// `WM_DISPLAYCHANGE` leaves a **posted** `WM_OVERLAY_RESCALE` in the queue, where
+    /// `message_loop` can see it. It runs against a throwaway message-only window on the
+    /// test thread, so it needs no monitor, no scaling change and no hardware — the
+    /// conditions that made this defect expensive to observe in the first place.
+    #[test]
+    fn a_sent_display_message_is_reposted_to_the_loop() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            HWND_MESSAGE, PM_REMOVE, PeekMessageW, SendMessageW,
+        };
+
+        // SAFETY: retrieving this module's own instance handle.
+        let instance = unsafe { GetModuleHandleW(None) }.expect("module handle");
+        let class = w!("CaptureOverlayRoutingTest");
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(wndproc),
+            hInstance: instance.into(),
+            lpszClassName: class,
+            ..Default::default()
+        };
+        // SAFETY: `wc` is fully initialised and `class` is a static wide string.
+        unsafe { RegisterClassExW(&wc) };
+
+        // A message-only window: it has a queue and a window procedure, and can never be
+        // drawn, so a test run cannot flash anything on the user's screen.
+        // SAFETY: the class was just registered.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                class,
+                PCWSTR::null(),
+                Default::default(),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                Some(instance.into()),
+                None,
+            )
+        }
+        .expect("message-only window");
+
+        // Take anything already queued, so the assertions below cannot read a stale post.
+        let mut msg = MSG::default();
+        // SAFETY: `msg` is a valid out-parameter and `hwnd` is a live window.
+        while unsafe { PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE) }.as_bool() {}
+
+        let rescale_was_posted = |hwnd| {
+            let mut msg = MSG::default();
+            // SAFETY: `msg` is a valid out-parameter; the filter matches one message id.
+            unsafe {
+                PeekMessageW(&mut msg, Some(hwnd), WM_OVERLAY_RESCALE, WM_OVERLAY_RESCALE, PM_REMOVE)
+            }
+            .as_bool()
+        };
+
+        for (msg_id, name) in [(WM_DPICHANGED, "WM_DPICHANGED"), (WM_DISPLAYCHANGE, "WM_DISPLAYCHANGE")]
+        {
+            // SAFETY: a live window of a class whose procedure is `wndproc`. Same-thread,
+            // so this reaches the procedure the way Windows delivers it — synchronously,
+            // bypassing the queue, which is precisely why the loop could not see it.
+            unsafe { SendMessageW(hwnd, msg_id, None, None) };
+            assert!(
+                rescale_was_posted(hwnd),
+                "{name} left no WM_OVERLAY_RESCALE in the queue, so `rescale` will never run"
+            );
+        }
+
+        // Negative control: the conversion is specific to those two, not a blanket repost.
+        // SAFETY: as above.
+        unsafe { SendMessageW(hwnd, WM_TIMER, None, None) };
+        assert!(!rescale_was_posted(hwnd), "an unrelated message asked for a rescale");
+
+        // SAFETY: the window was created on this thread and is not used afterwards.
+        unsafe { let _ = DestroyWindow(hwnd); };
     }
 }
