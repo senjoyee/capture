@@ -382,7 +382,9 @@ fn apply(win: &mut Win, state: OverlayState) {
         return;
     }
 
-    position(win);
+    // Foreground, because this is the moment the pill is being shown: the window with focus
+    // is approximately the window the text is going into, so that is the screen to appear on.
+    position(win, Anchor::Foreground);
     redraw(win);
     // SHOWNOACTIVATE, not SHOW: taking focus here would make the overlay the foreground
     // window and G2 would then refuse every injection.
@@ -550,7 +552,10 @@ fn rescale(win: &mut Win) {
     // interactive states unclickable after a scaling change — see `publish_hit_regions`.
     publish_hit_regions(win);
     if win.state.is_visible() {
-        position(win);
+        // Overlay, not foreground. A scaling change is not a reason to relocate a pill that
+        // is already up, and `win.dpi` was just read from *this* window's monitor — placing
+        // it on someone else's would size it for one screen and put it on another.
+        position(win, Anchor::Overlay);
         redraw(win);
     }
 }
@@ -568,43 +573,73 @@ fn rebuild_if_needed(win: &mut Win) {
     }
 }
 
-/// Put the pill at the bottom-centre of the monitor the user is actually looking at.
+/// Which window's monitor the pill is placed on.
 ///
-/// The monitor is chosen from the **foreground** window with `MONITOR_DEFAULTTONEAREST`,
-/// falling back to the overlay's own window when there is no foreground window. Whispr used
-/// `MONITOR_DEFAULTTOPRIMARY` (`overlay_win.rs:45`), which parks the overlay on the primary
-/// display no matter which screen the user is typing on — a bug that is invisible on a
-/// laptop and obvious on a desk.
-fn position(win: &mut Win) {
+/// A parameter rather than a rule baked into `position`, because the two callers genuinely
+/// want different answers and the single rule was wrong for one of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Anchor {
+    /// The window the user is working in. Correct when a state is first **shown**: the
+    /// foreground window is approximately the injection target, so the pill appears on the
+    /// screen the user is typing on.
+    Foreground,
+    /// The overlay itself — stay on whichever monitor the pill is already on. Correct on a
+    /// **rescale**, where the pill is not being newly shown and there is no reason for a
+    /// scaling change to relocate it.
+    Overlay,
+}
+
+/// Resolve an [`Anchor`] into the window handle to measure from.
+///
+/// Split out from `position` so the choice can be tested without a window, a monitor or a
+/// scaling change. It only selects between handles and never dereferences one, which is why
+/// the tests can pass fabricated values.
+fn anchor_window(anchor: Anchor, foreground: HWND, overlay: HWND) -> HWND {
+    match anchor {
+        // A null handle does not mean "nearest to the overlay": `MonitorFromWindow(NULL, …)`
+        // yields the *primary* monitor. During a hotplug the foreground window is being
+        // relocated and can briefly be null, and taking the primary then is wrong in the
+        // worst direction — on an undock the primary is often the display that just left.
+        // `Blocked`, `Preview` and `Failed` never dismiss themselves, so the result would be
+        // a dictation the user can neither see nor reach.
+        //
+        // The overlay's own window is the right fallback because it is always somewhere:
+        // after a display change Windows has already moved it onto a surviving monitor.
+        Anchor::Foreground if !foreground.is_invalid() => foreground,
+        _ => overlay,
+    }
+}
+
+/// Put the pill at the bottom-centre of a monitor, chosen per [`Anchor`].
+///
+/// `MONITOR_DEFAULTTONEAREST` throughout. Whispr used `MONITOR_DEFAULTTOPRIMARY`
+/// (`overlay_win.rs:45`), which parks the overlay on the primary display no matter which
+/// screen the user is typing on — a bug that is invisible on a laptop and obvious on a desk.
+///
+/// **Why the anchor is a parameter.** `rescale` used to reach this function with the
+/// foreground rule still in force, and that made the overlay disagree with itself: `rescale`
+/// sets `win.dpi` from the overlay's **own** monitor (`GetDpiForWindow(win.hwnd)`) and then
+/// placed the pill on the *foreground* window's monitor, which may have a different DPI.
+/// Observed on hardware — changing the secondary monitor's scaling moved the pill to the
+/// primary, because the Settings window doing the changing was the foreground window. The
+/// pill was sized at 96 and placed on a 120 screen, which guarantees a wrong-sized frame and
+/// forces a corrective second pass. Anchoring to `win.hwnd` on that path makes the size and
+/// the destination agree by construction.
+fn position(win: &mut Win, anchor: Anchor) {
     let (w, h) = win.renderer.pixel_size();
 
-    // SAFETY: no arguments; returns null when nothing is focused, which is the case this
-    // function has to be careful about — see below.
-    let foreground = unsafe { GetForegroundWindow() };
+    // Asked for only when it will be used: on the rescale path there is no foreground lookup
+    // at all, so nothing can re-anchor by accident even if this function grows.
+    let foreground = match anchor {
+        // SAFETY: no arguments; returns null when nothing is focused, which `anchor_window`
+        // handles rather than passing on to `MonitorFromWindow`.
+        Anchor::Foreground => unsafe { GetForegroundWindow() },
+        Anchor::Overlay => HWND::default(),
+    };
+    let handle = anchor_window(anchor, foreground, win.hwnd);
 
-    // **Not** `GetForegroundWindow()` unconditionally. A null handle does not mean "nearest
-    // to the overlay": `MonitorFromWindow(NULL, …)` yields the *primary* monitor.
-    //
-    // This is a guard, not a fix for an observed bug — say so plainly, because it was
-    // written while a display-hotplug failure was wrongly attributed to it. The real cause
-    // of that failure was the routing defect described at `WM_OVERLAY_RESCALE`: nothing
-    // called `rescale`, so `position` was never reached during a display change at all, and
-    // a null foreground window could not have been what moved the pill.
-    //
-    // It becomes load-bearing now that the routing works, because `position` runs mid-
-    // transition for the first time. During a hotplug the foreground window is being
-    // relocated and can briefly be null; taking the primary monitor then is wrong in the
-    // worst direction, since on an undock the primary is often the display that just left.
-    // `Blocked`, `Preview` and `Failed` never dismiss themselves, so the result would be a
-    // dictation the user can neither see nor reach — the same unreachable-pill failure as
-    // the stale hit-region defect, arrived at from a different direction.
-    //
-    // Falling back to the overlay's own window is correct because it is always somewhere:
-    // after a display change Windows has already moved it onto a surviving monitor, so
-    // `MONITOR_DEFAULTTONEAREST` on it names a real screen.
-    let anchor = if foreground.is_invalid() { win.hwnd } else { foreground };
-    // SAFETY: `anchor` is a live window handle and NEAREST always returns a valid monitor.
-    let monitor: HMONITOR = unsafe { MonitorFromWindow(anchor, MONITOR_DEFAULTTONEAREST) };
+    // SAFETY: `handle` is a live window handle and NEAREST always returns a valid monitor.
+    let monitor: HMONITOR = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONEAREST) };
 
     let mut info = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -638,7 +673,14 @@ fn position(win: &mut Win) {
             area.top,
             area.right,
             area.bottom,
-            if foreground.is_invalid() { "overlay (no foreground window)" } else { "foreground" },
+            // Naming the *path*, not just the outcome. The previous label said only
+            // "foreground", which is what made the rescale-time re-anchoring take a hardware
+            // session to spot: every line looked the same as a legitimate show.
+            match (anchor, foreground.is_invalid()) {
+                (Anchor::Foreground, false) => "foreground",
+                (Anchor::Foreground, true) => "overlay (no foreground window)",
+                (Anchor::Overlay, _) => "overlay (rescale)",
+            },
         );
     }
 
@@ -822,6 +864,45 @@ mod tests {
         let cy = (((paste.top + paste.bottom) / 2.0) * 1.25) as i32;
         assert_eq!(state.hit_test(cx, cy, 120), Some(Hit::PasteAnyway), "fresh at 125%");
         assert_eq!(state.hit_test(cx, cy, 96), None, "stale at 125% misses at the centre");
+    }
+
+    /// The anchor choice, pinned without a window, a monitor or a scaling change — which is
+    /// what it took to find it in the first place.
+    ///
+    /// The finding this guards: on hardware, changing the **secondary** monitor's scaling
+    /// moved the pill to the **primary**, because `rescale` reached `position` with the
+    /// foreground rule still in force and the Settings window performing the change was the
+    /// foreground window. The pill was then sized from one monitor and placed on another.
+    ///
+    /// **What this does not cover, deliberately stated:** that `rescale` actually *passes*
+    /// `Anchor::Overlay`. That is wiring, and this file has already been bitten once by
+    /// mistaking a test for a function for a test of its wiring — see
+    /// `a_sent_display_message_is_reposted_to_the_loop`. The wiring is observable instead in
+    /// the `CAPTURE_OVERLAY_DEBUG_POSITION` trace, which now prints `overlay (rescale)`
+    /// rather than `foreground` on that path, and is checked on hardware during the §9.6 walk.
+    #[test]
+    fn a_rescale_anchors_to_the_overlay_and_a_show_anchors_to_the_foreground() {
+        // Opaque stand-ins. `anchor_window` only selects between handles and never
+        // dereferences one, so these values never reach Windows.
+        let foreground = HWND(1 as *mut std::ffi::c_void);
+        let overlay = HWND(2 as *mut std::ffi::c_void);
+
+        assert_eq!(
+            anchor_window(Anchor::Foreground, foreground, overlay),
+            foreground,
+            "showing a state follows the window the user is working in"
+        );
+        assert_eq!(
+            anchor_window(Anchor::Overlay, foreground, overlay),
+            overlay,
+            "a rescale stays put even with a foreground window available — this is the \
+             re-anchoring that moved the pill onto the monitor Settings happened to be on"
+        );
+        assert_eq!(
+            anchor_window(Anchor::Foreground, HWND::default(), overlay),
+            overlay,
+            "a null foreground window falls back to the overlay, not to the primary monitor"
+        );
     }
 
     /// The wiring test. `a_stale_scale_makes_a_control_unclickable` above calls `rescale`

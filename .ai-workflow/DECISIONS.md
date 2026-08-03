@@ -1515,3 +1515,77 @@ Applies To:
 - Open, unfixed: `position()`'s transient work-area read, above
 - The standing rule this cost: before adding a message to `message_loop`'s match, check MSDN
   for the word "sent"
+
+---
+
+### 2026-08-03 - `position()` takes its anchor as a parameter; a rescale no longer follows focus
+
+Decision: `position()` gains an `Anchor` parameter. `apply()` passes `Anchor::Foreground` and
+keeps the behaviour it has always had. `rescale()` passes `Anchor::Overlay`, so a scaling or
+display change places the pill on the monitor it is already on rather than on whichever window
+happens to hold focus at that instant.
+
+**Observed on hardware, and it is not what anyone would predict:** changing the **secondary**
+monitor's scaling moved the pill to the **primary**. From the trace recorded in the previous
+entry, lines 2 and 3 both compute `work (0,0)-(1920,1140)` — the primary — while the walker's
+terminal was on the secondary.
+
+Cause, established without any message-ordering assumptions: `position()` derived the monitor
+from `GetForegroundWindow()` **every time it ran**, including when reached from `rescale()`.
+During a Settings-driven scaling change the foreground window is the Settings app, so the pill
+followed Settings. Both lines report `anchor foreground` and neither names the terminal's
+monitor. That is the whole proof, and *which* application held focus does not need establishing
+for it to hold.
+
+**The one alternative explanation is ruled out from the code, not by argument.** `WM_DPICHANGED`
+hands the application a suggested `RECT` in `lParam`, so an application that adopted it would be
+a second candidate mover. `wndproc` deliberately ignores the suggestion and recomputes from
+`GetMonitorInfoW`, which leaves `position()` as the only thing that can move the pill.
+
+**The case for changing it is self-consistency, which is checkable, not "should the pill follow
+the user's attention", which is taste and would lose.** `rescale()` sets `win.dpi` from the
+overlay's **own** monitor (`GetDpiForWindow(win.hwnd)`) and then called `position()`, which
+could place the window on a monitor with a different DPI. Line 2 of that trace is exactly that
+— sized at 96 and placed on a 120 screen — which guarantees a wrong-sized frame and forces the
+corrective third pass. Anchoring to `win.hwnd` on the rescale path makes the size and the
+destination agree by construction, and removes one of the two round trips.
+
+`apply()` keeps foreground anchoring because that is the moment it is genuinely right: the pill
+is being newly shown, and the foreground window is approximately the injection target G2 bound
+at record start. Whispr's `MONITOR_DEFAULTTOPRIMARY` defect (`overlay_win.rs:45`) is what that
+path exists to avoid, and it stays hardware-verified and untouched.
+
+Alternatives considered:
+
+- **Split `position()` into two functions, one per anchor.** Rejected: they would share every
+  line of the work-area and centring arithmetic, and a second copy of layout arithmetic is
+  precisely where the drawn control and the clickable control start to drift — the reason
+  `centred_row()` is shared by `Blocked` and `Failed`.
+- **Store the anchor on `Win` and let `position()` read it.** Rejected: action at a distance.
+  The caller knows which situation it is in; a field would let the two paths get out of step
+  with no compiler error.
+- **Reposition on focus change as well, so the pill always tracks the user.** Rejected as out of
+  scope and probably wrong: a pill that migrates while the user is reading it is worse than one
+  that stays where it appeared, and §8.1 does not ask for it.
+
+Tradeoff, stated because this fix is narrower than it may read: a state shown while monitor A
+was foreground **still stays on A** if the user then moves focus to monitor B. Nothing
+repositions the pill on a focus change, and this decision does not add anything that does. What
+it removes is *rescales* re-anchoring, which was strictly worse than the focus-change case — it
+re-decided the destination at a moment when the user had not asked for anything to move.
+
+Verification: `anchor_window()` is split out so the choice can be tested with no window, no
+monitor and no scaling change. `a_rescale_anchors_to_the_overlay_and_a_show_anchors_to_the_foreground`
+was **confirmed to fail with the old rule restored** and pass with the new one. It covers the
+decision but not the wiring — that `rescale` actually passes `Anchor::Overlay` — because this
+file has already been bitten once by mistaking a test for a function for a test of its wiring.
+The wiring is observable instead in the trace: `CAPTURE_OVERLAY_DEBUG_POSITION` now prints
+`overlay (rescale)` rather than `foreground` on that path. The old label said only `foreground`
+for every case, which is a large part of why the re-anchoring took a hardware session to spot.
+
+Applies To:
+- `capture-overlay::window` — `Anchor`, `anchor_window`, `position`, `apply`, `rescale`
+- `PRODUCT.md` §9 open question 6; subsumes the walk item "focus on monitor A while a state is
+  shown with monitor B foreground", which turned out to understate the problem
+- Unchanged and still open: `position()`'s transient work-area read, recorded in the previous
+  entry
