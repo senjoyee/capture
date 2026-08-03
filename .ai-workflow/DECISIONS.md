@@ -1583,9 +1583,29 @@ The wiring is observable instead in the trace: `CAPTURE_OVERLAY_DEBUG_POSITION` 
 `overlay (rescale)` rather than `foreground` on that path. The old label said only `foreground`
 for every case, which is a large part of why the re-anchoring took a hardware session to spot.
 
+**This settles the anchor question for `WM_DPICHANGED` and only partly for `WM_DISPLAYCHANGE`.
+Do not read it as having settled both.** `rescale()` runs on either. On a scaling change the
+self-consistency argument above is complete: the window has not moved, so `win.hwnd`'s rect is
+current and anchoring to it is exactly right. On a **display change** — the undock case —
+`win.hwnd`'s rect is whatever Windows left it at mid-transition, which is precisely the moment
+the previous entry's 18-line trace shows the layout is unsettled. The rule this replaced had an
+accidental virtue there that is worth naming: the foreground window is a *live* window the shell
+has already relocated onto a surviving monitor, whereas the overlay's own rect may be stale.
+
+Not changed back, for two reasons. `MONITOR_DEFAULTTONEAREST` on a rect that is partly off the
+desktop still returns a real monitor, so the failure mode degrades to "wrong monitor" rather
+than "pill nowhere" — and the foreground rule's failure mode on that path is a null handle
+resolving to the primary, which on an undock is often the display that just left. Both are worse
+than the other in different conditions, and choosing between them on reasoning alone is how the
+last two misdiagnoses in this file happened.
+
+So: **the hotplug walk now tests the anchor choice and the transient work-area read together,
+and it is the experiment that decides this.** Run it with `CAPTURE_OVERLAY_DEBUG_POSITION=1` and
+read the `anchor` label, which now names the path.
+
 Applies To:
 - `capture-overlay::window` — `Anchor`, `anchor_window`, `position`, `apply`, `rescale`
 - `PRODUCT.md` §9 open question 6; subsumes the walk item "focus on monitor A while a state is
   shown with monitor B foreground", which turned out to understate the problem
 - Unchanged and still open: `position()`'s transient work-area read, recorded in the previous
-  entry
+  entry — and now entangled with this decision on the `WM_DISPLAYCHANGE` path, see above
