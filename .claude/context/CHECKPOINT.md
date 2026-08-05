@@ -149,6 +149,16 @@ Phase 4 decisions (full reasoning in `DECISIONS.md` 2026-08-05 and `PHASE4-PLAN.
   line ~639/655 (the retry)**. This is a live drift hazard; the retry path has been caught once.
 - **Dependency direction: `metrics` may import `transform`; `transform` must never import
   `metrics`.** Transform is pure, metrics is downstream diagnostics.
+- **The correction distance ladder is keyed on the shorter of the term and the span** — a
+  deliberate tightening of the plan, because the plan's reading lets the ordinary word *software*
+  be absorbed into `SoftwareOne`. **Step 12 must include this in its threshold record.**
+- **Two words are one span only when separated by whitespace alone** — otherwise a phrase
+  replacement silently eats the comma in "data, lake".
+- **A span and a term may disagree on word count at a one-edit budget** — the misplaced space
+  (`SoftwareOne` heard as "software one") is the common real failure; looser reaches ordinary speech.
+- **No English lexicon in 4a**, so a one-edit correction can hit a real word (`Slack` puts *stack*
+  in reach). Pinned by a test rather than hidden. **The corpus cannot check this** — the extracted
+  history has no vocabulary attached, so there is nothing to measure a false-positive rate against.
 
 Earlier decisions worth not re-deriving are in `DECISIONS.md`. The `Failed`-state set (why
 `Failed { reason, retryable }` rather than a `Retry` meaning two things, why retry is in-session
@@ -208,6 +218,11 @@ All committed; the working tree is clean.
 - `warning: unsafe block missing a safety comment` (clippy `undocumented_unsafe_blocks`) → the
   `// SAFETY:` comment must be on the line **immediately preceding** the `unsafe` block, not above
   the enclosing `match` or `let`. Move it inside the arm.
+- `error: pathspec 'software' did not match any file(s) known to git` → a `git commit -m @'...'@`
+  PowerShell here-string whose message contained **double quotes**. The here-string itself is fine;
+  the quotes are re-parsed when the argument reaches the native executable, splitting the message
+  into pathspecs. **Write the message to a file in the scratchpad and use `git commit -F <path>`.**
+  Applies to every multi-line commit message in this repo, since they all quote example sentences.
 - **A `cp` of the extracted corpus file was blocked by the permission classifier.** Correct
   behaviour — it is private dictation data. Do not work around it. The two non-private files
   (plan, script) copied fine on a second, narrower command.
