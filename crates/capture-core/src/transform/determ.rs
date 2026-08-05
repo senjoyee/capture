@@ -146,8 +146,13 @@ pub struct Rewrite {
 /// treated as one break — because the cue is *spoken*, and neither the user's capitalisation
 /// nor the transcriber's punctuation should decide whether it fires. The **expansion is
 /// inserted exactly as written**: it is the one string in the transcript the user typed
-/// themselves rather than said, so nothing here re-cases or re-punctuates it. Sentence
-/// capitalisation is a later step's job.
+/// themselves rather than said, so nothing *here* re-cases or re-punctuates it.
+///
+/// **That promise is this function's alone, and the pipeline does not extend it.** Read
+/// [`crate::transform::Pipeline`] before relying on it: the two stages that run after this
+/// one see a plain string with no record of which part of it was expanded, so they treat an
+/// expansion like any other words. A lowercase expansion at the start of a transcript gains
+/// a sentence capital. That is recorded behaviour, not an oversight.
 ///
 /// ## The false-positive guard, which is the whole difficulty
 ///

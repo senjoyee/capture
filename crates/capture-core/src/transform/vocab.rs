@@ -55,7 +55,7 @@ impl Vocabulary {
     pub fn parse(text: &str) -> Vocabulary {
         let mut terms: Vec<Term> = Vec::new();
 
-        for line in text.lines().filter_map(content_of) {
+        for line in without_bom(text).lines().filter_map(content_of) {
             if !terms.iter().any(|term| term.text == line) {
                 terms.push(Term { text: line.to_string() });
             }
@@ -102,7 +102,7 @@ impl Snippets {
     pub fn parse(text: &str) -> Snippets {
         let mut entries: Vec<Snippet> = Vec::new();
 
-        for line in text.lines().filter_map(content_of) {
+        for line in without_bom(text).lines().filter_map(content_of) {
             let Some((cue, expansion)) = line.split_once('=') else {
                 continue;
             };
@@ -120,6 +120,21 @@ impl Snippets {
 
         Snippets { entries }
     }
+}
+
+/// Drops a byte order mark from the front of a file's contents.
+///
+/// Notepad's "UTF-8 with BOM" is the default in some of its Save As dialogs, and it is the
+/// editor a user is most likely to write a word list in. The mark is U+FEFF, which has not
+/// counted as whitespace since Unicode 4.0.1, so it survives `str::trim` and silently
+/// welds itself to the first term: the file's first line — usually its most important —
+/// then matches nothing, with no visible cause.
+///
+/// Stripped once for the whole file rather than per line, because only the first line can
+/// carry one, and doing it here rather than in the caller means Phase 6's settings store
+/// inherits the fix instead of having to rediscover it.
+fn without_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
 }
 
 /// The content of a line, or `None` if the line is blank or a comment.
@@ -234,6 +249,20 @@ mod tests {
     }
 
     #[test]
+    fn a_byte_order_mark_does_not_weld_itself_to_the_first_term() {
+        let vocabulary = Vocabulary::parse("\u{feff}Kubernetes\nAzure");
+
+        assert_eq!(vocabulary.terms[0].text, "Kubernetes");
+    }
+
+    #[test]
+    fn a_byte_order_mark_does_not_weld_itself_to_the_first_cue() {
+        let snippets = Snippets::parse("\u{feff}sig = Joyee");
+
+        assert_eq!(snippets.entries[0].cue, "sig");
+    }
+
+    #[test]
     fn a_repeated_term_collapses_to_its_first_appearance() {
         let vocabulary = Vocabulary::parse("Azure\nKubernetes\nAzure");
 
@@ -295,6 +324,19 @@ mod tests {
         assert_eq!(snippets.entries.len(), 1);
         assert_eq!(snippets.entries[0].cue, "you know");
         assert_eq!(snippets.entries[0].expansion, "");
+    }
+
+    #[test]
+    fn an_expansion_cannot_contain_a_line_break_which_is_a_format_limit() {
+        let snippets = Snippets::parse("sig = Regards\nJoyee");
+
+        // "Joyee" is a second line with no `=`, so it is skipped as a half-typed entry.
+        // The canonical snippet — an email signature — is therefore not writable in this
+        // format. Recorded rather than fixed: an escape sequence or a block syntax is a
+        // format decision that belongs with Phase 6's settings store, and inventing one
+        // here would leave two formats to migrate instead of one.
+        assert_eq!(snippets.entries.len(), 1);
+        assert_eq!(snippets.entries[0].expansion, "Regards");
     }
 
     #[test]

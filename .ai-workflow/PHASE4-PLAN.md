@@ -191,6 +191,27 @@ DECISIONS.md, 2026-08-05, not as an omission.** Done.
 In 4a the refiner is always `None`, outcome always `Disabled`. The enum exists now so 4b adds no
 new shape. Order in `run`: snippets → dictionary → mechanical → (4b) signals → refine → validate.
 
+**AS BUILT, `transform/mod.rs` is authoritative and is three fields smaller than the list above.
+See `DECISIONS.md`, 2026-08-05, "The pipeline entry point". The order is exactly as written; the
+shape is not.** Rule applied: build a type now only if 4a fully determines its contents.
+1. **No `refiner` field.** `TextRefiner` is Step 8. It would also force `Pipeline<'a>`, and that
+   lifetime spreads to every holder for a field always `None`. Step 8 picks the ownership.
+2. **No `signals` field on `Report`.** `SignalSet`'s thresholds are Step 9's *output*; a
+   placeholder now is a guess Step 9 deletes. Same for `RefineOutcome::Rejected(Rejection)`, which
+   would need Step 10's `Rejection` — the other four variants are built.
+3. **No `ctx` argument to `run`.** Nothing in 4a reads one, and Step 6 would have to construct one
+   at both `dictate.rs` call sites — the drift hazard this plan already flags. Add it with the step
+   that reads it.
+
+**Also settled here, and Step 4's entry left it open:** the dictionary and mechanical passes **do**
+reach inside a snippet expansion — recorded, not fixed, because span tracking means remapping byte
+ranges through three passes. Indentation on an expansion's second line is the only visible loss. A
+**finding**: the snippet format is one entry per line, so an expansion **cannot contain a line
+break** — an email signature is not writable today, and that format decision belongs to Phase 6.
+
+Two cheap-now cleanups taken here: the three per-stage functions are no longer re-exported
+(`Pipeline::run` is the entry point), and a leading UTF-8 BOM is stripped in both parsers.
+
 ## Step 6 — Wire 4a into the harness at BOTH call sites
 **File:** `crates/capture-overlay/examples/dictate.rs`.
 One `polish()` helper, called from **line 289 (first attempt) and line 639 (retry)**. Two copies of

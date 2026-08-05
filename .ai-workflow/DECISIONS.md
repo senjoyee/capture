@@ -1982,3 +1982,108 @@ Applies To:
 - `PRODUCT.md` §7.4.2 — "number and date normalization" is **deferred, not delivered**
 - Does **not** authorise 4b, and does not close Phase 4
 - Supersedes nothing
+
+---
+
+### 2026-08-05 - The pipeline entry point ships without the three 4b-shaped fields the plan gives it, and the later passes are allowed to reach inside a snippet expansion
+
+Decision: `transform::Pipeline` is built as `PHASE4-PLAN.md` Step 5 describes it, minus three
+things, and with the open question Step 4 filed for it answered as "record it, do not protect it".
+
+**Three fields the plan specifies are deliberately not built.** The rule applied: build a type now
+only if 4a fully determines its contents.
+
+1. **`refiner: Option<&dyn TextRefiner>` is absent.** `TextRefiner` is Step 8, which is not
+   authorised. The borrow is the larger objection: the field makes the struct `Pipeline<'a>`, and
+   that lifetime spreads to everything that holds one — paid in full, in 4a, for a field that would
+   always be `None`. Step 8 chooses between `&dyn`, `Box` and `Arc` when there is an implementation
+   to hold, which is when the choice can be made on evidence.
+2. **`signals` is absent from `Report`.** `SignalSet`'s thresholds are the *output* of Step 9's
+   measurement over the corpus. A placeholder written now is a guess that Step 9 deletes.
+3. **`ctx` is absent from `run`.** Nothing in 4a reads one, and constructing one would have to
+   happen at both `dictate.rs` call sites — the exact place the plan flags as this phase's drift
+   hazard. The argument arrives with the step that reads it.
+
+**`RefineOutcome` is built, and is the deliberate exception**, because 4a does settle it: the answer
+in 4a is always `Disabled`. Having the field present means 4b widens an enum rather than changing
+the shape of every report after the harness has started reading it. Its `Rejected(Rejection)`
+variant is left out for reason 2 above — `Rejection`'s variants are Step 10's output. Adding a
+variant later costs a match arm inside this crate; guessing its payload now costs a migration.
+
+**The open question from the Step 4 entry above is answered: the deterministic passes may re-case
+and re-punctuate a snippet expansion, and this is recorded rather than fixed.** `expand_snippets`
+hands on a plain string with no record of which span it inserted, so the two stages after it treat
+an expansion like any other words. A lowercase expansion at a sentence start gains a capital
+(`the_mechanical_pass_reaches_inside_a_snippet_expansion`), and a word inside one that is within
+the correction budget of a vocabulary term is rewritten
+(`the_dictionary_reaches_inside_a_snippet_expansion`) — which also discharges the second constraint
+Step 3 carried forward, in the same direction.
+
+Protecting the spans means carrying byte ranges through three rewriting passes and remapping them
+in each, changing four functions that 29 tests currently pin. The harm bought by that is small and
+was measured against the code rather than assumed:
+
+- The capital pass already leaves alone any word holding a capital **anywhere**, so a deliberately
+  cased expansion survives untouched (`a_deliberately_cased_expansion_survives`).
+- A paragraph break inside an expansion survives (`a_paragraph_break_inside_an_expansion_survives`).
+- Collapsing a double space is invisible.
+- **Indentation on an expansion's second line is dropped** — the one visible loss, pinned by
+  `indentation_inside_an_expansion_is_flattened_which_is_known_and_accepted`.
+
+**And the case that motivated the worry is not reachable at all today.** Writing the test found it:
+the snippet file format is one `cue = expansion` per line, so **an expansion cannot contain a line
+break**, and the canonical multi-line snippet — an email signature — is not writable. Pinned by
+`an_expansion_cannot_contain_a_line_break_which_is_a_format_limit`. The two multi-line tests
+therefore build their `Snippets` directly rather than parsing, so that what the pipeline will do to
+a signature is known before Phase 6 makes one expressible, instead of being discovered by the user
+whose signature arrives flattened. **An escape sequence or block syntax is a format decision that
+belongs with Phase 6's settings store**; inventing one here would leave two formats to migrate.
+
+**Two smaller decisions, both taken now because they are cheap now and awkward after Step 6.**
+
+- **The three per-stage functions are no longer public.** `expand_snippets`, `correct_terms`,
+  `mechanical_fixes` and `Rewrite` are dropped from `transform/mod.rs`'s re-exports; `mod determ` is
+  private, so they become crate-internal without any edit to `determ.rs`. `Pipeline::run` is the
+  entry point, and the order of the three stages is not a caller's choice. `MechanicalPolicy` stays
+  public because `Policy` exposes it.
+- **A leading UTF-8 byte order mark is now stripped in `Vocabulary::parse` and `Snippets::parse`.**
+  U+FEFF has not counted as whitespace since Unicode 4.0.1, so it survives `str::trim` and welds
+  itself to the first term of the file — usually its most important — which then matches nothing
+  with no visible cause. Notepad's "UTF-8 with BOM" is the editor this user will most likely save a
+  word list from. Fixed in `parse` rather than in the caller so that Phase 6's settings store
+  inherits it instead of having to rediscover it.
+
+Alternatives considered:
+
+- **Build `signals` and `Rejection` as placeholders so Step 5 matches the plan exactly.** Rejected.
+  The plan's value is its sequencing, not its literal type signatures, and a type whose contents are
+  produced by an unrun measurement step is a guess. A missing type is honest; a wrong one gets built
+  on. This repo's own history is the argument: the prototype's documented model ID and its actual
+  default drifted apart inside one project.
+- **Track expanded byte ranges and protect them.** Rejected on cost against measured harm, above.
+  Revisit if Phase 6 makes multi-line expansions writable *and* a user reports the flattening.
+- **Give `Report` and `RefineOutcome` a `Default`.** Rejected. A report nobody produced would still
+  claim, plausibly and wrongly, that nothing changed and refining was disabled. `Report` is
+  constructed in exactly one place and should stay that way.
+- **Leave the BOM to Step 6's file loader.** Rejected — every future caller, including Phase 6,
+  would have to re-remember it.
+
+Tradeoff: `Pipeline` owns its `Vocabulary` and `Snippets`, so a caller holding large word lists for
+several pipelines clones them. There is one pipeline and the lists are a few hundred lines; the
+lifetime this avoids would have been permanent. Second tradeoff: dropping `ctx` and `refiner` means
+Step 8 changes `run`'s signature and `Pipeline`'s fields rather than only filling them in — accepted,
+because both call sites are in one `polish()` helper by then, which is Step 6's whole point.
+
+Reviewed: the advisor was called before any code was written and set the shape above — it identified
+that the plan's Step 5 cannot compile as written, gave the "only if 4a determines its contents" rule
+for deciding what to build, and required the `normalise_whitespace` newline check before the
+record-versus-protect decision could honestly be called. Writing the tests then found the format
+limit that the reasoning on both sides had assumed away.
+
+Applies To:
+- `capture-core::transform` — `Pipeline`, `Policy`, `Outcome`, `Report`, `RefineOutcome`; 17 tests
+- `capture-core::transform::vocab` — `without_bom`; 3 tests. Workspace **302 → 322**
+- `PHASE4-PLAN.md` Step 5 — carries a pointer to this entry, as Steps 2, 3 and 4 already do
+- **Answers** the open question left for Step 5 by the "Mechanical fixes" entry above, and the
+  correction-inside-an-expansion constraint carried forward from Step 3
+- Does **not** authorise 4b, and does not close Phase 4
