@@ -1,9 +1,10 @@
 # Session checkpoint
 _Updated: 2026-08-05 (twelfth session, Phase 4a Steps 1-4 done) — main_
 
-_**Step 4 is DONE and committed as `931bc28`. Tests 273 → 300, clippy silent.** What it settled is
-item 4a in "Next action"; the full record is `DECISIONS.md`, 2026-08-05, "Mechanical fixes". **Next
-code work is plan Step 5.**_
+_**Step 4 is DONE and committed** (`931bc28`, plus a review follow-up adding the abbreviation
+guard). **Tests 273 → 302, clippy silent.** What it settled is item 4a in "Next action"; the full
+record is `DECISIONS.md`, 2026-08-05, "Mechanical fixes". **Next code work is plan Step 5**, which
+now carries three decisions, not two — see item 5._
 
 _**Working tree is clean and everything below is committed.** The tenth session added seven
 commits: `8afc570` Phase 4 split + corpus measurement, `5d8a5ee` Step 1, `3962d62` the clippy lint
@@ -17,7 +18,7 @@ _**Phase 4a Steps 1, 2 and 3 are COMPLETE and committed.** `transform/vocab.rs` 
 `transform/determ.rs` are written, `mod.rs` and `lib.rs` export them, **273 tests green, clippy
 silent**. The next work is plan Step 4, the mechanical fixes, in the same `determ.rs`._
 
-_**The baseline is 300.** The trap that hid an earlier half-finished state is worth remembering — a
+_**The baseline is 302.** The trap that hid an earlier half-finished state is worth remembering — a
 new module is **not compiled** until its parent has a `mod` line, so `cargo test` returns the old
 count and looks like success. On this repo, **a test count that has not moved is the failure
 signal.** Write the `mod` line in the same edit that creates the file. **Keep this number current:
@@ -63,9 +64,9 @@ Three Phase 3 leftovers, none of them buildable work right now:
 Seven of §8.1's eight states are built and hardware-verified in steady state. The live level meter
 is NOT outstanding — it computes real RMS on the audio consumer thread and draws every frame.
 
-**Tests: 300 workspace-wide** (216 + 19 + 4 + 3 + 17 + 41), all green, clippy silent — the baseline
+**Tests: 302 workspace-wide** (218 + 19 + 4 + 3 + 17 + 41), all green, clippy silent — the baseline
 the rest of Phase 4a must not break. 199 before Phase 4a; Step 1 added 28, Step 2 added 21, Step 3
-added 25, Step 4 added 27.
+added 25, Step 4 added 29.
 
 ---
 
@@ -114,7 +115,11 @@ splits into a deterministic half and a model half".** That entry is the authorit
 Caveat that must be stated honestly and not overclaimed: the likely cause of the zeroes is that the
 transcription model strips disfluency at source, but **this is unverified** — the prototype's source
 is gone, so `raw` cannot be confirmed to be the verbatim STT response. Do not chase it; the plan's
-`--record-transcripts` flag (Step 6) makes Capture's own data settle it. Phrase it to the user as
+`--record-transcripts <path>` flag would make Capture's own data settle it — but **that flag is in
+plan Step 0, not Step 6, and is NOT BUILT**; nothing in `dictate.rs` implements it and no remaining
+4a step owns it. (This line previously said "Step 6" and was believed; it was copied into
+`DECISIONS.md` before the plan was checked. Verify a claim like this against the plan text.) Phrase
+it to the user as
 "whatever the old app's transcriber did, filler never reached the text", never "filler doesn't
 occur".
 
@@ -180,7 +185,8 @@ All committed; the working tree is clean.
   bullet now carries a pointer saying `determ.rs` supersedes it; see "Next action" item 2.
 - `C:\GenAI\capture\.ai-workflow\extract_corpus.py` — read-only extraction of the prototype's
   history. Prints aggregates only; never echoes transcript text. **Now also counts the nine
-  spoken-punctuation phrases** — all zero, see "Next action" item 4a.
+  spoken-punctuation phrases (all zero) and abbreviation-plus-lowercase shapes (also zero)** — see
+  "Next action" item 4a. Do not re-run it expecting either to move.
 - `C:\GenAI\capture\.gitignore` — added `.ai-workflow/corpus_review.jsonl`. The script writes that
   file next to itself, and it holds real transcripts.
 - `C:\GenAI\capture\crates\capture-core\src\transform\mod.rs` — module doc explaining 4a vs 4b and
@@ -378,6 +384,13 @@ All committed; the working tree is clean.
    zero.** Unlike the filler zeroes, that is **not** evidence the feature is unwanted — nobody says
    "new line" to an app that does not support it. Do not re-run it expecting a different answer.
 
+   A fourth departure was added after review: **an abbreviation guard**
+   (`MECHANICAL_ABBREVIATIONS`, seven words). `etc.` must not open a sentence, or *"apples etc. and
+   pears"* gains a capital — a **corruption**, in a pass defensible only because its failures are
+   misses. The corpus counter for it reads **0 / 52**; it was built anyway. **The rule this
+   illustrates:** a cheap guard against a wrong-direction failure gets built; an expensive one gets
+   pinned by a test and written down. `colon` is the second kind, `etc.` the first.
+
    Also settled: whitespace-only tidying does **not** set `changed` (a flag true on every dictation
    tells Step 5's report nothing); trailing line breaks survive where trailing spaces do not,
    because a break is an explicit spoken command; the trailing full stop is inserted *before* them.
@@ -393,6 +406,15 @@ All committed; the working tree is clean.
      `dictate.rs` to it.
    - **`mechanical_fixes` takes `&Vocabulary`** — it needs the word list to protect a term from a
      sentence capital. `Pipeline` already holds one, so this costs nothing there.
+   - **THIRD Step 5 decision, and the widest of them: mechanical fixes now run over snippet
+     expansions.** `expand_snippets`' own doc promises the expansion lands "exactly as the user
+     wrote it… nothing here re-cases or re-punctuates it". With the order snippets → dictionary →
+     mechanical, Step 4 will capitalise an expansion's first word at a sentence start, collapse a
+     double space inside it, and convert a `comma` or `colon` within it. Same class as the
+     correction-inside-an-expansion constraint in item 4 above, and **wider** — whitespace and
+     capitals touch *every* expansion, not only ones near a vocabulary term. **Decide both
+     together at Step 5:** protect expanded spans, or record that the deterministic pass may
+     re-case the user's pinned wording.
 
 6. **The user owes one review, and it blocks nothing before plan Step 12.** They must read the
    extracted dictations and delete anything they do not want in a git repository. **Regenerate it

@@ -1886,7 +1886,7 @@ Applies To:
 ### 2026-08-05 - Mechanical fixes: spoken punctuation ships behind two guards the plan does not name, and number normalisation does not ship at all
 
 Decision: `transform::determ::mechanical_fixes` is built with four passes — spoken punctuation,
-whitespace, sentence capitals, trailing full stop — and **three departures from `PHASE4-PLAN.md`
+whitespace, sentence capitals, trailing full stop — and **four departures from `PHASE4-PLAN.md`
 Step 4**, all of them narrowing:
 
 1. **A determiner guard.** A spoken punctuation word immediately after `a`, `the`, `my`, `one` and
@@ -1894,7 +1894,14 @@ Step 4**, all of them narrowing:
    "stands alone between whitespace", which converts *"a comma splice"* into *"a, splice"*.
 2. **Capitalisation compares the first word of a vocabulary term, not the whole term.** A word
    spelled exactly like a term's first word is never capitalised.
-3. **Number and date normalisation is not built**, as the plan itself instructs — recorded here so
+3. **An abbreviation guard.** A full stop directly after `etc`, `e.g`, `i.e`, `vs`, `approx`, `cf`
+   or `al` does not open a sentence. Without it *"apples etc. and pears"* becomes *"apples etc.
+   And pears"* — a **corruption**, in a pass that is only defensible because its failures are
+   misses. The corpus counter added for this reports **0 / 52 rows affected**; the guard was
+   still built, because it is a closed list of seven words and it moves the failure to the
+   harmless direction. Contrast `colon` below, which is pinned rather than guarded precisely
+   because no cheap guard exists for it. Cheap guard plus wrong-direction failure means build it.
+4. **Number and date normalisation is not built**, as the plan itself instructs — recorded here so
    it is a deferral rather than an omission. *"I'll take two"* must not become *"I'll take 2"*.
 
 Departure 2 exists because of a constraint carried forward from Step 3: dictionary correction
@@ -1917,8 +1924,14 @@ occurrence of the nine phrases across the prototype's 52 dictations, and whether
 text, followed by a capital, or after a determiner. **All counts are zero: none of the nine phrases
 occurs at all.** Unlike the filler measurement, that is *not* evidence the feature is unwanted —
 nobody says "new line" to an application that does not support it, so this feature creates its own
-usage and the absence is expected. `--record-transcripts` (plan Step 6) collects the data that can
-settle the guard against Capture's own transcriber.
+usage and the absence is expected.
+
+**The mechanism that could settle it is not built, and this entry does not promise that it will
+be.** `--record-transcripts <path>` appears in the plan's **Step 0**, not Step 6, nothing in
+`dictate.rs` implements it, and none of 4a's remaining steps owns it. So the honest position is:
+the guard is unmeasurable today, it stays because its failure direction is right, and whoever
+wants it settled has to build the recorder first. Named as an open item rather than left as a
+promise, because an unowned "we'll measure it later" is how the prototype's documentation drifted.
 
 Alternatives considered:
 
@@ -1952,9 +1965,19 @@ Reviewed: the advisor required the measurement above before any of this was writ
 the capitalisation guard as designed failed on multi-word lowercase terms (departure 2), and
 required that the determiner guard be recorded here rather than left as an undocumented deviation.
 
+**One consequence for Step 5, filed here because it is not visible from either function.** The
+pipeline order is snippets → dictionary → mechanical, so this pass now runs over text that
+`expand_snippets` inserted — and that function's own documentation promises the expansion lands
+"exactly as the user wrote it… nothing here re-cases or re-punctuates it". Mechanical fixes will
+capitalise its first word at a sentence start, collapse a double space inside it, and convert a
+`comma` or `colon` within it. **This is the same class as the correction-inside-an-expansion
+constraint Step 3 carried forward, and it is wider**, because whitespace and capitals touch every
+expansion rather than only ones near a vocabulary term. Step 5 decides both together: protect
+expanded spans, or record that the deterministic pass may re-case the user's pinned wording.
+
 Applies To:
-- `capture-core::transform::determ` — `mechanical_fixes`, `MechanicalPolicy`, and the six
-  `MECHANICAL_*` / `SPOKEN_PUNCTUATION` constants; 27 tests, workspace at 300
+- `capture-core::transform::determ` — `mechanical_fixes`, `MechanicalPolicy`, and the seven
+  `MECHANICAL_*` / `SPOKEN_PUNCTUATION` constants; 29 tests, workspace at 302
 - `PHASE4-PLAN.md` Step 4 — carries a pointer to this entry, as Steps 2 and 3 already do
 - `PRODUCT.md` §7.4.2 — "number and date normalization" is **deferred, not delivered**
 - Does **not** authorise 4b, and does not close Phase 4

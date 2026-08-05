@@ -161,6 +161,9 @@ narrow what fires; do not remove either.** See `DECISIONS.md`, 2026-08-05, "Mech
 2. **Capitalisation compares a term's FIRST WORD**, not the whole term. Step 3 restores `kubectl`
    and this step would capitalise it back; comparing whole terms fixes only single-word ones, so
    `git rebase` keeps the defect. See `a_two_word_term_protects_its_first_word_from_a_capital`.
+3. **An abbreviation guard.** `etc.`, `e.g.`, `i.e.`, `vs.`, `approx.`, `cf.`, `al.` do not open a
+   sentence. Otherwise *"apples etc. and pears"* gains a capital — a corruption, in a pass that is
+   only defensible because its failures are misses. See `MECHANICAL_ABBREVIATIONS`.
 
 **"The corpus settles it" — it did not, and the answer is not "no signal".** The extraction now
 counts all nine phrases across the 52 rows and **every count is zero**. That is expected rather
@@ -168,6 +171,10 @@ than informative: nobody says "new line" to an app that does not support it. The
 is kept as written above, but it is **anti-correlated with need** — a transcriber emitting the word
 *"period"* is unlikely to capitalise the next word — so **no step may claim terminators work**.
 Step 6's demonstration uses `new line`, which is not a terminator and is unaffected.
+
+**The mechanism that could settle it is unbuilt and unowned.** `--record-transcripts <path>` is
+listed in **Step 0**, not here, and nothing in `dictate.rs` implements it. Do not write "we will
+measure it later" into another document without giving it a step that builds the recorder.
 
 **OUT, deliberately: number and date normalisation.** §7.4.2 lists it. Deferred because "I'll take
 two" must not become "I'll take 2" — a silent corruption of meaning. **Recorded as a decision in

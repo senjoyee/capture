@@ -110,6 +110,18 @@ const SPOKEN_PUNCTUATION: &[SpokenMark] = &[
 /// Marks that end a sentence, so the next word starts one.
 const SENTENCE_ENDS: [char; 3] = ['.', '!', '?'];
 
+/// Words whose full stop is part of the word, not the end of a sentence.
+///
+/// Without this, *"apples etc. and pears"* becomes *"apples etc. And pears"* — a **corruption**,
+/// in a pass that is only defensible because its failures are misses. The guard costs a missed
+/// capital where one of these genuinely ends a sentence, which is the harmless direction.
+///
+/// Stored without the trailing stop, because the tokeniser strips it: `e.g.` arrives here as
+/// `e.g`. The list is deliberately short — `no` is excluded, since *"No. 5"* is followed by a
+/// digit that is never capitalised anyway, so including it would buy nothing and cost misses
+/// after the ordinary word *no*.
+const MECHANICAL_ABBREVIATIONS: &[&str] = &["etc", "e.g", "i.e", "vs", "approx", "cf", "al"];
+
 /// Marks that attach to the word in front of them, with no space between.
 const HUGS_PREVIOUS_WORD: [char; 6] = [',', '.', ';', ':', '!', '?'];
 
@@ -737,7 +749,10 @@ fn capitalise_sentences(text: &str, vocab: &Vocabulary) -> (String, bool) {
             None => true,
             Some(previous) => {
                 let gap = &text[tokens[previous].end..token.start];
-                gap.contains(SENTENCE_ENDS) || gap.contains("\n\n")
+                let ends_sentence = gap.contains(SENTENCE_ENDS)
+                    && !is_abbreviation(&tokens[previous].lowercase, gap);
+
+                ends_sentence || gap.contains("\n\n")
             }
         };
 
@@ -760,6 +775,14 @@ fn capitalise_sentences(text: &str, vocab: &Vocabulary) -> (String, bool) {
     out.push_str(&text[copied_to..]);
 
     (out, capitalised)
+}
+
+/// Whether the stop after this word belongs to the word. See [`MECHANICAL_ABBREVIATIONS`].
+///
+/// Only a stop directly against the word counts. A gap of `" ."` is a floating mark, and a
+/// gap holding `!` or `?` ends a sentence whatever the word in front of it was.
+fn is_abbreviation(word: &str, gap: &str) -> bool {
+    gap.starts_with('.') && MECHANICAL_ABBREVIATIONS.contains(&word)
 }
 
 /// Adds the full stop a long transcript is missing at the end.
@@ -1350,6 +1373,20 @@ mod tests {
         let result = mechanical("this is a long enough sentence new paragraph");
 
         assert_eq!(result.text, "This is a long enough sentence.\n\n");
+    }
+
+    #[test]
+    fn an_abbreviations_full_stop_does_not_open_a_sentence() {
+        // Capitalising here would be a corruption, not a miss, which is the one thing this
+        // pass is not allowed to be. The corpus has no case of it; the guard is seven words.
+        assert_eq!(mechanical("Apples etc. and pears").text, "Apples etc. and pears");
+        assert_eq!(mechanical("Use ripgrep e.g. like this").text, "Use ripgrep e.g. like this");
+    }
+
+    #[test]
+    fn a_real_full_stop_after_an_ordinary_word_still_opens_a_sentence() {
+        // The guard is a closed list, not a rule about the letter before the stop.
+        assert_eq!(mechanical("Apples arrived. and pears").text, "Apples arrived. And pears");
     }
 
     #[test]

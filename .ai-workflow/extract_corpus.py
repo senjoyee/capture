@@ -55,6 +55,13 @@ DETERMINERS = {
 }
 
 
+# Step 4's capital pass opens a sentence on any "." between two words, and the tokeniser
+# strips a trailing dot. So "etc. and then" would become "Etc. And then" -- a corruption, in a
+# pass whose whole justification is that its failures are misses. This counts how often the
+# shapes that trigger it actually occur.
+ABBREVIATIONS = re.compile(r"\b(etc|e\.g|i\.e|vs|approx|no|fig|dept|est|incl)\.\s+[a-z]", re.I)
+
+
 def words_of(text):
     """Whitespace-separated tokens, stripped of surrounding punctuation. Lowercased pairs
     with the original so capitalisation of the following word can still be checked."""
@@ -126,6 +133,7 @@ def main():
     # Step 4's spoken-punctuation guard, measured rather than assumed. See SPOKEN_PUNCTUATION.
     punctuation_hits = []
     rows_with_punctuation = 0
+    rows_with_abbreviation = 0
 
     with OUT.open("w", encoding="utf-8") as handle:
         for row in rows:
@@ -153,6 +161,9 @@ def main():
                 fired = True
             if fired:
                 any_signal += 1
+
+            if ABBREVIATIONS.search(raw):
+                rows_with_abbreviation += 1
 
             hits = spoken_punctuation_hits(raw)
             if hits:
@@ -241,6 +252,9 @@ def main():
     print(f"  after a determiner     : "
           f"{sum(1 for hit in punctuation_hits if hit['after_determiner'])}"
           "   <- ordinary speech, the guard is right to block")
+    print()
+    print("abbreviation followed by a lowercase word -- Step 4's capital pass would corrupt these")
+    print(f"  rows affected          : {rows_with_abbreviation} / {total}")
     print()
     print(f"old app's LLM changed the text in {changed_by_old_app} / {total} cases")
     print(f"distinct applications   : {len(apps)}")
