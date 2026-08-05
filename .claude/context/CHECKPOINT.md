@@ -1,5 +1,9 @@
 # Session checkpoint
-_Updated: 2026-08-05 (eleventh session, Phase 4a Steps 1-3 done) — main_
+_Updated: 2026-08-05 (twelfth session, Phase 4a Steps 1-4 done) — main_
+
+_**Step 4 is DONE and committed as `931bc28`. Tests 273 → 300, clippy silent.** What it settled is
+item 4a in "Next action"; the full record is `DECISIONS.md`, 2026-08-05, "Mechanical fixes". **Next
+code work is plan Step 5.**_
 
 _**Working tree is clean and everything below is committed.** The tenth session added seven
 commits: `8afc570` Phase 4 split + corpus measurement, `5d8a5ee` Step 1, `3962d62` the clippy lint
@@ -13,7 +17,7 @@ _**Phase 4a Steps 1, 2 and 3 are COMPLETE and committed.** `transform/vocab.rs` 
 `transform/determ.rs` are written, `mod.rs` and `lib.rs` export them, **273 tests green, clippy
 silent**. The next work is plan Step 4, the mechanical fixes, in the same `determ.rs`._
 
-_**The baseline is 273.** The trap that hid an earlier half-finished state is worth remembering — a
+_**The baseline is 300.** The trap that hid an earlier half-finished state is worth remembering — a
 new module is **not compiled** until its parent has a `mod` line, so `cargo test` returns the old
 count and looks like success. On this repo, **a test count that has not moved is the failure
 signal.** Write the `mod` line in the same edit that creates the file. **Keep this number current:
@@ -59,9 +63,9 @@ Three Phase 3 leftovers, none of them buildable work right now:
 Seven of §8.1's eight states are built and hardware-verified in steady state. The live level meter
 is NOT outstanding — it computes real RMS on the audio consumer thread and draws every frame.
 
-**Tests: 273 workspace-wide** (189 + 19 + 4 + 3 + 17 + 41), all green, clippy silent — the baseline
+**Tests: 300 workspace-wide** (216 + 19 + 4 + 3 + 17 + 41), all green, clippy silent — the baseline
 the rest of Phase 4a must not break. 199 before Phase 4a; Step 1 added 28, Step 2 added 21, Step 3
-added 25.
+added 25, Step 4 added 27.
 
 ---
 
@@ -175,7 +179,8 @@ All committed; the working tree is clean.
 - `C:\GenAI\capture\.ai-workflow\PHASE4-PLAN.md` — the full Phase 4 plan. Step 2's fuzzy-match
   bullet now carries a pointer saying `determ.rs` supersedes it; see "Next action" item 2.
 - `C:\GenAI\capture\.ai-workflow\extract_corpus.py` — read-only extraction of the prototype's
-  history. Prints aggregates only; never echoes transcript text.
+  history. Prints aggregates only; never echoes transcript text. **Now also counts the nine
+  spoken-punctuation phrases** — all zero, see "Next action" item 4a.
 - `C:\GenAI\capture\.gitignore` — added `.ai-workflow/corpus_review.jsonl`. The script writes that
   file next to itself, and it holds real transcripts.
 - `C:\GenAI\capture\crates\capture-core\src\transform\mod.rs` — module doc explaining 4a vs 4b and
@@ -186,7 +191,10 @@ All committed; the working tree is clean.
   `Rewrite { text, changed }`, `FUZZY_MIN_CHARS`/`FUZZY_BUDGET`, and the private `tokenise` /
   `best_match_at` / `word_matches` helpers (21 tests); then `correct_terms`, the eight `CORRECT_*`
   constants, and the private `normalised_term` / `best_correction_at` / `span_text` /
-  `unique_term_for` / `correction_budget` helpers (25 tests). Step 4 extends this same file.
+  `unique_term_for` / `correction_budget` helpers (25 tests); then Step 4's `mechanical_fixes`,
+  `MechanicalPolicy`, the `MECHANICAL_*` and `SPOKEN_PUNCTUATION` constants, and the private
+  `convert_spoken_punctuation` / `normalise_whitespace` / `capitalise_sentences` /
+  `add_trailing_stop` passes (27 tests).
 - `C:\GenAI\capture\crates\capture-core\src\lib.rs` — `pub mod transform;` added; `transform`
   removed from the "Still to come" line. **That line is still wrong about `stt`, `inject` and
   `metrics`** — all three are live `pub mod`s directly above it — and the heading still reads
@@ -349,15 +357,42 @@ All committed; the working tree is clean.
      snippet is acceptable. Not built now because it would mean `Rewrite` carrying spans, which is
      wider than Step 3's brief.
 
-5. **Next code work is plan Step 4** (mechanical fixes, same `determ.rs`), then 5, 6 — see item 7
-   below. `Rewrite { text, changed }` already exists there to reuse. Two things to carry forward:
-   - **Put Step 4's thresholds beside the existing constants at the top of `determ.rs`**, not inline
-     in the functions. The plan's own "'Sane' defined before measuring — one place, constants +
-     pinning test" applies; Step 3's block of eight is the pattern to follow.
-   - **At Step 5, decide whether the per-stage functions stay `pub`.** `mod.rs` currently re-exports
-     `expand_snippets`, `correct_terms` and `Rewrite`; once `Pipeline::run` is the entry point they
-     may not need to be. Narrowing the public surface is cheap at Step 5 and awkward after Step 6
-     wires `dictate.rs` to it.
+4a. **Step 4 is DONE** (`transform/determ.rs`, `mechanical_fixes`, 27 tests, commit `931bc28`).
+   Four passes in a fixed order — spoken punctuation, whitespace, capitals, trailing stop — each
+   depending on the one before. **Three departures from the plan, and the plan text now carries a
+   pointer saying so.** Do not restore any of them:
+   - **A determiner guard** (`MECHANICAL_DETERMINERS`, 20 words). The plan's only ambiguity rule is
+     "stands alone between whitespace", which turns *"a comma splice"* into *"a, splice"*.
+   - **Capitalisation compares a term's FIRST WORD**, not the whole term. This is the Step 3 forward
+     constraint discharged. Whole-term comparison fixes only single-word terms, so `git rebase`
+     would keep the defect.
+   - **Number and date normalisation is not built**, as the plan instructs — recorded as a deferral.
+
+   **The terminator guard is kept as the plan writes it, and it may be inert.** It is
+   *anti-correlated with need*: a transcriber emitting the literal word *"period"* is unlikely to
+   capitalise the next word, so it blocks when the conversion is wanted. Kept because that failure
+   is a miss and the alternative is a silent corruption. **No step may claim terminators work.**
+   Step 6's demonstration must use `new line`, which is not a terminator.
+
+   **`extract_corpus.py` now counts all nine spoken phrases across the 52 rows. Every count is
+   zero.** Unlike the filler zeroes, that is **not** evidence the feature is unwanted — nobody says
+   "new line" to an app that does not support it. Do not re-run it expecting a different answer.
+
+   Also settled: whitespace-only tidying does **not** set `changed` (a flag true on every dictation
+   tells Step 5's report nothing); trailing line breaks survive where trailing spaces do not,
+   because a break is an explicit spoken command; the trailing full stop is inserted *before* them.
+   **Known and accepted, pinned by a test:** *"colon cancer"* becomes *": cancer"*.
+
+5. **Next code work is plan Step 5** (`Pipeline` in `transform/mod.rs`), then 6 — see item 7 below.
+   `Rewrite { text, changed }` and `MechanicalPolicy` already exist to reuse. Carry forward:
+   - **`MechanicalPolicy` has one field on purpose** (`spoken_punctuation`). Step 5's wider `Policy`
+     should hold one rather than growing parallel flags.
+   - **Decide whether the per-stage functions stay `pub`.** `mod.rs` re-exports `expand_snippets`,
+     `correct_terms`, `mechanical_fixes`, `Rewrite` and `MechanicalPolicy`; once `Pipeline::run` is
+     the entry point they may not need to be. Narrowing is cheap now and awkward after Step 6 wires
+     `dictate.rs` to it.
+   - **`mechanical_fixes` takes `&Vocabulary`** — it needs the word list to protect a term from a
+     sentence capital. `Pipeline` already holds one, so this costs nothing there.
 
 6. **The user owes one review, and it blocks nothing before plan Step 12.** They must read the
    extracted dictations and delete anything they do not want in a git repository. **Regenerate it
@@ -366,9 +401,10 @@ All committed; the working tree is clean.
    to `crates/capture-core/tests/corpus/prototype.jsonl`, which is **not** gitignored — putting it
    there must be an explicit act.
 
-7. **Then plan Steps 4, 5, 6 in order.** Each must leave `cargo test --workspace` green and
-   clippy silent before the next starts. Step 4's trailing-stop floor is **6 words** — measured, do
-   not re-guess it. Step 6 must wire the transform into **both** call sites in `dictate.rs`.
+7. **Then plan Steps 5 and 6 in order.** Each must leave `cargo test --workspace` green and
+   clippy silent before the next starts. Step 6 must wire the transform into **both** call sites in
+   `dictate.rs`, and its done-condition ("new line" makes a real line break in Notepad) is the one
+   spoken-punctuation claim the guards let you demonstrate honestly.
 
 8. **At the end of Step 6, STOP and put the 4a/4b decision to the user.** That is the authorised
    boundary. The corpus evidence says 4b has almost nothing to do; `PRODUCT.md` §10's Phase 4 exit
