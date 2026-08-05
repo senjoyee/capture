@@ -1,10 +1,14 @@
 # Session checkpoint
-_Updated: 2026-08-05 (twelfth session, Phase 4a Steps 1-4 done) — main_
+_Updated: 2026-08-05 (thirteenth session, Phase 4a Steps 1-5 done) — main_
+
+_**Step 5 is DONE and committed** (`96595c0`). **Tests 302 → 322, clippy silent.** `Pipeline::run`
+is the entry point. The full record is `DECISIONS.md`, 2026-08-05, "The pipeline entry point", and
+`PHASE4-PLAN.md` Step 5 carries the AS BUILT pointer. **Next code work is plan Step 6 — the last
+step of 4a — then STOP and put the 4a/4b decision to the user.** See items 5 and 7._
 
 _**Step 4 is DONE and committed** (`931bc28`, plus a review follow-up adding the abbreviation
-guard). **Tests 273 → 302, clippy silent.** What it settled is item 4a in "Next action"; the full
-record is `DECISIONS.md`, 2026-08-05, "Mechanical fixes". **Next code work is plan Step 5**, which
-now carries three decisions, not two — see item 5._
+guard). What it settled is item 4 in "Next action"; the full record is `DECISIONS.md`, 2026-08-05,
+"Mechanical fixes"._
 
 _**Working tree is clean and everything below is committed.** The tenth session added seven
 commits: `8afc570` Phase 4 split + corpus measurement, `5d8a5ee` Step 1, `3962d62` the clippy lint
@@ -14,11 +18,7 @@ eleventh added `3621d3a` Step 3, plus the plan pointer and checkpoint alongside 
 _**Phase 3 is closed. Phase 4a is the live work.** The §9.6 display matrix passed and is fully
 written up in `.ai-workflow/DECISIONS.md`. Do not re-run any part of it._
 
-_**Phase 4a Steps 1, 2 and 3 are COMPLETE and committed.** `transform/vocab.rs` and
-`transform/determ.rs` are written, `mod.rs` and `lib.rs` export them, **273 tests green, clippy
-silent**. The next work is plan Step 4, the mechanical fixes, in the same `determ.rs`._
-
-_**The baseline is 302.** The trap that hid an earlier half-finished state is worth remembering — a
+_**The baseline is 322.** The trap that hid an earlier half-finished state is worth remembering — a
 new module is **not compiled** until its parent has a `mod` line, so `cargo test` returns the old
 count and looks like success. On this repo, **a test count that has not moved is the failure
 signal.** Write the `mod` line in the same edit that creates the file. **Keep this number current:
@@ -64,9 +64,9 @@ Three Phase 3 leftovers, none of them buildable work right now:
 Seven of §8.1's eight states are built and hardware-verified in steady state. The live level meter
 is NOT outstanding — it computes real RMS on the audio consumer thread and draws every frame.
 
-**Tests: 302 workspace-wide** (218 + 19 + 4 + 3 + 17 + 41), all green, clippy silent — the baseline
-the rest of Phase 4a must not break. 199 before Phase 4a; Step 1 added 28, Step 2 added 21, Step 3
-added 25, Step 4 added 29.
+**Tests: 322 workspace-wide** (238 + 19 + 4 + 3 + 17 + 41), all green, clippy silent — the baseline
+Step 6 must not break. 199 before Phase 4a; Step 1 added 28, Step 2 added 21, Step 3 added 25,
+Step 4 added 29, Step 5 added 20.
 
 ---
 
@@ -191,6 +191,8 @@ All committed; the working tree is clean.
   file next to itself, and it holds real transcripts.
 - `C:\GenAI\capture\crates\capture-core\src\transform\mod.rs` — module doc explaining 4a vs 4b and
   why types live in core while file reading does not; `mod` lines and `pub use` for both files.
+  **Step 5 added `Pipeline`, `Policy`, `Outcome`, `Report`, `RefineOutcome` and 17 tests here, and
+  narrowed the re-exports to `MechanicalPolicy` plus the `vocab` types.**
 - `C:\GenAI\capture\crates\capture-core\src\transform\vocab.rs` — Step 1. `Term`, `Vocabulary`,
   `Snippet`, `Snippets`, their two parsers, `edit_distance`, `edit_distance_within`. 28 tests.
 - `C:\GenAI\capture\crates\capture-core\src\transform\determ.rs` — Steps 2 and 3. `expand_snippets`,
@@ -212,7 +214,7 @@ All committed; the working tree is clean.
 ---
 
 ## Working commands
-- `cargo test --workspace` — **273 tests** is the baseline to protect.
+- `cargo test --workspace` — **322 tests** is the baseline to protect.
 - `cargo clippy --workspace --all-targets` — must be silent.
 - `cargo test -p capture-overlay --lib` — 41 tests. **Use `--lib` while an example is running.**
 - `py C:\GenAI\capture\.ai-workflow\extract_corpus.py` — regenerates the corpus extract next to
@@ -285,7 +287,11 @@ All committed; the working tree is clean.
   `softwareone.com` address, every dictated word goes to an Azure endpoint, there is no local STT
   path (§5.6, unbuilt) and no per-app exclusion list (Phase 6). Raised as a policy question for
   them, deliberately not as an objection.
-- **The advisor tool works, and has now earned its keep ten times.** In Step 4 it required the
+- **The advisor tool works, and has now earned its keep eleven times.** In Step 5 it caught that
+  the plan's own Step 5 signature **cannot compile** — three of its fields need types from unrun
+  steps — and supplied the rule for what to build instead; it also required checking
+  `normalise_whitespace` for newline survival *before* the record-versus-protect call, which is what
+  made that decision honest rather than convenient. In Step 4 it required the
   corpus measurement *before* any code was written; caught that the capitalisation guard failed on
   multi-word lowercase terms (`git rebase`); and caught that `DECISIONS.md` had been given a claim
   about `--record-transcripts` that was **false in two ways** — wrong step, and not built. That
@@ -318,9 +324,8 @@ All committed; the working tree is clean.
      `=` anywhere**; snippets are `cue = expansion`. Describing both in one sentence reads as if the
      `=` rules apply to both, and carrying that into `Vocabulary::parse` makes it discard every line
      and return empty — with tests written from the same misreading passing happily.
-   - **Known, deliberately unfixed:** a leading UTF-8 BOM survives `str::trim`, so a word list saved
-     from Notepad as "UTF-8 with BOM" has an unmatchable first term. **Decide when Step 5/6 writes
-     the caller** — strip it in `content_of` or make it the caller's job.
+   - ~~The UTF-8 BOM.~~ **FIXED in Step 5** — `without_bom` in `vocab.rs`, stripped once per file
+     inside both parsers so Phase 6's settings store inherits it. Two tests. Closed.
    - **The plan says "the corpus checks" Step 3's risk. It cannot** — the extracted history has no
      vocabulary attached, so there is nothing to measure a false-positive rate against. The
      known-accepted test is carrying that weight alone.
@@ -356,25 +361,38 @@ All committed; the working tree is clean.
    what the first-word comparison does. The other Step 3 constraint, correction rewriting inside a
    snippet expansion, is still open and is now item 5's third bullet.
 
-5. **Next code work is plan Step 5** (`Pipeline` in `transform/mod.rs`), then 6 — see item 7 below.
-   `Rewrite { text, changed }` and `MechanicalPolicy` already exist to reuse. Carry forward:
-   - **`MechanicalPolicy` has one field on purpose** (`spoken_punctuation`). Step 5's wider `Policy`
-     should hold one rather than growing parallel flags.
-   - **Decide whether the per-stage functions stay `pub`.** `mod.rs` re-exports `expand_snippets`,
-     `correct_terms`, `mechanical_fixes`, `Rewrite` and `MechanicalPolicy`; once `Pipeline::run` is
-     the entry point they may not need to be. Narrowing is cheap now and awkward after Step 6 wires
-     `dictate.rs` to it.
-   - **`mechanical_fixes` takes `&Vocabulary`** — it needs the word list to protect a term from a
-     sentence capital. `Pipeline` already holds one, so this costs nothing there.
-   - **THIRD Step 5 decision, and the widest of them: mechanical fixes now run over snippet
-     expansions.** `expand_snippets`' own doc promises the expansion lands "exactly as the user
-     wrote it… nothing here re-cases or re-punctuates it". With the order snippets → dictionary →
-     mechanical, Step 4 will capitalise an expansion's first word at a sentence start, collapse a
-     double space inside it, and convert a `comma` or `colon` within it. Same class as the
-     correction-inside-an-expansion constraint in item 4 above, and **wider** — whitespace and
-     capitals touch *every* expansion, not only ones near a vocabulary term. **Decide both
-     together at Step 5:** protect expanded spans, or record that the deterministic pass may
-     re-case the user's pinned wording.
+5. **Step 5 is DONE** (`transform/mod.rs`, `Pipeline`/`Policy`/`Outcome`/`Report`/`RefineOutcome`,
+   17 tests, plus 3 in `vocab.rs`; commit `96595c0`). **All three decisions it inherited are
+   answered, and the plan and `DECISIONS.md` both carry them.** Read them there. Short form: the
+   `Policy` holds a `MechanicalPolicy`; the three per-stage functions and `Rewrite` are **no longer
+   re-exported** (`mod determ` is private, so they went crate-internal with no edit to `determ.rs`);
+   and the deterministic passes **may re-case and re-punctuate a snippet expansion** — recorded, not
+   fixed. That also **discharges the last Step 3 forward constraint** (correction inside an
+   expansion); no open constraints remain from Steps 1-4.
+
+   Three things that are **only** here:
+   - **Three fields the plan specifies were deliberately not built** — `refiner`, `Report.signals`,
+     and `run`'s `ctx`. The rule, worth reusing at every 4b step: *build a type now only if 4a fully
+     determines its contents.* A placeholder that Step 9 or 10 deletes is worse than a missing type.
+     **`RefineOutcome` is the exception and IS built** (minus `Rejected`), because 4a settles it at
+     `Disabled`. Consequence to expect: **Step 8 changes `run`'s signature**, it does not just fill
+     fields in. That is cheap by then because Step 6 puts both call sites behind one `polish()`.
+   - **NEW FINDING, and no document predicted it: the snippet file format is one entry per line, so
+     an expansion CANNOT CONTAIN A LINE BREAK.** An email signature — the canonical snippet — is not
+     writable today. Found by writing a test that used `\n` and watching `parse` silently drop the
+     second half. It means the multi-line harm both sides of the span-protection argument worried
+     about **is unreachable through the file format**. Pinned by
+     `an_expansion_cannot_contain_a_line_break_which_is_a_format_limit`; the two multi-line pipeline
+     tests build their `Snippets` by struct literal instead of parsing. **The fix is a Phase 6
+     format decision** (an escape sequence or block syntax) — do not invent one earlier, or there
+     are two formats to migrate.
+   - **`Report` and `RefineOutcome` deliberately have no `Default`.** A report nobody produced would
+     still claim, plausibly and wrongly, that nothing changed and refining was disabled. `Report` is
+     built in exactly one place; keep it that way.
+
+   Also settled: `Pipeline` **owns** its `Vocabulary` and `Snippets` rather than borrowing — the
+   plan's `Option<&dyn TextRefiner>` would have forced `Pipeline<'a>` on every holder for a field
+   always `None`.
 
 6. **The user owes one review, and it blocks nothing before plan Step 12.** They must read the
    extracted dictations and delete anything they do not want in a git repository. **Regenerate it
@@ -383,10 +401,21 @@ All committed; the working tree is clean.
    to `crates/capture-core/tests/corpus/prototype.jsonl`, which is **not** gitignored — putting it
    there must be an explicit act.
 
-7. **Then plan Steps 5 and 6 in order.** Each must leave `cargo test --workspace` green and
-   clippy silent before the next starts. Step 6 must wire the transform into **both** call sites in
-   `dictate.rs`, and its done-condition ("new line" makes a real line break in Notepad) is the one
-   spoken-punctuation claim the guards let you demonstrate honestly.
+7. **NEXT: plan Step 6, the last step of 4a.** `crates/capture-overlay/examples/dictate.rs`. Must
+   leave `cargo test --workspace` green (**322**) and clippy silent. Specifics already settled:
+   - One `polish()` helper, called from **both** call sites — line ~289 (first attempt) **and**
+     ~639/655 (the retry). Two copies is where drift starts; the retry path has been caught once.
+   - Build a `transform::Pipeline` and call `.run(text)`. `run` takes **only** the text.
+   - **Before** `deliver()`, never inside it — `deliver()` shows the Preview pill and §5.4 requires
+     previewed and injected text to be the same string.
+   - `timeline.mark(Stage::Transform)` right after the transform. **`Stage::Transform` already
+     exists** in `metrics.rs` (verified 2026-08-05) — nothing to add there.
+   - Loading: `CAPTURE_VOCAB` / `CAPTURE_SNIPPETS` env vars naming plain text files; absent = empty;
+     a parse failure prints and continues with empty rather than refusing to start.
+   - **Done looks like:** a dictation containing "new line" makes a real line break in Notepad, and
+     the timeline shows a `transform` stage reading 0 ms. **Use `new line`, not a terminator** —
+     item 4's first bullet explains why terminators cannot be demonstrated honestly.
+   - Needs `AZURE_API_KEY`, currently unset. That is a user step.
 
 8. **At the end of Step 6, STOP and put the 4a/4b decision to the user.** That is the authorised
    boundary. The corpus evidence says 4b has almost nothing to do; `PRODUCT.md` §10's Phase 4 exit
