@@ -27,6 +27,8 @@
 //! `%APPDATA%`, a settings path, or any environment variable is the front end's job, not
 //! the core's — see the parse functions' own docs for what that rules out here.
 
+mod determ;
 mod vocab;
 
+pub use determ::{Rewrite, expand_snippets};
 pub use vocab::{Snippet, Snippets, Term, Vocabulary, edit_distance, edit_distance_within};
