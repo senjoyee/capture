@@ -4,14 +4,14 @@ _Updated: 2026-08-05 (ninth session, Phase 3 closed / Phase 4a started) — main
 _**Phase 3 is closed. Phase 4a is the live work.** The §9.6 display matrix passed and is fully
 written up in `.ai-workflow/DECISIONS.md`. Do not re-run any part of it._
 
-_**Phase 4a Step 1 is COMPLETE.** `transform/vocab.rs` is written, `lib.rs` exports the module,
-**227 tests green, clippy silent**. The next work is plan Step 2. Uncommitted — the user has not been
-asked yet._
+_**Phase 4a Steps 1 and 2 are COMPLETE and committed.** `transform/vocab.rs` and
+`transform/determ.rs` are written, `mod.rs` and `lib.rs` export them, **248 tests green, clippy
+silent**. The next work is plan Step 3, dictionary correction, in the same `determ.rs`._
 
-_**The 199-test baseline is superseded: it is 227 now.** The trap that hid the earlier half-finished
-state is worth remembering — until `lib.rs` had `pub mod transform;` the new module was **not
-compiled**, so `cargo test` returned a clean 199 and looked like success. On this repo, a test count
-that has not moved is the failure signal._
+_**The baseline is 248.** The trap that hid an earlier half-finished state is worth remembering — a
+new module is **not compiled** until its parent has a `mod` line, so `cargo test` returns the old
+count and looks like success. On this repo, **a test count that has not moved is the failure
+signal.** Write the `mod` line in the same edit that creates the file._
 
 _**The user owes one manual review** — see "Next action". Nothing from their old dictation history
 enters the repo until they have read it._
@@ -263,25 +263,40 @@ only, why `Failed` gets no `text_area()`, why `held` became a tagged enum, why `
      from Notepad as "UTF-8 with BOM" has an unmatchable first term. **Decide when Step 5/6 writes
      the caller** — strip it in `content_of` or make it the caller's job. Do not widen Step 1.
 
-2. **Next code work is plan Step 2**, then 3, 4, 5, 6 — see item 4 below.
+2. **Step 2 is DONE** (`transform/determ.rs`, `expand_snippets`, 21 tests). What it settled:
+   - **The length rule is per word, not per cue.** The plan reads as though a cue's total length
+     gates fuzzy matching; that would let the ten-character cue `my address` fire on *"by
+     address"*. Per word, and identical to the plan for single-word cues. **The plan text is
+     unchanged and still reads the other way** — a later step should not "fix" the code back.
+   - **`changed` is set where a rewrite is applied, never by comparing output to input.** A snippet
+     whose expansion equals its cue leaves the text identical, and Step 5 skips the model pass on
+     this flag precisely so pinned wording is not paraphrased.
+   - Whole tokens only; punctuation around a matched word survives; longest cue at a position wins,
+     tie to the earlier entry; **an expansion is never rescanned**, so snippets cannot chain.
+   - **Known and accepted, pinned by a test:** a cue of 6+ characters also fires on its own plural
+     (`meeting` matches `meetings` at distance 1). Telling an inflection from a typo is a much
+     larger problem; recorded as behaviour, not fixed.
 
-3. **The user owes one review, and it blocks nothing before plan Step 12.** They must read the
+3. **Next code work is plan Step 3** (dictionary correction, same `determ.rs`), then 4, 5, 6 — see
+   item 5 below. `Rewrite { text, changed }` already exists there for Steps 3 and 4 to reuse.
+
+4. **The user owes one review, and it blocks nothing before plan Step 12.** They must read the
    extracted dictations and delete anything they do not want in a git repository. **Regenerate it
    with `py C:\GenAI\capture\.ai-workflow\extract_corpus.py`**, which writes
    `C:\GenAI\capture\.ai-workflow\corpus_review.jsonl` (gitignored). Only the reviewed subset moves
    to `crates/capture-core/tests/corpus/prototype.jsonl`, which is **not** gitignored — putting it
    there must be an explicit act.
 
-4. **Then plan Steps 2, 3, 4, 5, 6 in order.** Each must leave `cargo test --workspace` green and
+5. **Then plan Steps 3, 4, 5, 6 in order.** Each must leave `cargo test --workspace` green and
    clippy silent before the next starts. Step 4's trailing-stop floor is **6 words** — measured, do
    not re-guess it. Step 6 must wire the transform into **both** call sites in `dictate.rs`.
 
-5. **At the end of Step 6, STOP and put the 4a/4b decision to the user.** That is the authorised
+6. **At the end of Step 6, STOP and put the 4a/4b decision to the user.** That is the authorised
    boundary. The corpus evidence says 4b has almost nothing to do; `PRODUCT.md` §10's Phase 4 exit
    criterion nevertheless belongs to 4b, so **4a alone does not close Phase 4** and must not be
    recorded as doing so.
 
-6. **Still owed from Phase 3, do not let it lapse:** a formal written deferral of rolling partial
+7. **Still owed from Phase 3, do not let it lapse:** a formal written deferral of rolling partial
    transcripts. RDP is already recorded as untested.
 
 ---
