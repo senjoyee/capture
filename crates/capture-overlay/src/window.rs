@@ -884,8 +884,13 @@ mod tests {
     fn a_rescale_anchors_to_the_overlay_and_a_show_anchors_to_the_foreground() {
         // Opaque stand-ins. `anchor_window` only selects between handles and never
         // dereferences one, so these values never reach Windows.
-        let foreground = HWND(1 as *mut std::ffi::c_void);
-        let overlay = HWND(2 as *mut std::ffi::c_void);
+        //
+        // Not `1` and `2`: `1` is `c_void`'s alignment, so clippy reads it as a hand-rolled
+        // dangling pointer and offers `std::ptr::dangling_mut`. Taking that offer would give
+        // both stand-ins the *same* value, and every assertion below would hold no matter
+        // which handle `anchor_window` returned. The distinctness is the test.
+        let foreground = HWND(0x1111 as *mut std::ffi::c_void);
+        let overlay = HWND(0x2222 as *mut std::ffi::c_void);
 
         assert_eq!(
             anchor_window(Anchor::Foreground, foreground, overlay),
