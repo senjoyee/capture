@@ -30,6 +30,67 @@ SELF_CORRECTION = re.compile(r"(\bI mean\b|\bsorry,|\bno wait\b|\bscratch that\b
 ENUM_WORDS = re.compile(r"\b(first|second|then|next|also|finally)\b", re.I)
 TERMINAL = re.compile(r"[.!?]\s*$")
 
+# Step 4's spoken punctuation, as the plan lists it. Each entry is (words, mark, is_terminator).
+# The plan converts a TERMINATOR only when it sits at the end of the text or is followed by a
+# capitalised word. That guard is anti-correlated with need: a transcriber that emits the
+# literal word "period" is probably not capitalising the next word either, so the guard may
+# block precisely when the conversion is wanted. These counters measure whether it fires at all.
+SPOKEN_PUNCTUATION = [
+    (("full", "stop"), ".", True),
+    (("question", "mark"), "?", True),
+    (("exclamation", "mark"), "!", True),
+    (("new", "paragraph"), "\\n\\n", False),
+    (("new", "line"), "\\n", False),
+    (("period",), ".", True),
+    (("comma",), ",", False),
+    (("colon",), ":", False),
+    (("semicolon",), ";", False),
+]
+
+# The other candidate guard: a punctuation word after one of these is ordinary speech
+# ("a comma splice", "the period was long"), not a command.
+DETERMINERS = {
+    "a", "an", "the", "this", "that", "these", "those", "no", "one", "each", "every",
+    "any", "some", "my", "your", "our", "their", "its", "his", "her",
+}
+
+
+def words_of(text):
+    """Whitespace-separated tokens, stripped of surrounding punctuation. Lowercased pairs
+    with the original so capitalisation of the following word can still be checked."""
+    tokens = []
+    for token in text.split():
+        word = token.strip("".join(c for c in token if not c.isalnum()))
+        tokens.append((word.lower(), word))
+    return tokens
+
+
+def spoken_punctuation_hits(text):
+    """Every spoken-punctuation phrase in one dictation, as dicts of aggregate facts only.
+
+    Returns no text. The caller counts these; nothing here reaches stdout."""
+    tokens = words_of(text)
+    hits = []
+    index = 0
+    while index < len(tokens):
+        for phrase, _mark, terminator in SPOKEN_PUNCTUATION:
+            if tuple(word for word, _ in tokens[index:index + len(phrase)]) != phrase:
+                continue
+            after = tokens[index + len(phrase):]
+            following = after[0][1] if after else ""
+            before = tokens[index - 1][0] if index else ""
+            hits.append({
+                "phrase": " ".join(phrase),
+                "terminator": terminator,
+                "end_of_text": not after,
+                "next_capitalised": bool(following[:1].isupper()),
+                "after_determiner": before in DETERMINERS,
+            })
+            index += len(phrase) - 1
+            break
+        index += 1
+    return hits
+
 
 def percentile(sorted_values, fraction):
     if not sorted_values:
@@ -62,6 +123,9 @@ def main():
     changed_by_old_app = 0
     apps = {}
     empty = 0
+    # Step 4's spoken-punctuation guard, measured rather than assumed. See SPOKEN_PUNCTUATION.
+    punctuation_hits = []
+    rows_with_punctuation = 0
 
     with OUT.open("w", encoding="utf-8") as handle:
         for row in rows:
@@ -89,6 +153,11 @@ def main():
                 fired = True
             if fired:
                 any_signal += 1
+
+            hits = spoken_punctuation_hits(raw)
+            if hits:
+                rows_with_punctuation += 1
+                punctuation_hits.extend(hits)
 
             cleaned = (row["cleaned"] or "").strip()
             if cleaned and cleaned != raw:
@@ -153,6 +222,25 @@ def main():
         print(f"  five words or fewer: {short} / {len(ordered_unstructured)}"
               "   <- a full stop here would be WRONG")
         print(f"  all lengths        : {ordered_unstructured}")
+    print()
+    print("spoken punctuation -- does Step 4's terminator guard ever fire?")
+    print(f"  rows containing any    : {rows_with_punctuation} / {total}")
+    print(f"  occurrences            : {len(punctuation_hits)}")
+    by_phrase = {}
+    for hit in punctuation_hits:
+        by_phrase[hit["phrase"]] = by_phrase.get(hit["phrase"], 0) + 1
+    for phrase, count in sorted(by_phrase.items(), key=lambda kv: -kv[1]):
+        print(f"    {phrase:<18}: {count}")
+    terminators = [hit for hit in punctuation_hits if hit["terminator"]]
+    would_convert = [h for h in terminators if h["end_of_text"] or h["next_capitalised"]]
+    print(f"  terminator occurrences : {len(terminators)}")
+    print(f"    guard would CONVERT  : {len(would_convert)}"
+          "   <- end of text, or next word capitalised")
+    print(f"    guard would BLOCK    : {len(terminators) - len(would_convert)}"
+          "   <- next word lowercase")
+    print(f"  after a determiner     : "
+          f"{sum(1 for hit in punctuation_hits if hit['after_determiner'])}"
+          "   <- ordinary speech, the guard is right to block")
     print()
     print(f"old app's LLM changed the text in {changed_by_old_app} / {total} cases")
     print(f"distinct applications   : {len(apps)}")

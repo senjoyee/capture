@@ -1,7 +1,7 @@
 //! The deterministic pass (§7.4.2): rewrites a transcript with no model and no network.
 //!
-//! This file holds snippet expansion and dictionary correction; a later step adds the
-//! mechanical fixes alongside them. Everything here is a pure function over `&str`.
+//! This file holds snippet expansion, dictionary correction and the mechanical fixes.
+//! Everything here is a pure function over `&str`.
 
 use super::vocab::{Snippets, Vocabulary, edit_distance_within};
 
@@ -56,6 +56,62 @@ const CORRECT_MAX_SPAN_WORDS: usize = 2;
 /// `Data Lake`. Anything looser reaches ordinary speech — at two edits the term
 /// `SoftwareOne` fires on the phrase *"software our"*, which is a perfectly good sentence.
 const CORRECT_JOIN_SPLIT_BUDGET: usize = 1;
+
+/// Words a transcript needs before a missing full stop is added at the end.
+///
+/// **Measured, not guessed** (`.ai-workflow/DECISIONS.md`, 2026-08-05). Of the prototype's
+/// 52 dictations, nine ended with no terminal punctuation, at lengths
+/// `[2, 3, 3, 9, 14, 22, 54, 71, 93]`. Three of the nine are five words or fewer — *"yes
+/// thanks"* is correct English and a full stop there is a defect, not a fix. The gap between
+/// three and nine is clean, so the floor sits at six with no real case on the boundary.
+/// Re-measure before changing it; do not re-guess it.
+const MECHANICAL_TRAILING_STOP_MIN_WORDS: usize = 6;
+
+/// A spoken punctuation word after one of these is ordinary speech, not a command.
+///
+/// *"a comma splice"*, *"the period was long"*, *"your colon"*. This guard is **not** in
+/// `PHASE4-PLAN.md` Step 4 — see [`mechanical_fixes`] for why it was added and what it does
+/// not do. It carries the non-terminators on its own: for a terminator the
+/// next-word-capitalised rule already blocks the same phrases, so nothing here depends on it.
+const MECHANICAL_DETERMINERS: &[&str] = &[
+    "a", "an", "the", "this", "that", "these", "those", "no", "one", "each", "every", "any",
+    "some", "my", "your", "our", "their", "its", "his", "her",
+];
+
+/// One spoken punctuation command: the words said, and the mark they become.
+struct SpokenMark {
+    /// Lowercased words, in order. A phrase matches only as whole adjacent tokens.
+    words: &'static [&'static str],
+    mark: &'static str,
+    /// Whether the mark ends a sentence, which is what puts it behind the stricter guard.
+    terminator: bool,
+}
+
+/// The spoken punctuation `PHASE4-PLAN.md` Step 4 lists, longest phrase first.
+///
+/// Longest first because the first match at a position is taken, so a two-word phrase must
+/// be tried before any one-word phrase that could start at the same place.
+///
+/// Deliberately no aliases: *"exclamation point"* and *"semi colon"* are both real ways to
+/// say these and both are absent, because the plan names nine and adding a tenth silently
+/// widens what can fire on ordinary speech. Add them with evidence, not from memory.
+const SPOKEN_PUNCTUATION: &[SpokenMark] = &[
+    SpokenMark { words: &["full", "stop"], mark: ".", terminator: true },
+    SpokenMark { words: &["question", "mark"], mark: "?", terminator: true },
+    SpokenMark { words: &["exclamation", "mark"], mark: "!", terminator: true },
+    SpokenMark { words: &["new", "paragraph"], mark: "\n\n", terminator: false },
+    SpokenMark { words: &["new", "line"], mark: "\n", terminator: false },
+    SpokenMark { words: &["period"], mark: ".", terminator: true },
+    SpokenMark { words: &["comma"], mark: ",", terminator: false },
+    SpokenMark { words: &["colon"], mark: ":", terminator: false },
+    SpokenMark { words: &["semicolon"], mark: ";", terminator: false },
+];
+
+/// Marks that end a sentence, so the next word starts one.
+const SENTENCE_ENDS: [char; 3] = ['.', '!', '?'];
+
+/// Marks that attach to the word in front of them, with no space between.
+const HUGS_PREVIOUS_WORD: [char; 6] = [',', '.', ';', ':', '!', '?'];
 
 /// The result of one deterministic rewrite.
 ///
@@ -455,6 +511,278 @@ fn correction_budget(term_chars: usize) -> usize {
     }
 }
 
+/// What the mechanical fixes are allowed to do. Everything defaults on.
+///
+/// Only the ambiguous conversion has a switch, because it is the only one that can replace a
+/// word the user actually said. Step 5 owns the wider `Policy` and will hold one of these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MechanicalPolicy {
+    /// Turn spoken punctuation words into marks. Off leaves *"comma"* as the word it is.
+    pub spoken_punctuation: bool,
+}
+
+impl Default for MechanicalPolicy {
+    fn default() -> Self {
+        MechanicalPolicy { spoken_punctuation: true }
+    }
+}
+
+/// Tidies a transcript: spoken punctuation, whitespace, capitals, a final full stop.
+///
+/// Four passes in order, because each depends on the one before it. Spoken punctuation runs
+/// first so the marks it inserts create the sentence boundaries the capital pass looks for;
+/// the whitespace pass then pulls those marks against the word in front of them; capitals
+/// come next; the trailing full stop is decided last, on the finished text.
+///
+/// `changed` is set by a conversion, a capital letter, or an added full stop — **not by
+/// whitespace alone**. Collapsing a double space is invisible to the user and would make the
+/// flag true on nearly every dictation, which would cost Step 5's report its only meaning.
+///
+/// ## Spoken punctuation, and the guard that may make it inert
+///
+/// *"period"*, *"comma"* and *"colon"* are ordinary English words, so converting one
+/// silently deletes something the user said. Three rules hold that back:
+///
+/// - **The word must fill its whole token**, whitespace to whitespace. `"period."` and
+///   `(comma)` are left alone; quoting or punctuating a word is a sign it is being named
+///   rather than commanded.
+/// - **Not after a determiner** — see [`MECHANICAL_DETERMINERS`].
+/// - **A terminator must also be at the end of the text or followed by a capitalised word.**
+///   This is `PHASE4-PLAN.md` Step 4's rule, kept as written.
+///
+/// **State honestly what that last rule costs.** It is anti-correlated with need: a
+/// transcriber that writes out the word *"period"* is very likely not capitalising the next
+/// word either, and the rule then blocks the conversion in exactly the case it is wanted.
+/// The failure is a miss, never a corruption, which is the right way round — but do not
+/// claim from anything measured so far that terminators work. **The prototype's 52
+/// dictations contain none of these nine phrases at all**, so that corpus cannot settle the
+/// rule; the plan's `--record-transcripts` flag collects the data that can. `new line` and
+/// `new paragraph` are not terminators and are unaffected, which is why Step 6's
+/// demonstration uses one of those.
+///
+/// ## Known and accepted: *colon* is also a body part
+///
+/// The determiner guard catches *"a colon"* and *"the colon"*, but not *"colon cancer"*,
+/// which becomes *": cancer"*. Separating the noun from the command needs to know what the
+/// sentence is about, which is a model's job and not this pass's. The switch in
+/// [`MechanicalPolicy`] exists for the user this bites. Pinned by
+/// `a_punctuation_word_used_as_a_noun_can_still_convert_which_is_known_and_accepted`.
+///
+/// ## Capitals: the user's own spelling always wins
+///
+/// A word is left alone if it is spelled exactly like the first word of one of their
+/// [`Vocabulary`] terms, or if it already holds a capital anywhere. Without the first rule
+/// this pass would quietly undo the pass before it — dictionary correction restores
+/// `kubectl`, and a sentence-start capital turns it into `Kubectl`, so the word list loses.
+/// It compares the **first word** of a term, not the whole term, or a two-word term like
+/// `git rebase` would leave its `git` unprotected.
+///
+/// A single line break does **not** start a new sentence; a paragraph break does. Dictating
+/// a list of items should not capitalise every one of them, and not capitalising is the
+/// choice that never alters a word the user said.
+#[must_use]
+pub fn mechanical_fixes(text: &str, vocab: &Vocabulary, policy: MechanicalPolicy) -> Rewrite {
+    let (text, converted) = if policy.spoken_punctuation {
+        convert_spoken_punctuation(text)
+    } else {
+        (text.to_string(), false)
+    };
+
+    let text = normalise_whitespace(&text);
+    let (text, capitalised) = capitalise_sentences(&text, vocab);
+    let (text, stopped) = add_trailing_stop(&text);
+
+    Rewrite { text, changed: converted || capitalised || stopped }
+}
+
+/// Replaces spoken punctuation phrases with their marks. See [`mechanical_fixes`].
+fn convert_spoken_punctuation(text: &str) -> (String, bool) {
+    let tokens = tokenise(text);
+
+    let mut out = String::with_capacity(text.len());
+    let mut copied_to = 0;
+    let mut converted = false;
+    let mut index = 0;
+
+    while index < tokens.len() {
+        let Some(mark) = spoken_mark_at(text, &tokens, index) else {
+            index += 1;
+            continue;
+        };
+
+        let run = mark.words.len();
+        out.push_str(&text[copied_to..tokens[index].start]);
+        out.push_str(mark.mark);
+
+        copied_to = tokens[index + run - 1].end;
+        index += run;
+        converted = true;
+    }
+
+    out.push_str(&text[copied_to..]);
+
+    (out, converted)
+}
+
+/// The spoken punctuation starting at `index`, if every guard allows the conversion.
+fn spoken_mark_at(text: &str, tokens: &[Token], index: usize) -> Option<&'static SpokenMark> {
+    let after_determiner = index
+        .checked_sub(1)
+        .is_some_and(|previous| is_determiner(&tokens[previous].lowercase));
+
+    if after_determiner {
+        return None;
+    }
+
+    SPOKEN_PUNCTUATION.iter().find(|mark| {
+        let Some(phrase) = tokens.get(index..index + mark.words.len()) else {
+            return false;
+        };
+
+        let spoken = phrase
+            .iter()
+            .zip(mark.words)
+            .all(|(token, word)| &token.lowercase == word && stands_alone(text, token));
+
+        spoken && (!mark.terminator || starts_a_sentence_after(text, tokens, index + phrase.len()))
+    })
+}
+
+/// Whether this is a determiner, which makes the word after it speech rather than a command.
+fn is_determiner(word: &str) -> bool {
+    MECHANICAL_DETERMINERS.contains(&word)
+}
+
+/// Whether the word fills its whole whitespace-delimited token, with nothing attached.
+fn stands_alone(text: &str, token: &Token) -> bool {
+    !token.lowercase.is_empty()
+        && text[..token.start].chars().next_back().is_none_or(char::is_whitespace)
+        && text[token.end..].chars().next().is_none_or(char::is_whitespace)
+}
+
+/// Whether a terminator here would be followed by the start of a sentence.
+///
+/// End of the text counts. Otherwise the next word must be capitalised — the transcriber
+/// treating it as a new sentence is the only evidence available that the user meant the
+/// mark rather than the word.
+fn starts_a_sentence_after(text: &str, tokens: &[Token], next: usize) -> bool {
+    match tokens.get(next) {
+        None => true,
+        Some(token) => text[token.start..token.end].chars().next().is_some_and(char::is_uppercase),
+    }
+}
+
+/// Collapses whitespace runs, drops the space before a hugging mark, trims the ends.
+///
+/// Trailing line breaks are kept where trailing spaces are not. A break is there because the
+/// user asked for one out loud, and deleting an explicit command is worse than an unwanted
+/// blank line. [`add_trailing_stop`] therefore has to insert its full stop before them.
+fn normalise_whitespace(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut scanned = 0;
+
+    while let Some(offset) = text[scanned..].find(|c: char| !c.is_whitespace()) {
+        let start = scanned + offset;
+        let rest = &text[start..];
+        let end = start + rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let chunk = &text[start..end];
+
+        if !out.is_empty() {
+            out.push_str(separator_before(&text[scanned..start], chunk));
+        }
+        out.push_str(chunk);
+
+        scanned = end;
+    }
+
+    let tail = &text[scanned..];
+    if !out.is_empty() && tail.contains('\n') {
+        out.push_str(line_breaks(tail));
+    }
+
+    out
+}
+
+/// What one whitespace run between two chunks collapses to.
+fn separator_before(gap: &str, next: &str) -> &'static str {
+    if gap.contains('\n') {
+        line_breaks(gap)
+    } else if next.starts_with(HUGS_PREVIOUS_WORD) {
+        ""
+    } else {
+        " "
+    }
+}
+
+/// One break, or a paragraph break where the run held two or more.
+fn line_breaks(gap: &str) -> &'static str {
+    if gap.matches('\n').count() >= 2 { "\n\n" } else { "\n" }
+}
+
+/// Capitalises the first word of the text and of each sentence after it.
+fn capitalise_sentences(text: &str, vocab: &Vocabulary) -> (String, bool) {
+    let tokens = tokenise(text);
+    let protected: Vec<&str> = vocab
+        .terms
+        .iter()
+        .filter_map(|term| term.text.split_whitespace().next())
+        .collect();
+
+    let mut out = String::with_capacity(text.len());
+    let mut copied_to = 0;
+    let mut capitalised = false;
+
+    for (index, token) in tokens.iter().enumerate() {
+        let opens = match index.checked_sub(1) {
+            None => true,
+            Some(previous) => {
+                let gap = &text[tokens[previous].end..token.start];
+                gap.contains(SENTENCE_ENDS) || gap.contains("\n\n")
+            }
+        };
+
+        let word = &text[token.start..token.end];
+        if !opens || word.chars().any(char::is_uppercase) || protected.contains(&word) {
+            continue;
+        }
+
+        let Some(first) = word.chars().next().filter(|c| c.is_lowercase()) else {
+            continue;
+        };
+
+        out.push_str(&text[copied_to..token.start]);
+        out.extend(first.to_uppercase());
+
+        copied_to = token.start + first.len_utf8();
+        capitalised = true;
+    }
+
+    out.push_str(&text[copied_to..]);
+
+    (out, capitalised)
+}
+
+/// Adds the full stop a long transcript is missing at the end.
+///
+/// Only after a letter or a digit: text already ending in a mark of any kind is left alone,
+/// so a closing bracket or a comma never grows a stop after it. See
+/// [`MECHANICAL_TRAILING_STOP_MIN_WORDS`] for why short text is skipped.
+fn add_trailing_stop(text: &str) -> (String, bool) {
+    let Some(last) = text.rfind(|c: char| !c.is_whitespace()) else {
+        return (text.to_string(), false);
+    };
+
+    let ends_in_word = text[last..].chars().next().is_some_and(char::is_alphanumeric);
+    let words = text.split_whitespace().filter(|word| word.chars().any(char::is_alphanumeric));
+
+    if !ends_in_word || words.count() < MECHANICAL_TRAILING_STOP_MIN_WORDS {
+        return (text.to_string(), false);
+    }
+
+    let end = last + text[last..].chars().next().map_or(0, char::len_utf8);
+    (format!("{}.{}", &text[..end], &text[end..]), true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -844,6 +1172,189 @@ mod tests {
     #[test]
     fn empty_text_is_valid_and_corrects_to_nothing() {
         let result = correct_terms("", &vocabulary("Kubernetes"));
+
+        assert_eq!(result.text, "");
+        assert!(!result.changed);
+    }
+
+    // ---- mechanical fixes -------------------------------------------------------------
+
+    /// Every fix on, no word list. The word list only ever protects a word from a capital,
+    /// so the tests that care about it build their own.
+    fn mechanical(text: &str) -> Rewrite {
+        mechanical_fixes(text, &vocabulary(""), MechanicalPolicy::default())
+    }
+
+    #[test]
+    fn a_spoken_comma_becomes_a_mark_against_the_word_in_front_of_it() {
+        let result = mechanical("hello comma world");
+
+        assert_eq!(result.text, "Hello, world");
+        assert!(result.changed);
+    }
+
+    #[test]
+    fn a_spoken_period_at_the_end_of_the_text_becomes_a_full_stop() {
+        assert_eq!(mechanical("that is all period").text, "That is all.");
+    }
+
+    #[test]
+    fn a_spoken_period_converts_when_the_next_word_is_capitalised() {
+        assert_eq!(mechanical("done period Then we left").text, "Done. Then we left");
+    }
+
+    #[test]
+    fn a_spoken_period_before_a_lowercase_word_is_left_as_the_word_it_is() {
+        // The guard the plan asks for, and the one that may make terminators inert: a
+        // transcriber writing out "period" is unlikely to capitalise what follows.
+        assert_eq!(mechanical("spoke period then left").text, "Spoke period then left");
+    }
+
+    #[test]
+    fn a_punctuation_word_after_a_determiner_stays_speech() {
+        assert_eq!(mechanical("fix the comma here").text, "Fix the comma here");
+    }
+
+    #[test]
+    fn a_punctuation_word_with_anything_attached_to_it_is_left_alone() {
+        assert_eq!(mechanical("he wrote comma, there").text, "He wrote comma, there");
+    }
+
+    #[test]
+    fn new_line_becomes_a_line_break_without_starting_a_sentence() {
+        assert_eq!(mechanical("milk new line eggs").text, "Milk\neggs");
+    }
+
+    #[test]
+    fn new_paragraph_becomes_a_blank_line_and_does_start_a_sentence() {
+        assert_eq!(mechanical("done new paragraph thanks").text, "Done\n\nThanks");
+    }
+
+    #[test]
+    fn a_two_word_terminator_phrase_converts_at_the_end_of_the_text() {
+        assert_eq!(mechanical("are you sure question mark").text, "Are you sure?");
+    }
+
+    #[test]
+    fn a_colon_and_a_semicolon_both_convert() {
+        assert_eq!(mechanical("steps colon do it semicolon then that").text, "Steps: do it; then that");
+    }
+
+    #[test]
+    fn the_policy_switch_turns_spoken_punctuation_off() {
+        let policy = MechanicalPolicy { spoken_punctuation: false };
+        let result = mechanical_fixes("hello comma world", &vocabulary(""), policy);
+
+        assert_eq!(result.text, "Hello comma world");
+    }
+
+    #[test]
+    fn a_punctuation_word_used_as_a_noun_can_still_convert_which_is_known_and_accepted() {
+        // "a colon" and "the colon" are caught by the determiner guard. This one is not,
+        // and separating the noun from the command needs to know what the sentence means.
+        assert_eq!(mechanical("colon cancer screening").text, ": cancer screening");
+    }
+
+    #[test]
+    fn runs_of_spaces_collapse_to_one() {
+        assert_eq!(mechanical("hello   there").text, "Hello there");
+    }
+
+    #[test]
+    fn leading_and_trailing_spaces_are_trimmed() {
+        assert_eq!(mechanical("  hello there  ").text, "Hello there");
+    }
+
+    #[test]
+    fn a_space_before_a_mark_is_removed() {
+        assert_eq!(mechanical("Hello , world").text, "Hello, world");
+    }
+
+    #[test]
+    fn whitespace_alone_is_not_a_change() {
+        // Otherwise the flag is true on nearly every dictation and Step 5's report says
+        // nothing. A user cannot see a collapsed double space.
+        let result = mechanical("Hello  there");
+
+        assert_eq!(result.text, "Hello there");
+        assert!(!result.changed);
+    }
+
+    #[test]
+    fn trailing_line_breaks_survive_where_trailing_spaces_do_not() {
+        assert_eq!(mechanical("Hello there\n\n   ").text, "Hello there\n\n");
+    }
+
+    #[test]
+    fn the_first_word_of_the_text_is_capitalised() {
+        let result = mechanical("hello there");
+
+        assert_eq!(result.text, "Hello there");
+        assert!(result.changed);
+    }
+
+    #[test]
+    fn a_word_after_a_full_stop_is_capitalised() {
+        assert_eq!(mechanical("Hello. how are you").text, "Hello. How are you");
+    }
+
+    #[test]
+    fn a_word_the_user_spells_in_their_word_list_is_never_capitalised() {
+        // Dictionary correction restores `kubectl`; capitalising it here would undo the
+        // step before and the word list would silently lose.
+        let result = mechanical_fixes("kubectl apply this", &vocabulary("kubectl"), MechanicalPolicy::default());
+
+        assert_eq!(result.text, "kubectl apply this");
+        assert!(!result.changed);
+    }
+
+    #[test]
+    fn a_two_word_term_protects_its_first_word_from_a_capital() {
+        // The word at the sentence start is `git`, which never equals the whole term, so
+        // comparing against the term text alone would capitalise it.
+        let result = mechanical_fixes("git rebase the branch", &vocabulary("git rebase"), MechanicalPolicy::default());
+
+        assert_eq!(result.text, "git rebase the branch");
+    }
+
+    #[test]
+    fn a_word_already_holding_a_capital_is_left_alone() {
+        assert_eq!(mechanical("iPhone battery life").text, "iPhone battery life");
+    }
+
+    #[test]
+    fn a_long_transcript_with_no_terminal_punctuation_gets_a_full_stop() {
+        let result = mechanical("This is a long enough sentence to need one");
+
+        assert_eq!(result.text, "This is a long enough sentence to need one.");
+        assert!(result.changed);
+    }
+
+    #[test]
+    fn the_trailing_full_stop_floor_is_exactly_six_words() {
+        assert_eq!(mechanical("Just five words right here").text, "Just five words right here");
+        assert_eq!(mechanical("Just six words in this one").text, "Just six words in this one.");
+    }
+
+    #[test]
+    fn text_already_ending_in_any_mark_gets_no_full_stop() {
+        let excited = "This is a long enough sentence to need one!";
+        let bracketed = "See the notes in the file (attached)";
+
+        assert_eq!(mechanical(excited).text, excited);
+        assert_eq!(mechanical(bracketed).text, bracketed);
+    }
+
+    #[test]
+    fn the_trailing_full_stop_goes_before_a_trailing_line_break() {
+        let result = mechanical("this is a long enough sentence new paragraph");
+
+        assert_eq!(result.text, "This is a long enough sentence.\n\n");
+    }
+
+    #[test]
+    fn empty_text_is_valid_and_fixes_to_nothing() {
+        let result = mechanical("");
 
         assert_eq!(result.text, "");
         assert!(!result.changed);

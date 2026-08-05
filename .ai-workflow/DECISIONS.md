@@ -1880,3 +1880,82 @@ Applies To:
 - Does **not** authorise 4b, the refiner, any chat deployment, or any change to `stt/models.rs`
 - Supersedes nothing; the 2026-07-29 G1 options (tighten, lower the deadline, revise G1 with
   evidence) remain the three honest responses if 4b is ever built and misses
+
+---
+
+### 2026-08-05 - Mechanical fixes: spoken punctuation ships behind two guards the plan does not name, and number normalisation does not ship at all
+
+Decision: `transform::determ::mechanical_fixes` is built with four passes — spoken punctuation,
+whitespace, sentence capitals, trailing full stop — and **three departures from `PHASE4-PLAN.md`
+Step 4**, all of them narrowing:
+
+1. **A determiner guard.** A spoken punctuation word immediately after `a`, `the`, `my`, `one` and
+   sixteen others (`MECHANICAL_DETERMINERS`) is left as speech. The plan's only ambiguity rule is
+   "stands alone between whitespace", which converts *"a comma splice"* into *"a, splice"*.
+2. **Capitalisation compares the first word of a vocabulary term, not the whole term.** A word
+   spelled exactly like a term's first word is never capitalised.
+3. **Number and date normalisation is not built**, as the plan itself instructs — recorded here so
+   it is a deferral rather than an omission. *"I'll take two"* must not become *"I'll take 2"*.
+
+Departure 2 exists because of a constraint carried forward from Step 3: dictionary correction
+restores `kubectl`, and a sentence-start capital would turn it into `Kubectl`, so the user's word
+list silently loses the moment the two passes run together. Comparing against the whole term text
+would have fixed only single-word terms — with `git rebase` in the list the word at the sentence
+start is `git`, which never equals `"git rebase"`, and the defect survives. Pinned by
+`a_two_word_term_protects_its_first_word_from_a_capital`.
+
+**The terminator guard is kept as the plan writes it, and its cost is stated rather than hidden.**
+A spoken `period`, `full stop`, `question mark` or `exclamation mark` converts only at the end of
+the text or before a capitalised word. That rule is **anti-correlated with need**: a transcriber
+that writes out the literal word *"period"* is very likely not capitalising the next word either,
+so the guard blocks in the case the conversion is wanted. It is kept because the failure is a miss
+and the alternative failure is a corruption, which is the right way round on this charter — but
+**nothing measured so far shows that terminators work**, and no later step may record that they do.
+
+The corpus was extended to settle this and could not. `extract_corpus.py` now counts every
+occurrence of the nine phrases across the prototype's 52 dictations, and whether each is at end of
+text, followed by a capital, or after a determiner. **All counts are zero: none of the nine phrases
+occurs at all.** Unlike the filler measurement, that is *not* evidence the feature is unwanted —
+nobody says "new line" to an application that does not support it, so this feature creates its own
+usage and the absence is expected. `--record-transcripts` (plan Step 6) collects the data that can
+settle the guard against Capture's own transcriber.
+
+Alternatives considered:
+
+- **Drop the terminator guard and convert `period` unconditionally.** Rejected. It makes the
+  feature work in the common case and corrupts *"the period was long"* silently, in text that has
+  already landed in the user's document. Invariant 8's logic — fail closed, fast and quietly — is
+  the house rule for exactly this shape of choice.
+- **A `Rewrite` that carries the spans it rewrote**, so the capital pass knows which words came
+  from the vocabulary. Rejected as too wide for this step; it is the same widening Step 3 declined.
+  Comparing against the term list directly costs one `Vec<&str>` per call and needs no new type.
+- **Three policy flags** (spoken punctuation, capitals, trailing stop). Rejected: Step 5 owns
+  `Policy` and would have to absorb the churn, and only the spoken conversion can replace a word
+  the user actually said. One flag, `MechanicalPolicy::spoken_punctuation`.
+- **Aliases `exclamation point` and `semi colon`.** Rejected without evidence. Both are real, and
+  each addition silently widens what can fire on ordinary speech. The plan names nine phrases; nine
+  are built.
+- **Trimming trailing line breaks with the trailing spaces.** Rejected. A break is there because
+  the user asked for one out loud, and deleting an explicit command is worse than an unwanted blank
+  line. The trailing full stop is inserted *before* them instead.
+
+Tradeoff: `colon` is also a body part, and the determiner guard does not cover *"colon cancer"*,
+which becomes *": cancer"*. Separating the noun from the command needs to know what the sentence is
+about, which is a model's job. Accepted, pinned by
+`a_punctuation_word_used_as_a_noun_can_still_convert_which_is_known_and_accepted`, and the policy
+switch exists for the user this bites. Second tradeoff: whitespace-only tidying deliberately does
+**not** set `changed`, so a transcript whose sole defect was a double space reports no change. The
+flag feeds Step 5's report, and a flag that is true on nearly every dictation carries no
+information; the snippet hard-skip rides on a separate flag and is unaffected.
+
+Reviewed: the advisor required the measurement above before any of this was written, caught that
+the capitalisation guard as designed failed on multi-word lowercase terms (departure 2), and
+required that the determiner guard be recorded here rather than left as an undocumented deviation.
+
+Applies To:
+- `capture-core::transform::determ` — `mechanical_fixes`, `MechanicalPolicy`, and the six
+  `MECHANICAL_*` / `SPOKEN_PUNCTUATION` constants; 27 tests, workspace at 300
+- `PHASE4-PLAN.md` Step 4 — carries a pointer to this entry, as Steps 2 and 3 already do
+- `PRODUCT.md` §7.4.2 — "number and date normalization" is **deferred, not delivered**
+- Does **not** authorise 4b, and does not close Phase 4
+- Supersedes nothing
