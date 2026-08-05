@@ -19,7 +19,7 @@
 //! - [`inject`] — text injection, and the re-verification gate that guards it (G2).
 //! - [`target`] — window identity capture and re-verification (G2).
 //!
-//! Still to come: `stt` (Phase 1–2), `transform` (Phase 4), `inject` (Phase 1),
+//! Still to come: `stt` (Phase 1–2), `inject` (Phase 1),
 //! `queue` (Phase 5), `store` (Phase 6), `metrics` (Phase 2).
 
 pub mod audio;
@@ -30,6 +30,7 @@ pub mod ptt;
 pub mod stt;
 pub mod target;
 pub mod time;
+pub mod transform;
 
 pub use ptt::{Action, Event, Ptt, State};
 pub use inject::{Injection, inject};
