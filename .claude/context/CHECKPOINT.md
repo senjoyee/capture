@@ -1,15 +1,16 @@
 # Session checkpoint
-_Updated: 2026-08-05 (seventh session, the prepared commit landed) — main_
+_Updated: 2026-08-05 (seventh session, prepared commit landed; hotplug walk started) — main_
 
-_**The anchor fix `a799a7a` PASSED on hardware.** Through a 100% → 150% scaling change of the
-external monitor, with Settings on the primary, the pill stayed on the external and every
-`[position]` line was arithmetically correct. Recorded in `DECISIONS.md` (2026-08-04 entry) with
-its scope caveat: this settles **`WM_DPICHANGED` only**, not `WM_DISPLAYCHANGE`/undock. The
-monitor is back at 100%. **One item did not get run and must not be quietly dropped: the 1.5x
-`Paste anyway` click, which is a `db472a1` question, not an `a799a7a` one — fold it into the
-hotplug session.** Read "Next action" and the two live findings; everything above them is
-compressed history whose detail now lives in `.ai-workflow/DECISIONS.md` and the commit
-messages._
+_**Live work: the display-hotplug walk, the last item in Phase 3.** Instruction 1 of 4 has been
+given to the user and NOT yet run, so there is no walker on screen and nothing to lose. Go
+straight to "Next action". The design decision made 08-05 — **do the clean 100% hotplug first,
+the 150% click second** — is recorded there with its reasoning; do not silently reorder it._
+
+_Settled earlier and not to be re-run: **the anchor fix `a799a7a` PASSED on hardware** through a
+100% → 150% scaling change with Settings on the primary. Recorded in `DECISIONS.md` (2026-08-04)
+and committed as `625bd69`, with its scope caveat — this settles **`WM_DPICHANGED` only**, not
+`WM_DISPLAYCHANGE`/undock. Everything above "Live findings" is compressed history whose detail
+lives in `.ai-workflow/DECISIONS.md` and the commit messages._
 
 ## Objective
 Building Capture, a Windows tray dictation utility (hold key, speak, polished text appears at
@@ -118,10 +119,47 @@ under mixed-DPI multi-monitor, display hotplug, and RDP." Stop looking for a §9
 **The live level meter is NOT outstanding.** It computes real RMS on the audio consumer thread
 (`engine.rs`), publishes through an atomic, and `render::draw_meter` draws it every frame.
 
-Tests: **41 in capture-overlay lib**, 196 workspace-wide. Clippy clean.
+Tests: **41 in capture-overlay lib**, **199 workspace-wide** (115 + 19 + 4 + 3 + 17 + 41; the
+earlier "196" was a miscount, corrected against a full run on 08-05). All green. Clippy clean.
 
 Remaining in Phase 3 after the matrix: rolling partial transcripts, blocked on the provider (no
 streaming on the configured Azure deployment) and likely a formal deferral rather than work.
+
+---
+
+## The user's goal: production and daily use (stated 2026-08-05)
+
+**The user is keen to stop building and start using Capture.** That reframes priorities and should
+not be forgotten — it is the standing goal the next sessions serve.
+
+**Readiness assessed 08-05 against `PRODUCT.md` §10: 3½ of 8 phases done.** Verified by reading
+the tree, not from memory. Phases 0–2 complete (G1 measured p50 682 ms / p95 883 ms; G2 holds).
+Phase 3 ~90%. **Phases 4–7 are not started — confirmed by `git ls-files`: no `transform/`, no
+`queue/`, no `store/`, no `capture-settings` crate. Every "spool" hit in the codebase is a comment
+pointing at Phase 5.**
+
+Four things block production, in the order they were put to the user:
+1. **There is no application.** No `[[bin]]`, no `main.rs`, no tray, no installer, no signing.
+   The only way to run it is `cargo run --example dictate -p capture-overlay`, which needs a
+   terminal open and a Rust toolchain.
+2. **G3 does not hold.** No disk spool, so a crash or restart loses the recording. Retry is
+   in-session only.
+3. **Text is raw** — no transform pass. The product's own one-liner promises *polished* text.
+4. **The API key is a plain env var** (`AZURE_API_KEY`), not Credential Manager. Invariant 11.
+
+**Recommendation put to the user, not yet accepted or rejected — a "daily driver" milestone
+smaller than any phase**, on the reasoning that daily use is what reveals what to build next:
+(a) real binary + tray icon — **the checkpoint's own deferral said to pull the tray forward "if
+the user says the terminal is actively slowing them down", and they have now effectively said
+that**; (b) key into Credential Manager; (c) finish Phase 3's hotplug walk; (d) **then Phase 5
+(durability) before Phase 4 (polish) — a deliberate inversion of the numbered build order**,
+because losing speech you already said is worse than rough punctuation.
+
+**Flagged to the user, unresolved: work-laptop privacy.** Their git identity on this machine is a
+`softwareone.com` address, every dictated word goes to an Azure endpoint, there is no local STT
+path (§5.6, unbuilt) and no per-app exclusion list (Phase 6). Nothing is *stored* yet — no history
+DB exists — so exposure is narrower than it will become. Raised as a policy question for them to
+check, deliberately not as an objection.
 
 ---
 
@@ -278,98 +316,79 @@ kept because the reasoning is not derivable from the code:
 
 ## Next action
 
-**Confirm the anchor fix (`a799a7a`) on hardware.** One setup checks the fix *and* advances the
-§9.6 matrix. **Instructions 1–3 of 4 are done and 3 PASSED. Only the click remains.**
+### Completed and closed — the 2026-08-04 anchor walk. Do not re-run or re-derive.
 
-**Environment verified 2026-08-04, before any instruction (do not re-check unless something
-moves):** both monitors attached, `DISPLAY1` primary at `(0,0)` and `DISPLAY2` at `(1920,0)`
-1920x1080; the external started at 100%. See the gotcha on which PowerShell call proves what.
+Instructions 1–3 of that walk ran and **3 PASSED**: `a799a7a` is confirmed on hardware. Full
+narrative — both traces, the arithmetic, the four pass criteria, the two non-criterion
+observations — is in `.ai-workflow/DECISIONS.md` (2026-08-04 entry) and commit `625bd69`. **Read
+it there, not here.** The external monitor was returned to 100% afterwards and nothing is owed.
 
-**Done — instruction 1.** Terminal on the secondary, walker relaunched with the trace on:
-`$env:CAPTURE_OVERLAY_DEBUG_POSITION=1; cargo run --example states -p capture-overlay`.
-Cargo reported `Finished ... in 5.17s` with **no recompile**, and the binary's 08-03 12:29:38
-timestamp postdates all three of that day's commits — so the stale-binary trap cannot have fired
-here, and this run genuinely contains the fixes under test.
-
-**Done — instruction 2 (baseline re-established).** Typed `blocked`. The walker reported
-`monitor dpi: 96 (100%)`, confirming the terminal was genuinely on the secondary. **Baseline = 2
-`[position]` lines, reproducing the fifth session's digit for digit:**
-```
-[position] dpi 120 pill 700x80px -> (2530,892)  work (1920,0)-(3840,1032)  anchor foreground
-[position] dpi  96 pill 560x64px -> (2600,920)  work (1920,0)-(3840,1032)  anchor overlay (rescale)
-```
-Line 1 is `apply()` drawing at the laptop's 125% but already placing into the secondary's work
-area (foreground = the terminal). Line 2 is the documented two-step settle, and is **the
-fresh-launch trap in person: an `anchor overlay (rescale)` line produced with Settings never
-opened.**
-
-**PASSED — instruction 3 (the discriminating step).** Settings opened, dragged fully onto the
-primary/laptop screen, System → Display → `2` thumbnail → Scale **150%**. Nothing typed into the
-walker. Two lines followed the baseline:
-```
-[position] dpi  96 pill 560x64px -> (2600,896)  work (1920,0)-(3840,1008)  anchor overlay (rescale)
-[position] dpi 144 pill 840x96px -> (2460,840)  work (1920,0)-(3840,1008)  anchor overlay (rescale)
-```
-**The work-area origin stayed `1920` on every line — the pill never went near the laptop, and
-`a799a7a` is confirmed on hardware.** x landed at 2460 exactly as predicted
-(`1920 + (1920−840)/2`), the label named the `rescale` path on both, and the arithmetic is right
-throughout: `1008 − 48 − 64 = 896` on the first, `1008 − 72 − 96 = 840` on the second (the 48-DIP
-margin scaling to 72 px at 150%). The bottom moving 1032 → 1008 is the taskbar's 48 DIP reserving
-72 px instead of 48 — legitimate, not drift. Line 3 is the two-step settle again: the *new* work
-area read with the *old* scale still cached.
-
-**Two observations recorded with the pass, neither of them a pass criterion:**
-- **Only 2 lines followed the baseline, not the fifth session's 18.** The shell settled in one
-  step here.
-- **The transient work-area read did not bite on this transition.** The resting line is
-  arithmetically correct and the pill kept its full 48-DIP margin — unlike the fifth session,
-  where the last line won with a no-taskbar 1200 reading. **This does not retire that finding**;
-  it is a different transition, and the hotplug case is still the one that matters.
-
-**Scope of what this settles — do not overclaim it in the commit.** This is an in-place scaling
-change, i.e. the `WM_DPICHANGED` path, which is exactly the path `fea653d` says the
-self-consistency argument covers completely. It says **nothing** about `WM_DISPLAYCHANGE` /
-undock, where `win.hwnd`'s rect may be stale mid-transition. The hotplug walk remains the
-experiment that decides that.
-
-**NOT RUN, and deliberately not absorbed into "the walk completed" — instruction 4.** The
-session ended before the click and the external went back to 100%, which cannot be undone without
-rebuilding the entire setup (walker on the secondary → `blocked` → Settings on the primary →
-150%). **It is not a gap in `a799a7a`'s verification**: `a799a7a` is about which *monitor* is
-chosen, the click is about whether *hit geometry* follows a scale change, which is `db472a1`.
-Recorded as an outstanding item against `db472a1`, not as a failure.
-
-Why it is still worth doing rather than quietly dropping: the 1.25x click already on record is
-only ~83% discriminating (a band of the button's left edge reads as `Dismiss` under a stale 96,
-so `nc_hit_test` answers `HTCLIENT` either way). A 96→144 centre click is the clean one — hit
-rects are stored in DIPs and divided by the cached scale, so under a stale 96 a centre click at
-~px 681 from the pill's left edge is compared against a DIP rect ending at 508 and lands outside
-every control. **Fold it into the hotplug session rather than rebuilding the 150% setup for it
-alone.**
-
-**Pass criteria — all four met, kept for the commit message's benefit.** Origin stayed `1920`
-(the discriminating half; `0` would have meant the pill went to the laptop). x landed at `2460`,
-which is cleaner evidence than y because it does not depend on the taskbar. The bottom moving
-1032 → 1008 was expected and is not drift. The label read `anchor overlay (rescale)` — the wiring
-check no unit test can perform. Under the old code these lines would have read `anchor foreground`
-with `work (0,0)-(1920,1140)` and the pill would visibly have changed screens.
-
-**Done — the external monitor is back at 100%**, verified two ways (see the note under machine
-geometry). Nothing owed there.
-
-**Done — the verification is recorded** in `DECISIONS.md` as the 2026-08-04 entry, with the
-`WM_DPICHANGED`-only scope caveat and instruction 4 named as outstanding.
-
-**Done — committed 2026-08-05.** The verification entry, this file, and the `.gitignore` rule
+**Committed `625bd69`, 2026-08-05:** the verification entry, this file, and the `.gitignore` rule
 landed together. **This file is now tracked**, which answers the standing `.claude/` question:
 `CHECKPOINT.md` is versioned like `DECISIONS.md`, the per-session `.watch-*.json` files stay
-ignored. Note for future edits: **stage this file by path, never `.claude/` wholesale** — the same
+ignored. For future edits: **stage this file by path, never `.claude/` wholesale** — the same
 directory holds the throwaway watch files.
 
-### Next: the hotplug walk
-It now carries three things at once: the transient work-area read (see "Live findings"), whether
+**The one thing from that walk kept here rather than in `DECISIONS.md`, because it is needed to
+*run* the outstanding click:** hit rects are stored in DIPs and divided by the cached scale, so
+under a stale 96 a **centre** click at ~px 681 from the pill's left edge is compared against a DIP
+rect ending at 508 and lands outside every control. That is why a 96→144 centre click is the clean
+experiment, and why the 1.25x click already on record is only ~83% discriminating — a band of the
+button's left edge reads as `Dismiss` under a stale 96, so `nc_hit_test` answers `HTCLIENT` either
+way. It is a `db472a1` question (does hit geometry follow a scale change), **not** an `a799a7a`
+one (which monitor is chosen), so it is not a gap in what `625bd69` claims.
+
+### THE LIVE TASK: the hotplug walk, Phase 3's last item
+
+It carries three things at once: the transient work-area read (see "Live findings"), whether
 `Anchor::Overlay` is right on `WM_DISPLAYCHANGE` (see `fea653d`), and the deferred 1.5x
 `Paste anyway` click. RDP stays explicitly untested.
+
+**Environment verified 2026-08-05 by the assistant, no user step needed — do not re-check unless
+something moves.** `AllScreens` reports `DISPLAY1` primary at `(0,0)` 1536x960 (the laptop's
+1920x1200 virtualized at 125%, as expected — PowerShell is not per-monitor DPI-aware) and
+`DISPLAY2` at `(1920,0)` **1920x1080 un-virtualized, i.e. still at 100%**. Matches the recorded
+machine geometry exactly.
+
+**Design decision, 08-05 — clean 100% hotplug FIRST, 150% click SECOND. Do not reorder.** The
+external is *already* at 100%, so the single-variable hotplug costs nothing to set up. Running the
+150% click first would mean unplugging at 150%, and a failure would then have two candidate causes
+(monitor selection vs. a DPI change) instead of one. The 150% setup is expensive to rebuild, which
+is exactly why the click was dropped last session — but that is an argument for doing it in the
+same session, not for doing it first. **This design was NOT advisor-reviewed: the advisor tool was
+overloaded on three consecutive calls on 08-05.**
+
+**The four instructions. One per message — see the user-preference gotcha; this is the walk it was
+written for.**
+
+1. **Not yet run.** Drag the terminal onto the **external** monitor, then
+   `$env:CAPTURE_OVERLAY_DEBUG_POSITION=1; cargo run --example states -p capture-overlay`.
+   Terminal on the external is what puts the pill there, because `apply()` anchors a newly shown
+   state to the **foreground** window. Report: whether cargo recompiled, and the `monitor dpi:`
+   line. **Expect `96 (100%)`; a `120` means the terminal is still on the laptop — restart.**
+2. Type `blocked`. Record the **baseline `[position]` line count** — per-run, dies with the
+   process, and only lines beyond it are evidence.
+3. **Disconnect the external display**, then type nothing. Read the new trace lines.
+   `Win+P` → "PC screen only" is the low-friction method and still raises `WM_DISPLAYCHANGE`;
+   physical unplug is the fallback if it does not reproduce. The terminal will move to the laptop
+   and its scrollback survives, so the trace is still readable.
+4. Then decide whether the 1.5x click justifies rebuilding the 150% setup in the same session.
+
+**How to read the result — this is the whole reason the trace exists** (`window.rs:664`: a pill
+positioned onto a departed monitor and a pill that failed to render are *the same observation*):
+- Coordinates **inside** the surviving monitor's work area but **no pill** ⇒ the renderer.
+  `rebuild_if_needed` keeps the old renderer when `Renderer::new` fails mid-transition, and
+  `position()` reads `renderer.pixel_size()` for the centring maths, so stale pixel dimensions are
+  live candidate. Never ruled out.
+- Coordinates **outside** it ⇒ monitor selection, i.e. `Anchor::Overlay` is wrong on
+  `WM_DISPLAYCHANGE` and `fea653d`'s partial argument fails.
+
+The prior observation to reproduce: with the pill on the external, unplugging made it **vanish**
+and replugging brought it **back** — it did not migrate to the laptop. **That diagnosis was made
+against dead code (pre-`f5453d5`, when `rescale()` had never run at all), so treat it as
+unverified rather than as the expected result.**
+
+Afterwards: record in `DECISIONS.md`, note RDP as explicitly untested, and commit.
 
 **After that, the matrix's remaining items:**
 - **Hotplug during an interactive state.** Now meaningful *and* it has two specific hypotheses to
