@@ -9,6 +9,14 @@
 # Never commit credentials.
 .env
 
+# Extracted dictation history awaiting the user's review (Phase 4, Step 0).
+# `.ai-workflow/extract_corpus.py` writes this next to itself, and it holds real
+# transcripts of the user's speech. Invariant 13: a dictation log is an unusually
+# complete record of someone's working life, and this repo lives on a work laptop.
+# The reviewed subset lands deliberately at crates/capture-core/tests/corpus/, which
+# is NOT covered by this rule — committing it must be an explicit act, never a default.
+.ai-workflow/corpus_review.jsonl
+
 # Claude Code session state. CHECKPOINT.md is a design record in the same class as
 # DECISIONS.md and IS tracked — it is the only record of the §9.6 hardware walk's
 # procedure and its open findings. The per-session watch files are throwaway.

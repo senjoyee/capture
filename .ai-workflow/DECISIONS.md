@@ -1780,3 +1780,103 @@ Applies To:
 - Explains, and closes, the "pill vanishes on unplug" observation as a `f5453d5` artifact
 - `PRODUCT.md` §9 open question 6: mixed-DPI and hotplug now verified, **RDP untested**
 - Does **not** retire the transient work-area read, which stays open and unfixed
+
+---
+
+### 2026-08-05 - Phase 4 splits into a deterministic half and a model half; the corpus says the model half has almost nothing to do
+
+Decision: Phase 4 is built as **4a — deterministic pass** (snippet expansion, dictionary
+correction, mechanical fixes; no network, no new dependency) and **4b — conditional model pass**
+(trigger predicates, refiner, validation gate, counters), with a **stop-or-continue checkpoint
+between them**. 4a is authorised and starts now. 4b is not authorised, and the measurement below is
+the reason the checkpoint is real rather than ceremonial.
+
+**The measurement.** The prototype's source tree is gone, but its history database survived at
+`%APPDATA%\com.whispr.app\history.db` — 53 rows of `dictations(id, ts, process_name, window_title,
+raw, cleaned, duration_secs)`, last written 2026-07-21. The user authorised reading it on
+2026-08-05. It was extracted read-only by a script that prints **aggregates only** and never echoes
+transcript text, so no dictation of theirs entered a chat transcript or a subagent's context.
+52 rows have non-empty `raw`; one is empty.
+
+Word count per dictation: min 2, p25 **4**, median **15**, p75 29, p90 54, max 130. Distribution by
+application: `chrome.exe` 39, `notepad.exe` 7, `olk.exe` 5, `claude.exe` 1. **The median dictation
+is a fifteen-word chat message**, which is §7.4.3's "short clean sentence into a chat box" as the
+*typical* case rather than the exception invariant 10 anticipated.
+
+Hit rate of each §7.4.3 candidate trigger, as the plan's Step 9 defines them:
+
+| Trigger | Hits | Share |
+|---|---|---|
+| `Filler` (`um`, `uh`, `erm`, `hmm`, `er` at word boundaries) | **0 / 52** | 0% |
+| `SelfCorrection` (`I mean`, `sorry,`, `no wait`, `scratch that`, `actually,`) | **0 / 52** | 0% |
+| `Enumeration` (three or more of `first`/`second`/`then`/`next`/`also`/`finally`) | **0 / 52** | 0% |
+| `Unstructured` (no terminal punctuation) | 9 / 52 | 17% |
+| **Any** — i.e. the model pass would run | **9 / 52** | **17%** |
+
+**Three of the four fire at zero, and the fourth is not a language-model job.** "No full stop at the
+end" is fixed by appending a full stop, which is Step 4's mechanical fix in the deterministic half.
+So against real data from this user, **every trigger except `Length` is either dead or
+deterministically fixable**, and the conditional pass's own justification — remove filler, resolve
+self-corrections, structure enumerations — has no instances to act on.
+
+The likeliest explanation for the three zeroes is that the transcription model strips disfluency at
+source; modern speech models do not emit `um`. **This is not verified and is not treated as
+settled**: the prototype's source is gone, so `raw` cannot be confirmed to be the verbatim STT
+response rather than something already processed. It is not chased, because the durable answer is
+already in the plan — `--record-transcripts` on the harness makes Capture's own transcriber settle
+it against Capture's own data. Stated honestly, the claim is "whatever the prototype's transcriber
+did, filler never reached the stored text", not "filler does not occur".
+
+**One constant is now measured rather than guessed.** Step 4 appends a trailing full stop only when
+the text is "over a few words". The nine unstructured rows have lengths
+`[2, 3, 3, 9, 14, 22, 54, 71, 93]` — **three of nine are five words or fewer**, and for those a full
+stop is wrong English, not a fix. There is a clean gap between 3 and 9, so the floor is set at
+**6 words**: `[2,3,3]` excluded, everything from 9 up included, with no row sitting on the boundary.
+This is exactly the defect the rule would otherwise have introduced on the most common dictation
+shape in the data — 39 of 52 are in a browser.
+
+Alternatives considered:
+
+- **One continuous Phase 4.** Rejected. It puts the network work, the invariant-7 re-verification
+  and the corpus build ahead of the first user-visible improvement, and the user's stated goal
+  (`CHECKPOINT.md`) is to stop building and start using Capture.
+- **Skip 4a, go straight to the model pass**, on the theory that a model fixes everything the
+  deterministic pass does. Rejected on invariant 9 before the measurement, and now rejected on
+  evidence as well: the deterministic pass covers 100% of what actually fires.
+- **Add a deterministic filler stripper instead**, inferring from `filler: 0%` that the work simply
+  moved. Rejected. 0/52 means there is nothing to strip, and a stripper risks eating `er` inside a
+  real word or a surname. 4a stays at the planned scope.
+- **Commit `window_title` alongside `raw`.** Rejected. Nothing in 4a needs it — the predicates key
+  on process name — and it is the field most likely to carry a document name or an email subject
+  into a git repository on a work laptop with a `softwareone.com` identity. The extraction omits it.
+
+Tradeoff: the sample is 52 dictations from one user through a different application, which is small
+and not necessarily representative of how they will dictate once Capture is the daily driver. A 0%
+hit rate over 52 rows does not establish 0% in general. Accepted, because the decision it informs is
+not "delete 4b" but "do not build 4b before re-checking against Capture's own data" — and the cost
+of being wrong is a deferred feature, not a defect. The trailing-stop floor of 6 is the one place a
+number is being frozen from this sample, and it sits in a gap wide enough (3 to 9) that a modest
+shift in the data does not move it.
+
+**The latency argument that motivated the split is unchanged and independent of this.** Phase 2 exit
+measured p50 626 ms / p95 789 ms against G1's p50 < 800 / p95 < 1200, leaving ~175 ms and ~410 ms.
+A model round trip does not fit. Worse, the refined set is not a random sample: the length trigger
+selects long dictations, which already had long transcription times, so the refined set is drawn
+from the same tail that sets p95 and p95 degrades at a refine rate **below** 5%. A measured 17%
+trigger rate is more than three times that — which on its own would have forced the trigger to be
+tightened, before the zero hit rates made the question moot.
+
+Reviewed: the advisor was reached this time, after five consecutive overloads on 2026-08-05. It
+caught the trailing-full-stop over-read (that the 17% includes short chat fragments where no stop
+belongs), which is why the floor above is measured rather than assumed, and required the
+`window_title` exclusion.
+
+Applies To:
+- `capture-core::transform` — the whole module, not yet written; 4a is Steps 1-6 of the plan
+- `PRODUCT.md` §7.4.2 — the trailing-stop rule's "over a few words" is now **6 words**, measured
+- `PRODUCT.md` §7.4.3 — three of its four named signals do not occur in the available real data
+- `PRODUCT.md` §10 Phase 4 — its exit criterion (skip and rejection rates measurable) belongs to
+  4b, so **4a alone does not close Phase 4** and must not be recorded as doing so
+- Does **not** authorise 4b, the refiner, any chat deployment, or any change to `stt/models.rs`
+- Supersedes nothing; the 2026-07-29 G1 options (tighten, lower the deadline, revise G1 with
+  evidence) remain the three honest responses if 4b is ever built and misses
