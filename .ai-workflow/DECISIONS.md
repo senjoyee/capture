@@ -1679,3 +1679,104 @@ Applies To:
 - Does **not** touch `WM_DISPLAYCHANGE` / hotplug, still open
 - Outstanding against `db472a1`: the 1.5x `Paste anyway` click
 - `.claude/context/` is committed alongside this entry, see the commit message
+
+---
+
+### 2026-08-05 - Display hotplug verified: the pill migrates, renders, and stays clickable
+
+Verification, not a decision. This is the experiment the previous entry named as outstanding and
+that `fea653d` said would decide `Anchor::Overlay` on `WM_DISPLAYCHANGE`. It passes, and it closes
+`db472a1`'s outstanding click as a free by-product.
+
+Setup: walker on the **external** at 100%, `blocked` shown there, then the external disconnected
+via `Win+P` → "PC screen only". Nothing was typed into the walker at any point after `blocked` —
+any re-show calls `apply()` with `Anchor::Foreground` and would have contaminated the result.
+Baseline was 2 `[position]` lines. The four lines in full, the last two being the evidence:
+
+```
+[position] dpi 120 pill 700x80px -> (2530,892)  work (1920,0)-(3840,1032)  anchor foreground
+[position] dpi  96 pill 560x64px -> (2600,920)  work (1920,0)-(3840,1032)  anchor overlay (rescale)
+--- external disconnected ---
+[position] dpi  96 pill 560x64px -> (680,1028)  work (0,0)-(1920,1140)     anchor overlay (rescale)
+[position] dpi 120 pill 700x80px -> (610,1000)  work (0,0)-(1920,1140)     anchor overlay (rescale)
+```
+
+The arithmetic holds on every line: `2530 = 1920+(1920−700)/2`, `892 = 1032−60−80`;
+`2600 = 1920+(1920−560)/2`, `920 = 1032−48−64`; `680 = (1920−560)/2`, `1028 = 1140−48−64`;
+`610 = (1920−700)/2`, `1000 = 1140−60−80`. The 48-DIP bottom margin is honoured at both scales,
+48 px at 96 and 60 px at 120. The two-step settle appears again, now in the 100%→125% direction:
+the new work area read with the old scale still cached, then the corrected line.
+
+**The pill was confirmed visible on the laptop screen.** That second observation is not optional
+and is why the trace exists at all — `window.rs:664` records that a pill positioned onto a
+departed monitor and a pill that failed to render are the same observation from the user's chair.
+Coordinates alone would have left the renderer hypothesis open.
+
+**Then the free click.** The pill was sitting at 125% having rescaled from 100% *through
+`WM_DISPLAYCHANGE`*, which is the one path `db472a1` had never been exercised on — the previous
+verification reached it only through `WM_DPICHANGED`. A click on the **centre** of `Paste anyway`
+produced:
+
+```
+← overlay event: PasteAnyway
+```
+
+Centre, not the left edge, on purpose: under a stale 96 the button's left-edge band reads as
+`Dismiss` and still fires, so only a centre click discriminates. `a_stale_scale_makes_a_control_
+unclickable` pins 125% precisely so that this claim is not a judgement call — at a stale scale the
+centre lands outside every control and no event is emitted at all. An event naming `PasteAnyway`
+therefore proves `publish_hit_regions()` ran on the display change.
+
+**What this settles.** `Anchor::Overlay` is correct on `WM_DISPLAYCHANGE`. `fea653d`'s reservation
+— that `win.hwnd`'s rect mid-undock is whatever Windows left it at, so the self-consistency
+argument is only partial there — did not materialise on this machine. The anchor rule stands as
+written; do not revert it to the foreground rule on the strength of that argument.
+
+**The prior observation is now explained rather than reproduced.** An earlier session saw the pill
+**vanish** on unplug and **return** on replug. It does not reproduce against the current build.
+That diagnosis was made pre-`f5453d5`, when `rescale()` had never run on any machine because the
+message was sent rather than posted. Dead code, dead observation — it was a symptom of the routing
+defect, not a separate bug.
+
+Three things recorded alongside, none of them a pass criterion:
+
+- **The renderer hypothesis was not triggered, not disproven.** `rebuild_if_needed` keeping the old
+  renderer when `Renderer::new` fails mid-transition remains possible in principle; this transition
+  simply did not fail. `position()` still reads `renderer.pixel_size()` for the centring maths.
+- **The transient work-area read did not bite this transition either.** Both post-unplug lines read
+  `1140`, the correct taskbar-reserved value, not the `1200` no-taskbar reading that the click-test
+  trace came to rest on. **The finding is still not retired**, for the same reason as last time: the
+  mechanism — nothing re-reads the work area once the shell settles — is unchanged in the code, and
+  a transition that behaves says nothing about one that did not. Still no speculative delayed
+  reposition; `KillTimer` semantics have already bitten this codebase once.
+- **The binary recompiled** on launch, against a prediction that it would not. Harmless, and the
+  safe direction: a fresh build from a `git status`-clean tree is stronger currency evidence than
+  the timestamp check it replaced. The hazard is always the opposite one — a stale binary does not
+  error, it silently answers the old question.
+
+**RDP is explicitly untested.** It is the third limb of `PRODUCT.md` §9's open question 6 and
+cannot be exercised on this hardware. Recorded here as untested rather than left to fall off the
+list silently, which is how the level meter was once lost. Closing Phase 3 does not close this.
+
+**Unreviewed, stated rather than hidden.** The advisor tool was overloaded on all five attempts
+across 2026-08-05 — three against this walk's design, two against its execution and conclusion.
+Both the design and this entry are therefore unreviewed. The design's reasoning is on the record
+in the checkpoint (clean 100% hotplug first, so a failure would have one candidate cause rather
+than two) and survived contact with the hardware, but it did not get a second opinion.
+
+**The 1.5x `Paste anyway` click, outstanding since the previous entry, is retired as redundant.**
+The 1.25x centre click above answers the same `db472a1` question and answers it through the harder
+path. What 1.5x uniquely adds is that even an *off-centre* click misses under a stale scale; since
+the click actually taken was centre-aimed and the unit test pins 125%, that margin buys nothing.
+Rebuilding the 150% setup for it is not justified.
+
+Verification: hardware, this machine, 2026-08-05. External returned to "Extend" afterwards; its
+scaling was never altered, so nothing else needed restoring.
+
+Applies To:
+- `capture-overlay::window` — `Anchor`, `anchor_window`, `position`, `rescale`, `publish_hit_regions`
+- Confirms `a799a7a` for `WM_DISPLAYCHANGE`, completing what `625bd69` claimed for `WM_DPICHANGED`
+- Confirms `db472a1` through the `WM_DISPLAYCHANGE` path; retires the outstanding 1.5x click
+- Explains, and closes, the "pill vanishes on unplug" observation as a `f5453d5` artifact
+- `PRODUCT.md` §9 open question 6: mixed-DPI and hotplug now verified, **RDP untested**
+- Does **not** retire the transient work-area read, which stays open and unfixed

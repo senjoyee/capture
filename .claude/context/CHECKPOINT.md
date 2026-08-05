@@ -1,10 +1,26 @@
 # Session checkpoint
 _Updated: 2026-08-05 (seventh session, prepared commit landed; hotplug walk started) — main_
 
-_**Live work: the display-hotplug walk, the last item in Phase 3.** Instruction 1 of 4 has been
-given to the user and NOT yet run, so there is no walker on screen and nothing to lose. Go
-straight to "Next action". The design decision made 08-05 — **do the clean 100% hotplug first,
-the 150% click second** — is recorded there with its reasoning; do not silently reorder it._
+_**The display-hotplug walk RAN on 2026-08-05 and PASSED.** Its full trace, arithmetic and
+conclusions are under "THE HOTPLUG WALK" in "Next action" — that is now a **result to write up**,
+not an experiment to run. **Do not re-run it.**_
+
+_**The walk is COMPLETE and fully written up.** The bonus click passed too. `DECISIONS.md` has the
+2026-08-05 entry. **§9.6 / `PRODUCT.md` §9 open question 6 is now closed except for RDP**, which is
+recorded as explicitly untested and cannot be exercised on this hardware._
+
+_Housekeeping only: **the external display may still be disconnected** — `Win+P` → "Extend"
+restores it; its scaling was never altered. The walker may still be running; closing it frees the
+`link.exe … 1104` lock._
+
+_**Next real work is the "daily driver" milestone** — see "The user's goal" below. The user is
+keen to stop building and start using Capture, and Phase 3's last blocking item just cleared._
+
+_**WRITING STYLE — the user said plainly on 08-05 that the explanations were "too overwhelming".**
+Their global `CLAUDE.md` already asked for plain English, short sentences, no undefined jargon,
+numbered steps. This project's vocabulary (`WM_DISPLAYCHANGE`, anchors, DIPs, commit hashes) is
+exactly what they were objecting to. **Talk about "the pill", "the zoom level", "the terminal" —
+keep the hashes and Win32 names in this file and in `DECISIONS.md`, not in messages to them.**_
 
 _Settled earlier and not to be re-run: **the anchor fix `a799a7a` PASSED on hardware** through a
 100% → 150% scaling change with Settings on the primary. Recorded in `DECISIONS.md` (2026-08-04)
@@ -338,75 +354,63 @@ button's left edge reads as `Dismiss` under a stale 96, so `nc_hit_test` answers
 way. It is a `db472a1` question (does hit geometry follow a scale change), **not** an `a799a7a`
 one (which monitor is chosen), so it is not a gap in what `625bd69` claims.
 
-### THE LIVE TASK: the hotplug walk, Phase 3's last item
+### THE HOTPLUG WALK — RAN 2026-08-05 (eighth session) AND **PASSED**. Not yet written up.
 
-It carries three things at once: the transient work-area read (see "Live findings"), whether
-`Anchor::Overlay` is right on `WM_DISPLAYCHANGE` (see `fea653d`), and the deferred 1.5x
-`Paste anyway` click. RDP stays explicitly untested.
+Instructions 1–3 ran. The binary **did recompile** (my "no recompile" prediction was wrong and
+harmless — a fresh build from a `git status`-clean tree is *stronger* currency evidence than the
+timestamp check, and the dangerous direction is the opposite one). Terminal on the external
+reported `monitor dpi: 96 (100%)`. Baseline after `blocked` was **2** lines. `Win+P` →
+"PC screen only" raised the change; nothing was typed into the walker at any point.
 
-**Environment verified 2026-08-05 by the assistant, no user step needed — do not re-check unless
-something moves.** `AllScreens` reports `DISPLAY1` primary at `(0,0)` 1536x960 (the laptop's
-1920x1200 virtualized at 125%, as expected — PowerShell is not per-monitor DPI-aware) and
-`DISPLAY2` at `(1920,0)` **1920x1080 un-virtualized, i.e. still at 100%**. Matches the recorded
-machine geometry exactly.
+**The full four-line trace — this is the evidence, do not re-run to re-derive it:**
+```
+[position] dpi 120 pill 700x80px -> (2530,892)   work (1920,0)-(3840,1032)  anchor foreground
+[position] dpi 96  pill 560x64px -> (2600,920)   work (1920,0)-(3840,1032)  anchor overlay (rescale)
+--- external disconnected here; lines below are the evidence ---
+[position] dpi 96  pill 560x64px -> (680,1028)   work (0,0)-(1920,1140)     anchor overlay (rescale)
+[position] dpi 120 pill 700x80px -> (610,1000)   work (0,0)-(1920,1140)     anchor overlay (rescale)
+```
+Arithmetic checks on every line: `2530 = 1920+(1920−700)/2`, `892 = 1032−60−80`;
+`2600 = 1920+(1920−560)/2`, `920 = 1032−48−64`; `680 = (1920−560)/2`, `1028 = 1140−48−64`;
+`610 = (1920−700)/2`, `1000 = 1140−60−80`. The 48-DIP margin is honoured at both scales
+(48 px at 96, 60 px at 120).
 
-**Design decision, 08-05 — clean 100% hotplug FIRST, 150% click SECOND. Do not reorder.** The
-external is *already* at 100%, so the single-variable hotplug costs nothing to set up. Running the
-150% click first would mean unplugging at 150%, and a failure would then have two candidate causes
-(monitor selection vs. a DPI change) instead of one. The 150% setup is expensive to rebuild, which
-is exactly why the click was dropped last session — but that is an argument for doing it in the
-same session, not for doing it first. **This design was NOT advisor-reviewed: the advisor tool was
-overloaded on three consecutive calls on 08-05.**
+**User confirmed the pill was VISIBLE on the laptop screen.** Final rect x 610→1310, y 1000→1080,
+fully inside `(0,0)-(1920,1140)`.
 
-**The four instructions. One per message — see the user-preference gotcha; this is the walk it was
-written for.**
+**What this settles:**
+- **`Anchor::Overlay` is correct on `WM_DISPLAYCHANGE`.** `fea653d`'s worry — that `win.hwnd`'s
+  rect is whatever Windows left it at mid-transition — did **not** materialise. Do not change the
+  anchor rule back.
+- **The renderer hypothesis is moot for this case.** Coordinates inside *and* pill visible, so
+  `rebuild_if_needed` keeping a stale renderer did not occur here. Not disproven in general, just
+  not triggered.
+- **The prior "it vanished on unplug, came back on replug" observation is explained**: it was
+  made pre-`f5453d5`, when `rescale()` had never run at all. Dead code, dead observation. It does
+  not reproduce against the current build.
+- **The transient work-area read did NOT bite here.** Both post-unplug lines read `1140` — the
+  correct taskbar-reserved value, not the transient `1200`. The mechanism in "Live findings"
+  stays recorded as unfixed and still-possible, but this walk did not hit it.
+- Same two-step settle as the scaling walk, in reverse (100%→125%). Structurally expected.
 
-1. **Not yet run.** Drag the terminal onto the **external** monitor, then
-   `$env:CAPTURE_OVERLAY_DEBUG_POSITION=1; cargo run --example states -p capture-overlay`.
-   Terminal on the external is what puts the pill there, because `apply()` anchors a newly shown
-   state to the **foreground** window. Report: whether cargo recompiled, and the `monitor dpi:`
-   line. **Expect `96 (100%)`; a `120` means the terminal is still on the laptop — restart.**
-2. Type `blocked`. Record the **baseline `[position]` line count** — per-run, dies with the
-   process, and only lines beyond it are evidence.
-3. **Disconnect the external display**, then type nothing. Read the new trace lines.
-   `Win+P` → "PC screen only" is the low-friction method and still raises `WM_DISPLAYCHANGE`;
-   physical unplug is the fallback if it does not reproduce. The terminal will move to the laptop
-   and its scrollback survives, so the trace is still readable.
-4. Then decide whether the 1.5x click justifies rebuilding the 150% setup in the same session.
+**The free bonus click ALSO PASSED.** With the pill at 125% having rescaled from 100% *via
+`WM_DISPLAYCHANGE`* — the one path `db472a1` had never been exercised on — a **centre** click on
+`Paste anyway` produced `← overlay event: PasteAnyway`. Centre is what makes it discriminating:
+under a stale 96 the centre lands outside every control and emits nothing, which is exactly what
+`a_stale_scale_makes_a_control_unclickable` pins at 125%. So `publish_hit_regions()` demonstrably
+ran on the display change. **This retires the outstanding 1.5x click as redundant** — see the
+`DECISIONS.md` entry for why the extra margin buys nothing.
 
-**How to read the result — this is the whole reason the trace exists** (`window.rs:664`: a pill
-positioned onto a departed monitor and a pill that failed to render are *the same observation*):
-- Coordinates **inside** the surviving monitor's work area but **no pill** ⇒ the renderer.
-  `rebuild_if_needed` keeps the old renderer when `Renderer::new` fails mid-transition, and
-  `position()` reads `renderer.pixel_size()` for the centring maths, so stale pixel dimensions are
-  live candidate. Never ruled out.
-- Coordinates **outside** it ⇒ monitor selection, i.e. `Anchor::Overlay` is wrong on
-  `WM_DISPLAYCHANGE` and `fea653d`'s partial argument fails.
-
-The prior observation to reproduce: with the pill on the external, unplugging made it **vanish**
-and replugging brought it **back** — it did not migrate to the laptop. **That diagnosis was made
-against dead code (pre-`f5453d5`, when `rescale()` had never run at all), so treat it as
-unverified rather than as the expected result.**
-
-Afterwards: record in `DECISIONS.md`, note RDP as explicitly untested, and commit.
+**Written up in `.ai-workflow/DECISIONS.md`, entry dated 2026-08-05**, including RDP as explicitly
+untested and the five advisor overloads. That entry is the authority; do not re-derive from here.
 
 **After that, the matrix's remaining items:**
-- **Hotplug during an interactive state.** Now meaningful *and* it has two specific hypotheses to
-  test together: the transient work-area read, and whether `Anchor::Overlay` is right on
-  `WM_DISPLAYCHANGE` (see `fea653d`). This is the experiment that decides the latter. The prior
-  observation to reproduce: with the pill on the external monitor, unplugging made it vanish and
-  replugging brought it back — it did not migrate to the laptop. That diagnosis was made against
-  dead code, so treat it as unverified.
-  - A second candidate cause never ruled out: `rebuild_if_needed` keeps the old renderer if
-    `Renderer::new` fails during the transition, and `position()` reads `renderer.pixel_size()`
-    for the centring maths, so stale pixel dimensions are possible. The trace distinguishes them:
-    coordinates inside the surviving monitor's work area but no pill ⇒ renderer; coordinates
-    outside it ⇒ monitor selection.
 - **Focus on monitor A while a state is shown with monitor B foreground** — subsumed by the
   anchor fix. Now a verification of `a799a7a` rather than an open question. Note that a state
   shown on A **still stays on A** if focus moves to B: nothing repositions on focus change and
   `a799a7a` deliberately adds nothing that does.
-- **RDP** — record as explicitly untested (see "Open questions").
+- **RDP** — explicitly untested, cannot be exercised on this hardware. Now recorded in
+  `DECISIONS.md`; carry it into the Phase 3 close-out rather than letting it lapse.
 
 ---
 
