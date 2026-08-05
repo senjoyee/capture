@@ -1,7 +1,7 @@
 # Session checkpoint
 _Updated: 2026-08-05 (thirteenth session, Phase 4a Steps 1-5 done) — main_
 
-_**Step 5 is DONE and committed** (`96595c0`). **Tests 302 → 322, clippy silent.** `Pipeline::run`
+_**Step 5 is DONE and committed** (`96595c0`). **Tests 302 → 323, clippy silent.** `Pipeline::run`
 is the entry point. The full record is `DECISIONS.md`, 2026-08-05, "The pipeline entry point", and
 `PHASE4-PLAN.md` Step 5 carries the AS BUILT pointer. **Next code work is plan Step 6 — the last
 step of 4a — then STOP and put the 4a/4b decision to the user.** See items 5 and 7._
@@ -18,7 +18,7 @@ eleventh added `3621d3a` Step 3, plus the plan pointer and checkpoint alongside 
 _**Phase 3 is closed. Phase 4a is the live work.** The §9.6 display matrix passed and is fully
 written up in `.ai-workflow/DECISIONS.md`. Do not re-run any part of it._
 
-_**The baseline is 322.** The trap that hid an earlier half-finished state is worth remembering — a
+_**The baseline is 323.** The trap that hid an earlier half-finished state is worth remembering — a
 new module is **not compiled** until its parent has a `mod` line, so `cargo test` returns the old
 count and looks like success. On this repo, **a test count that has not moved is the failure
 signal.** Write the `mod` line in the same edit that creates the file. **Keep this number current:
@@ -64,9 +64,9 @@ Three Phase 3 leftovers, none of them buildable work right now:
 Seven of §8.1's eight states are built and hardware-verified in steady state. The live level meter
 is NOT outstanding — it computes real RMS on the audio consumer thread and draws every frame.
 
-**Tests: 322 workspace-wide** (238 + 19 + 4 + 3 + 17 + 41), all green, clippy silent — the baseline
+**Tests: 323 workspace-wide** (239 + 19 + 4 + 3 + 17 + 41), all green, clippy silent — the baseline
 Step 6 must not break. 199 before Phase 4a; Step 1 added 28, Step 2 added 21, Step 3 added 25,
-Step 4 added 29, Step 5 added 20.
+Step 4 added 29, Step 5 added 21.
 
 ---
 
@@ -214,7 +214,7 @@ All committed; the working tree is clean.
 ---
 
 ## Working commands
-- `cargo test --workspace` — **322 tests** is the baseline to protect.
+- `cargo test --workspace` — **323 tests** is the baseline to protect.
 - `cargo clippy --workspace --all-targets` — must be silent.
 - `cargo test -p capture-overlay --lib` — 41 tests. **Use `--lib` while an example is running.**
 - `py C:\GenAI\capture\.ai-workflow\extract_corpus.py` — regenerates the corpus extract next to
@@ -402,7 +402,7 @@ All committed; the working tree is clean.
    there must be an explicit act.
 
 7. **NEXT: plan Step 6, the last step of 4a.** `crates/capture-overlay/examples/dictate.rs`. Must
-   leave `cargo test --workspace` green (**322**) and clippy silent. Specifics already settled:
+   leave `cargo test --workspace` green (**323**) and clippy silent. Specifics already settled:
    - One `polish()` helper, called from **both** call sites — line ~289 (first attempt) **and**
      ~639/655 (the retry). Two copies is where drift starts; the retry path has been caught once.
    - Build a `transform::Pipeline` and call `.run(text)`. `run` takes **only** the text.

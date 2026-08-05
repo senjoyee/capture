@@ -89,7 +89,8 @@ pub enum RefineOutcome {
 /// disabled and nothing changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
-    /// Any of the three deterministic stages actually did something.
+    /// Any of the three deterministic stages did something, **[`Self::snippet_expanded`]
+    /// included**. The two are not independent: a snippet firing sets both.
     ///
     /// **This is not "the output differs from the input".** Each stage sets its own flag
     /// where it applies a rewrite, and the mechanical stage deliberately does not count
@@ -98,11 +99,17 @@ pub struct Report {
     /// `mechanical_fixes` for the full reasoning.
     pub deterministic_changed: bool,
 
-    /// A snippet fired. Reported separately from [`Self::deterministic_changed`].
+    /// A snippet fired. Broken out of [`Self::deterministic_changed`], not excluded from it.
     ///
-    /// Step 9 gates the model pass on this: an expansion is text the user typed in their
-    /// own snippet file rather than said, and a model must not be given the chance to
-    /// paraphrase it.
+    /// It has its own field because Step 9 reads it as a **veto** rather than as one more
+    /// reason to act: an expansion is text the user typed in their own snippet file rather
+    /// than said, so a transcript containing one is never sent to a model, whatever else
+    /// its signals say. `deterministic_changed` alone cannot serve — it does not say
+    /// whether the change was a pinned expansion or a sentence capital.
+    ///
+    /// Reads "a snippet fired", not "the text changed". A snippet whose expansion equals
+    /// its cue leaves the text identical and still sets this, which is the point: the
+    /// wording is pinned either way.
     pub snippet_expanded: bool,
 
     /// What happened to the model pass. Always [`RefineOutcome::Disabled`] in 4a.
@@ -287,6 +294,15 @@ mod tests {
         let outcome = pipeline.run("first item new line second item");
 
         assert_eq!(outcome.text, "First item new line second item.");
+    }
+
+    #[test]
+    fn a_defaulted_policy_inherits_the_mechanical_default_rather_than_false() {
+        // Three derives deep: Pipeline -> Policy -> MechanicalPolicy's *manual* Default.
+        // Deriving Default on MechanicalPolicy instead would silently flip this to false
+        // and switch spoken punctuation off for every caller that uses `..default()`.
+        assert!(Policy::default().mechanical.spoken_punctuation);
+        assert!(Pipeline::default().policy.mechanical.spoken_punctuation);
     }
 
     #[test]

@@ -2081,8 +2081,8 @@ record-versus-protect decision could honestly be called. Writing the tests then 
 limit that the reasoning on both sides had assumed away.
 
 Applies To:
-- `capture-core::transform` — `Pipeline`, `Policy`, `Outcome`, `Report`, `RefineOutcome`; 17 tests
-- `capture-core::transform::vocab` — `without_bom`; 3 tests. Workspace **302 → 322**
+- `capture-core::transform` — `Pipeline`, `Policy`, `Outcome`, `Report`, `RefineOutcome`; 18 tests
+- `capture-core::transform::vocab` — `without_bom`; 3 tests. Workspace **302 → 323**
 - `PHASE4-PLAN.md` Step 5 — carries a pointer to this entry, as Steps 2, 3 and 4 already do
 - **Answers** the open question left for Step 5 by the "Mechanical fixes" entry above, and the
   correction-inside-an-expansion constraint carried forward from Step 3
