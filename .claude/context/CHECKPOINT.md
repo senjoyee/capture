@@ -1,5 +1,9 @@
 # Session checkpoint
-_Updated: 2026-08-05 (ninth session, Phase 3 closed / Phase 4a started) — main_
+_Updated: 2026-08-05 (tenth session, Phase 4a Steps 1-2 done) — main_
+
+_**Working tree is clean and everything below is committed.** This session added seven commits:
+`8afc570` Phase 4 split + corpus measurement, `5d8a5ee` Step 1, `3962d62` the clippy lint fix,
+`60f2688` checkpoint, `86d7202` Step 2, `39256a6` checkpoint, `24a3c8c` the plan pointer._
 
 _**Phase 3 is closed. Phase 4a is the live work.** The §9.6 display matrix passed and is fully
 written up in `.ai-workflow/DECISIONS.md`. Do not re-run any part of it._
@@ -151,18 +155,23 @@ only, why `Failed` gets no `text_area()`, why `held` became a tagged enum, why `
 ---
 
 ## Files touched this session
+All committed; the working tree is clean.
+
 - `C:\GenAI\capture\.ai-workflow\DECISIONS.md` — new entry, 2026-08-05, "Phase 4 splits into a
   deterministic half and a model half". The authority for the corpus measurement.
-- `C:\GenAI\capture\.ai-workflow\PHASE4-PLAN.md` — **new, untracked.** The full Phase 4 plan.
-- `C:\GenAI\capture\.ai-workflow\extract_corpus.py` — **new, untracked.** Read-only extraction of
-  the prototype's history. Prints aggregates only; never echoes transcript text.
+- `C:\GenAI\capture\.ai-workflow\PHASE4-PLAN.md` — the full Phase 4 plan. Step 2's fuzzy-match
+  bullet now carries a pointer saying `determ.rs` supersedes it; see "Next action" item 2.
+- `C:\GenAI\capture\.ai-workflow\extract_corpus.py` — read-only extraction of the prototype's
+  history. Prints aggregates only; never echoes transcript text.
 - `C:\GenAI\capture\.gitignore` — added `.ai-workflow/corpus_review.jsonl`. The script writes that
   file next to itself, and it holds real transcripts.
-- `C:\GenAI\capture\crates\capture-core\src\transform\mod.rs` — **new, written, and good.** Module
-  doc explaining 4a vs 4b and why types live in core while file reading does not; `mod vocab;` and
-  a `pub use` of the seven names Step 1 exports.
-- `C:\GenAI\capture\crates\capture-core\src\transform\vocab.rs` — **new, complete.** The seven
-  exports plus 28 inline tests.
+- `C:\GenAI\capture\crates\capture-core\src\transform\mod.rs` — module doc explaining 4a vs 4b and
+  why types live in core while file reading does not; `mod` lines and `pub use` for both files.
+- `C:\GenAI\capture\crates\capture-core\src\transform\vocab.rs` — Step 1. `Term`, `Vocabulary`,
+  `Snippet`, `Snippets`, their two parsers, `edit_distance`, `edit_distance_within`. 28 tests.
+- `C:\GenAI\capture\crates\capture-core\src\transform\determ.rs` — Step 2. `expand_snippets`,
+  `Rewrite { text, changed }`, `FUZZY_MIN_CHARS`/`FUZZY_BUDGET`, and the private `tokenise` /
+  `best_match_at` / `word_matches` helpers. 21 tests. Steps 3 and 4 extend this same file.
 - `C:\GenAI\capture\crates\capture-core\src\lib.rs` — `pub mod transform;` added; `transform`
   removed from the "Still to come" line. **That line is still wrong about `stt`, `inject` and
   `metrics`** — all three are live `pub mod`s directly above it — and the heading still reads
@@ -234,8 +243,13 @@ only, why `Failed` gets no `text_area()`, why `held` became a tagged enum, why `
   `softwareone.com` address, every dictated word goes to an Azure endpoint, there is no local STT
   path (§5.6, unbuilt) and no per-app exclusion list (Phase 6). Raised as a policy question for
   them, deliberately not as an objection.
-- **The advisor tool works again** after five consecutive overloads on 2026-08-05. It earned its
-  keep immediately — it caught the trailing-full-stop over-read. Keep calling it.
+- **The advisor tool works, and has now earned its keep four times.** It caught the
+  trailing-full-stop over-read; the merged-formats misreading that would have made
+  `Vocabulary::parse` discard every line; the plan's per-cue fuzzy rule firing on "by address";
+  and it flagged that `PHASE4-PLAN.md` itself needed the pointer, not just the code. **Call it
+  before writing, not after.** Pattern worth noting: three of the four were errors in *this
+  checkpoint's own wording* or the plan's, not in code — a confidently-worded note is exactly what
+  a cold session implements without questioning.
 - **Session rate limit was hit on 2026-08-05, resetting 14:40 Europe/London.** If work stops
   abruptly, check this before diagnosing anything in the code.
 
