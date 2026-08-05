@@ -8,3 +8,8 @@
 
 # Never commit credentials.
 .env
+
+# Claude Code session state. CHECKPOINT.md is a design record in the same class as
+# DECISIONS.md and IS tracked — it is the only record of the §9.6 hardware walk's
+# procedure and its open findings. The per-session watch files are throwaway.
+.claude/context/.watch-*.json

@@ -1609,3 +1609,73 @@ Applies To:
   shown with monitor B foreground", which turned out to understate the problem
 - Unchanged and still open: `position()`'s transient work-area read, recorded in the previous
   entry — and now entangled with this decision on the `WM_DISPLAYCHANGE` path, see above
+
+---
+
+### 2026-08-04 - The anchor fix is confirmed on hardware, for `WM_DPICHANGED` only
+
+Verification, not a decision: `a799a7a` behaves on this machine. The previous entry argued
+`Anchor::Overlay` from the code and left the hardware check outstanding. This is that check.
+
+Setup, stated because it is what makes the result discriminating: walker on the **secondary** at
+100%, `blocked` shown there, then **Settings dragged fully onto the primary** and used to change
+the *secondary's* scaling to 150%. Settings on the primary is the whole point — with it on the
+same screen as the pill, `Anchor::Foreground` and `Anchor::Overlay` resolve identically and the
+test collapses into trusting a printed label.
+
+Baseline was 2 `[position]` lines, reproducing the previous entry's digit for digit. Only lines
+beyond it are evidence; the second baseline line is the fresh-launch trap in person, an
+`anchor overlay (rescale)` produced with Settings never opened. The two lines the scaling change
+then produced:
+
+```
+[position] dpi  96 pill 560x64px -> (2600,896)  work (1920,0)-(3840,1008)  anchor overlay (rescale)
+[position] dpi 144 pill 840x96px -> (2460,840)  work (1920,0)-(3840,1008)  anchor overlay (rescale)
+```
+
+**The work-area origin stayed `1920` on every line.** That is the discriminating half: under the
+old rule these read `work (0,0)-(1920,1140)` and the pill visibly changed screens, because
+Settings was foreground and Settings was on the primary. x landed at 2460, which is
+`1920 + (1920−840)/2` — cleaner evidence than y because it does not depend on the taskbar. The
+arithmetic holds throughout: `1008 − 48 − 64 = 896`, then `1008 − 72 − 96 = 840`, the 48-DIP
+bottom margin scaling to 72 px at 150%. The work area's bottom moving 1032 → 1008 is that same
+taskbar reserving 72 px instead of 48 — expected, not drift. The first line is the documented
+two-step settle seen from a new angle: the *new* work area read with the *old* scale still cached.
+
+**Scope, stated narrowly on purpose.** This is an in-place scaling change — the `WM_DPICHANGED`
+path, which `fea653d` already identified as the one where the self-consistency argument is
+complete. It says **nothing** about `WM_DISPLAYCHANGE`. The undock case, where `win.hwnd`'s rect
+is whatever Windows left it at mid-transition, is exactly what this setup cannot reach, and the
+hotplug walk remains the experiment that decides it. `fea653d` exists because an earlier commit
+overclaimed; this entry is written to not repeat that.
+
+Two observations recorded alongside, neither of them a pass criterion:
+
+- **Two lines followed the baseline, not the eighteen** the previous entry's trace produced. The
+  shell settled in one step. Nothing is concluded from this — it is recorded so that a future
+  eighteen-line trace is recognised as variable rather than as a regression.
+- **The transient work-area read did not bite this transition.** The resting line is
+  arithmetically correct and the pill kept its full 48-DIP margin, where the previous entry's run
+  came to rest against a no-taskbar 1200 reading. **The finding is not retired.** A different
+  transition behaving is not evidence about the one that misbehaved, and the mechanism — nothing
+  re-reads the work area once the shell settles — is unchanged in the code.
+
+Verification: hardware, this machine, 2026-08-04. Binary timestamp 2026-08-03 12:29:38 checked
+against the three commits of that day (latest 11:43:24) before the run, so the fixes under test
+were genuinely present; a stale binary does not error, it silently answers the old question.
+The external monitor was returned to 100% afterwards.
+
+**Deliberately not claimed: the `Paste anyway` click at 150%.** It was the next step and was not
+run — the session ended and the monitor went back to 100%, which cannot be undone without
+rebuilding the whole setup. It is a `db472a1` question (does hit geometry follow a scale change),
+not an `a799a7a` question (which monitor is chosen), so it is not a gap in what this entry
+claims. It remains outstanding and is recorded as such rather than absorbed into "the walk
+completed": the 1.25x click already on record is only ~83% discriminating, and 1.5x would be the
+clean one.
+
+Applies To:
+- `capture-overlay::window` — `Anchor`, `anchor_window`, `position`, `rescale`
+- Confirms `a799a7a` on hardware; `PRODUCT.md` §9 open question 6, mixed-DPI multi-monitor
+- Does **not** touch `WM_DISPLAYCHANGE` / hotplug, still open
+- Outstanding against `db472a1`: the 1.5x `Paste anyway` click
+- `.claude/context/` is committed alongside this entry, see the commit message
