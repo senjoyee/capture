@@ -108,6 +108,11 @@ collapse whitespace, whole-token runs). Expansion inserted **exactly**.
 
 False-positive guards (the real hazard — a cue firing on ordinary speech silently replaces speech):
 - Cues under 6 chars must match exactly; longer cues allow edit distance 1 per word.
+  **As built, this gates per *word*, not per cue — `determ.rs` is authoritative, not this line.**
+  Read literally, the ten-character cue `my address` would fire on the spoken words "by address",
+  which is the false positive the guard exists to prevent. Identical to this line for single-word
+  cues. See `word_matches` and the test named
+  `a_short_word_inside_a_long_cue_still_has_to_match_exactly`.
 - Token boundaries only, never inside a word.
 - Return a **fired flag**. Step 5 uses it to **hard-skip the model pass** — the user asked for exact
   text and a model must not paraphrase it. Also raises the skip rate, which helps latency.

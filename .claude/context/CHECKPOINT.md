@@ -278,7 +278,15 @@ only, why `Failed` gets no `text_area()`, why `held` became a tagged enum, why `
      larger problem; recorded as behaviour, not fixed.
 
 3. **Next code work is plan Step 3** (dictionary correction, same `determ.rs`), then 4, 5, 6 — see
-   item 5 below. `Rewrite { text, changed }` already exists there for Steps 3 and 4 to reuse.
+   item 5 below. `Rewrite { text, changed }` already exists there for Steps 3 and 4 to reuse. Two
+   things to carry into those steps:
+   - **Put Step 3's and Step 4's thresholds beside `FUZZY_MIN_CHARS` at the top of `determ.rs`**,
+     not inline in the functions. The plan's own "'Sane' defined before measuring — one place,
+     constants + pinning test" applies, and Step 3 alone adds four numbers.
+   - **At Step 5, decide whether the per-stage functions stay `pub`.** `mod.rs` currently re-exports
+     `expand_snippets` and `Rewrite`; once `Pipeline::run` is the entry point they may not need to
+     be. Narrowing the public surface is cheap at Step 5 and awkward after Step 6 wires
+     `dictate.rs` to it.
 
 4. **The user owes one review, and it blocks nothing before plan Step 12.** They must read the
    extracted dictations and delete anything they do not want in a git repository. **Regenerate it
