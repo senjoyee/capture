@@ -123,6 +123,24 @@ token >= 4 chars; distance 1 for terms <=6 chars, 2 up to 10, 3 above; **exactly
 that distance (a tie means guessing); the term's own casing wins ("Kubernetes", not "kubernetes").
 One- and two-token terms; longer deferred.
 
+**AS BUILT, `determ.rs` is authoritative and departs from the paragraph above in three ways.
+Do not "restore" any of them.**
+1. **The ladder is keyed on the shorter of the term and the span, not the term alone.** Read as
+   written, the eleven-character `SoftwareOne` gets three edits and the ordinary word *software*
+   is exactly three away, so "the software our team uses" is rewritten. The readings differ only
+   where the span is shorter than the term — the one direction that puts a common word in reach.
+   See `correction_budget` and `a_short_word_is_not_absorbed_into_a_much_longer_term`.
+2. **Two words are one span only if separated by whitespace alone.** Tokens bracket the stripped
+   word, so the comma in "data, lake" sits in the gap and a phrase replacement would delete it.
+   See `span_text` and `punctuation_between_two_words_is_not_swallowed_by_a_phrase_correction`.
+3. **A span and a term may disagree on word count, at a one-edit budget** — one space added or
+   removed. This is the common real failure (`SoftwareOne` heard as "software one"); anything
+   looser reaches ordinary speech. See `CORRECT_JOIN_SPLIT_BUDGET`.
+
+Also as built: an exact match (ignoring case) wins outright rather than counting towards the tie,
+so a list holding both `iPhone` and `iPhones` still corrects *iphone*. Two exact matches remain a
+tie. **Step 12 must include the min-keying of the ladder in its threshold record.**
+
 Risk: **highest quality risk in 4a.** A wrong correction is invisible until the user reads the
 injected text. Tie rule + length floor mitigate; the corpus checks.
 

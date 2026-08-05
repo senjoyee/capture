@@ -741,10 +741,15 @@ mod tests {
 
     #[test]
     fn a_term_of_more_than_two_words_is_ignored_for_now() {
-        let result = correct_terms("azure kubernetes service", &vocabulary("Azure Kubernetes Service"));
+        // A usable term sits beside it so this exercises the per-term filter. With only
+        // the long term the vocabulary would be empty and the early return would pass the
+        // test without the filter ever running.
+        let result = correct_terms(
+            "azure kubernetes service",
+            &vocabulary("Kubernetes\nAzure Kubernetes Service"),
+        );
 
-        assert_eq!(result.text, "azure kubernetes service");
-        assert!(!result.changed);
+        assert_eq!(result.text, "azure Kubernetes service");
     }
 
     #[test]

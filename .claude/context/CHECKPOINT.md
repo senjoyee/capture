@@ -1,21 +1,23 @@
 # Session checkpoint
-_Updated: 2026-08-05 (tenth session, Phase 4a Steps 1-2 done) — main_
+_Updated: 2026-08-05 (eleventh session, Phase 4a Steps 1-3 done) — main_
 
-_**Working tree is clean and everything below is committed.** This session added seven commits:
-`8afc570` Phase 4 split + corpus measurement, `5d8a5ee` Step 1, `3962d62` the clippy lint fix,
-`60f2688` checkpoint, `86d7202` Step 2, `39256a6` checkpoint, `24a3c8c` the plan pointer._
+_**Working tree is clean and everything below is committed.** The tenth session added seven
+commits: `8afc570` Phase 4 split + corpus measurement, `5d8a5ee` Step 1, `3962d62` the clippy lint
+fix, `60f2688` checkpoint, `86d7202` Step 2, `39256a6` checkpoint, `24a3c8c` the plan pointer. The
+eleventh added `3621d3a` Step 3, plus the plan pointer and checkpoint alongside it._
 
 _**Phase 3 is closed. Phase 4a is the live work.** The §9.6 display matrix passed and is fully
 written up in `.ai-workflow/DECISIONS.md`. Do not re-run any part of it._
 
-_**Phase 4a Steps 1 and 2 are COMPLETE and committed.** `transform/vocab.rs` and
-`transform/determ.rs` are written, `mod.rs` and `lib.rs` export them, **248 tests green, clippy
-silent**. The next work is plan Step 3, dictionary correction, in the same `determ.rs`._
+_**Phase 4a Steps 1, 2 and 3 are COMPLETE and committed.** `transform/vocab.rs` and
+`transform/determ.rs` are written, `mod.rs` and `lib.rs` export them, **273 tests green, clippy
+silent**. The next work is plan Step 4, the mechanical fixes, in the same `determ.rs`._
 
-_**The baseline is 248.** The trap that hid an earlier half-finished state is worth remembering — a
+_**The baseline is 273.** The trap that hid an earlier half-finished state is worth remembering — a
 new module is **not compiled** until its parent has a `mod` line, so `cargo test` returns the old
 count and looks like success. On this repo, **a test count that has not moved is the failure
-signal.** Write the `mod` line in the same edit that creates the file._
+signal.** Write the `mod` line in the same edit that creates the file. **Keep this number current:
+it was left reading 227 while the tree was actually at 248, which defeats the check it exists for.**_
 
 _**The user owes one manual review** — see "Next action". Nothing from their old dictation history
 enters the repo until they have read it._
@@ -57,8 +59,9 @@ Three Phase 3 leftovers, none of them buildable work right now:
 Seven of §8.1's eight states are built and hardware-verified in steady state. The live level meter
 is NOT outstanding — it computes real RMS on the audio consumer thread and draws every frame.
 
-**Tests: 227 workspace-wide** (143 + 19 + 4 + 3 + 17 + 41), all green, clippy silent — the baseline
-the rest of Phase 4a must not break. Was 199 before Step 1 added 28.
+**Tests: 273 workspace-wide** (189 + 19 + 4 + 3 + 17 + 41), all green, clippy silent — the baseline
+the rest of Phase 4a must not break. 199 before Phase 4a; Step 1 added 28, Step 2 added 21, Step 3
+added 25.
 
 ---
 
@@ -169,9 +172,11 @@ All committed; the working tree is clean.
   why types live in core while file reading does not; `mod` lines and `pub use` for both files.
 - `C:\GenAI\capture\crates\capture-core\src\transform\vocab.rs` — Step 1. `Term`, `Vocabulary`,
   `Snippet`, `Snippets`, their two parsers, `edit_distance`, `edit_distance_within`. 28 tests.
-- `C:\GenAI\capture\crates\capture-core\src\transform\determ.rs` — Step 2. `expand_snippets`,
+- `C:\GenAI\capture\crates\capture-core\src\transform\determ.rs` — Steps 2 and 3. `expand_snippets`,
   `Rewrite { text, changed }`, `FUZZY_MIN_CHARS`/`FUZZY_BUDGET`, and the private `tokenise` /
-  `best_match_at` / `word_matches` helpers. 21 tests. Steps 3 and 4 extend this same file.
+  `best_match_at` / `word_matches` helpers (21 tests); then `correct_terms`, the eight `CORRECT_*`
+  constants, and the private `normalised_term` / `best_correction_at` / `span_text` /
+  `unique_term_for` / `correction_budget` helpers (25 tests). Step 4 extends this same file.
 - `C:\GenAI\capture\crates\capture-core\src\lib.rs` — `pub mod transform;` added; `transform`
   removed from the "Still to come" line. **That line is still wrong about `stt`, `inject` and
   `metrics`** — all three are live `pub mod`s directly above it — and the heading still reads
@@ -183,7 +188,7 @@ All committed; the working tree is clean.
 ---
 
 ## Working commands
-- `cargo test --workspace` — **227 tests** is the baseline to protect.
+- `cargo test --workspace` — **273 tests** is the baseline to protect.
 - `cargo clippy --workspace --all-targets` — must be silent.
 - `cargo test -p capture-overlay --lib` — 41 tests. **Use `--lib` while an example is running.**
 - `py C:\GenAI\capture\.ai-workflow\extract_corpus.py` — regenerates the corpus extract next to
@@ -243,7 +248,11 @@ All committed; the working tree is clean.
   `softwareone.com` address, every dictated word goes to an Azure endpoint, there is no local STT
   path (§5.6, unbuilt) and no per-app exclusion list (Phase 6). Raised as a policy question for
   them, deliberately not as an objection.
-- **The advisor tool works, and has now earned its keep four times.** It caught the
+- **The advisor tool works, and has now earned its keep seven times.** In Step 3 it caught the
+  phrase-replacement that would have eaten the comma in "data, lake"; it asked for the split/joined
+  name case (`SoftwareOne` heard as "software one") that the plan never mentions and that is the
+  most common real failure; and it found a new test that passed vacuously because its vocabulary
+  emptied out before the filter it meant to exercise ever ran. Earlier it caught the
   trailing-full-stop over-read; the merged-formats misreading that would have made
   `Vocabulary::parse` discard every line; the plan's per-cue fuzzy rule firing on "by address";
   and it flagged that `PHASE4-PLAN.md` itself needed the pointer, not just the code. **Call it
@@ -291,34 +300,67 @@ All committed; the working tree is clean.
      (`meeting` matches `meetings` at distance 1). Telling an inflection from a typo is a much
      larger problem; recorded as behaviour, not fixed.
 
-3. **Next code work is plan Step 3** (dictionary correction, same `determ.rs`), then 4, 5, 6 — see
-   item 5 below. `Rewrite { text, changed }` already exists there for Steps 3 and 4 to reuse. Two
-   things to carry into those steps:
-   - **Put Step 3's and Step 4's thresholds beside `FUZZY_MIN_CHARS` at the top of `determ.rs`**,
-     not inline in the functions. The plan's own "'Sane' defined before measuring — one place,
-     constants + pinning test" applies, and Step 3 alone adds four numbers.
-   - **At Step 5, decide whether the per-stage functions stay `pub`.** `mod.rs` currently re-exports
-     `expand_snippets` and `Rewrite`; once `Pipeline::run` is the entry point they may not need to
-     be. Narrowing the public surface is cheap at Step 5 and awkward after Step 6 wires
-     `dictate.rs` to it.
+3. **Step 3 is DONE** (`transform/determ.rs`, `correct_terms`, 25 tests, commit `3621d3a`). It
+   **departs from `PHASE4-PLAN.md` Step 3 in three ways, and the plan text now carries a pointer
+   saying so** (same treatment Step 2's rule got in `24a3c8c`). Do not restore any of them:
+   - **The distance ladder is keyed on the shorter of the term and the span**, not the term alone.
+     The plan's reading gives the eleven-character `SoftwareOne` three edits, and the ordinary word
+     *software* is exactly three away, so "the software our team uses" would be rewritten.
+   - **Two words are one span only when separated by whitespace alone.** Tokens bracket the
+     *stripped* word, so the comma in "data, lake" sits in the gap between them and a phrase
+     replacement would delete it silently. Step 2's multi-word cue matching has the same shape and
+     was deliberately left alone — its tests pin current behaviour.
+   - **A span and a term may disagree on word count at a one-edit budget** (one space added or
+     removed): `SoftwareOne` heard as "software one". Anything looser reaches ordinary speech.
 
-4. **The user owes one review, and it blocks nothing before plan Step 12.** They must read the
+   Also settled: an exact match ignoring case wins outright rather than counting towards the tie;
+   two exact matches is still a tie. A span already spelled exactly like its term is untouched and
+   does not set `changed`. **Known and accepted, pinned by a test:** a one-edit correction can fire
+   on a real word (`Slack` puts *stack* in reach).
+
+   **The plan says "the corpus checks" this step's risk. It cannot** — the extracted history has no
+   vocabulary attached, so there is nothing to measure a false-positive rate against. That test is
+   carrying the weight alone. **Step 12's threshold record must include the min-keying deviation.**
+
+4. **Two forward constraints derived during Step 3. Neither is obvious from reading the code.**
+   - **Step 4 must not re-capitalise a word that dictionary correction matched.** Step 4 capitalises
+     sentence starts; a lowercase term like `kubectl` or `npm` is corrected by Step 3 and then
+     un-corrected by Step 4, so the vocabulary silently loses. Whatever form the fix takes, Step 4
+     needs to know which spans came from the vocabulary.
+   - **Step 5's ordering lets correction rewrite inside a snippet expansion.** `run` goes snippets →
+     dictionary → mechanical, and `expand_snippets`' own doc promises the expansion is inserted
+     exactly as the user wrote it. Correcting inside it contradicts that promise. Decide at Step 5:
+     either protect expanded spans, or record that the user's own vocabulary correcting their own
+     snippet is acceptable. Not built now because it would mean `Rewrite` carrying spans, which is
+     wider than Step 3's brief.
+
+5. **Next code work is plan Step 4** (mechanical fixes, same `determ.rs`), then 5, 6 — see item 7
+   below. `Rewrite { text, changed }` already exists there to reuse. Two things to carry forward:
+   - **Put Step 4's thresholds beside the existing constants at the top of `determ.rs`**, not inline
+     in the functions. The plan's own "'Sane' defined before measuring — one place, constants +
+     pinning test" applies; Step 3's block of eight is the pattern to follow.
+   - **At Step 5, decide whether the per-stage functions stay `pub`.** `mod.rs` currently re-exports
+     `expand_snippets`, `correct_terms` and `Rewrite`; once `Pipeline::run` is the entry point they
+     may not need to be. Narrowing the public surface is cheap at Step 5 and awkward after Step 6
+     wires `dictate.rs` to it.
+
+6. **The user owes one review, and it blocks nothing before plan Step 12.** They must read the
    extracted dictations and delete anything they do not want in a git repository. **Regenerate it
    with `py C:\GenAI\capture\.ai-workflow\extract_corpus.py`**, which writes
    `C:\GenAI\capture\.ai-workflow\corpus_review.jsonl` (gitignored). Only the reviewed subset moves
    to `crates/capture-core/tests/corpus/prototype.jsonl`, which is **not** gitignored — putting it
    there must be an explicit act.
 
-5. **Then plan Steps 3, 4, 5, 6 in order.** Each must leave `cargo test --workspace` green and
+7. **Then plan Steps 4, 5, 6 in order.** Each must leave `cargo test --workspace` green and
    clippy silent before the next starts. Step 4's trailing-stop floor is **6 words** — measured, do
    not re-guess it. Step 6 must wire the transform into **both** call sites in `dictate.rs`.
 
-6. **At the end of Step 6, STOP and put the 4a/4b decision to the user.** That is the authorised
+8. **At the end of Step 6, STOP and put the 4a/4b decision to the user.** That is the authorised
    boundary. The corpus evidence says 4b has almost nothing to do; `PRODUCT.md` §10's Phase 4 exit
    criterion nevertheless belongs to 4b, so **4a alone does not close Phase 4** and must not be
    recorded as doing so.
 
-7. **Still owed from Phase 3, do not let it lapse:** a formal written deferral of rolling partial
+9. **Still owed from Phase 3, do not let it lapse:** a formal written deferral of rolling partial
    transcripts. RDP is already recorded as untested.
 
 ---
