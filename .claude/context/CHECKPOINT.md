@@ -237,6 +237,14 @@ All committed; the working tree is clean.
   the quotes are re-parsed when the argument reaches the native executable, splitting the message
   into pathspecs. **Write the message to a file in the scratchpad and use `git commit -F <path>`.**
   Applies to every multi-line commit message in this repo, since they all quote example sentences.
+- **`git commit -F <file>` reports exit code 255 while succeeding.** PowerShell treats git's
+  "Committer: ... configured automatically" identity notice on stderr as a failure. The commit is
+  made. **Confirm with `git log --oneline -1`; do not re-commit.**
+- **`cargo clippy ... 2>&1 | Select-String "warning"` returning nothing proves nothing** — it looks
+  identical whether clippy was silent or the command failed early, and the redirection itself
+  raises `NativeCommandError` here. **Run clippy plain and look for `Finished` with no warning
+  lines above it.** "Clippy silent" has been written into commit messages on this repo, so it needs
+  to be true.
 - **A `cp` of the extracted corpus file was blocked by the permission classifier.** Correct
   behaviour — it is private dictation data. Do not work around it. The two non-private files
   (plan, script) copied fine on a second, narrower command.
@@ -277,7 +285,11 @@ All committed; the working tree is clean.
   `softwareone.com` address, every dictated word goes to an Azure endpoint, there is no local STT
   path (§5.6, unbuilt) and no per-app exclusion list (Phase 6). Raised as a policy question for
   them, deliberately not as an objection.
-- **The advisor tool works, and has now earned its keep seven times.** In Step 3 it caught the
+- **The advisor tool works, and has now earned its keep ten times.** In Step 4 it required the
+  corpus measurement *before* any code was written; caught that the capitalisation guard failed on
+  multi-word lowercase terms (`git rebase`); and caught that `DECISIONS.md` had been given a claim
+  about `--record-transcripts` that was **false in two ways** — wrong step, and not built. That
+  claim came straight out of this checkpoint's own wording. In Step 3 it caught the
   phrase-replacement that would have eaten the comma in "data, lake"; it asked for the split/joined
   name case (`SoftwareOne` heard as "software one") that the plan never mentions and that is the
   most common real failure; and it found a new test that passed vacuously because its vocabulary
@@ -295,106 +307,54 @@ All committed; the working tree is clean.
 
 ## Next action
 
-1. **Step 1 is DONE. Do not re-brief or re-write it.** What it settled, so later steps do not
-   re-litigate it:
-   - **The two formats are genuinely different.** A vocabulary is one term per line with **no `=`
-     anywhere**; snippets are `cue = expansion`. An earlier checkpoint described both in one
-     sentence, which reads as if the `=` rules apply to both — carrying that into
-     `Vocabulary::parse` would discard every line and return empty, and tests written from the same
-     misreading pass happily. The advisor caught it before it was written.
-   - `parse` returns the type, **not a `Result`** — it cannot fail, so no error propagates into the
-     Step 5 pipeline.
-   - `#` comments are **whole-line only**; a mid-line `#` is content (`addr = Flat #3, High St`).
-   - An **empty cue is skipped** (it would match everywhere); an **empty expansion is kept**
-     ("delete this phrase" is a real use).
-   - Duplicates collapse to the **first** occurrence; vocabulary duplicates are compared
-     **case-sensitively**, so `iPhone` and `IPhone` are two terms.
-   - `edit_distance` is **plain Levenshtein, not Damerau** — a transposition is 2, asserted. Over
-     `char`s, not bytes. `edit_distance_within`'s bound is **inclusive**.
+1-3. **Steps 1, 2 and 3 are DONE. Do not re-brief, re-write or "fix" any of them.** Their settled
+   rules now live where the next reader will hit them: **`PHASE4-PLAN.md` Steps 2 and 3 each carry
+   an "AS BUILT" pointer** naming the deviations and the tests that pin them, and the functions'
+   own doc comments in `determ.rs`/`vocab.rs` carry the reasoning. Read those, not a summary here.
+   Compressed on 2026-08-05 to keep this file usable; nothing was dropped, only moved.
+
+   Four things that are **only** in this file, because no code doc owns them:
+   - **The two file formats are genuinely different.** A vocabulary is one term per line with **no
+     `=` anywhere**; snippets are `cue = expansion`. Describing both in one sentence reads as if the
+     `=` rules apply to both, and carrying that into `Vocabulary::parse` makes it discard every line
+     and return empty — with tests written from the same misreading passing happily.
    - **Known, deliberately unfixed:** a leading UTF-8 BOM survives `str::trim`, so a word list saved
      from Notepad as "UTF-8 with BOM" has an unmatchable first term. **Decide when Step 5/6 writes
-     the caller** — strip it in `content_of` or make it the caller's job. Do not widen Step 1.
+     the caller** — strip it in `content_of` or make it the caller's job.
+   - **The plan says "the corpus checks" Step 3's risk. It cannot** — the extracted history has no
+     vocabulary attached, so there is nothing to measure a false-positive rate against. The
+     known-accepted test is carrying that weight alone.
+   - **Step 12's threshold record must include the min-keying deviation** from Step 3.
 
-2. **Step 2 is DONE** (`transform/determ.rs`, `expand_snippets`, 21 tests). What it settled:
-   - **The length rule is per word, not per cue.** The plan reads as though a cue's total length
-     gates fuzzy matching; that would let the ten-character cue `my address` fire on *"by
-     address"*. Per word, and identical to the plan for single-word cues. **The plan text is
-     unchanged and still reads the other way** — a later step should not "fix" the code back.
-   - **`changed` is set where a rewrite is applied, never by comparing output to input.** A snippet
-     whose expansion equals its cue leaves the text identical, and Step 5 skips the model pass on
-     this flag precisely so pinned wording is not paraphrased.
-   - Whole tokens only; punctuation around a matched word survives; longest cue at a position wins,
-     tie to the earlier entry; **an expansion is never rescanned**, so snippets cannot chain.
-   - **Known and accepted, pinned by a test:** a cue of 6+ characters also fires on its own plural
-     (`meeting` matches `meetings` at distance 1). Telling an inflection from a typo is a much
-     larger problem; recorded as behaviour, not fixed.
+4. **Step 4 is DONE** (`transform/determ.rs`, `mechanical_fixes`, 29 tests, commits `931bc28` and
+   `114054b`). Four passes in a fixed order — spoken punctuation, whitespace, capitals, trailing
+   stop — each depending on the one before. **Four departures from the plan; the plan text and
+   `DECISIONS.md` (2026-08-05, "Mechanical fixes") both carry them in full.** Read them there. The
+   short form: a determiner guard, capitalisation comparing a term's **first word**, an
+   abbreviation guard, and number/date normalisation deliberately not built.
 
-3. **Step 3 is DONE** (`transform/determ.rs`, `correct_terms`, 25 tests, commit `3621d3a`). It
-   **departs from `PHASE4-PLAN.md` Step 3 in three ways, and the plan text now carries a pointer
-   saying so** (same treatment Step 2's rule got in `24a3c8c`). Do not restore any of them:
-   - **The distance ladder is keyed on the shorter of the term and the span**, not the term alone.
-     The plan's reading gives the eleven-character `SoftwareOne` three edits, and the ordinary word
-     *software* is exactly three away, so "the software our team uses" would be rewritten.
-   - **Two words are one span only when separated by whitespace alone.** Tokens bracket the
-     *stripped* word, so the comma in "data, lake" sits in the gap between them and a phrase
-     replacement would delete it silently. Step 2's multi-word cue matching has the same shape and
-     was deliberately left alone — its tests pin current behaviour.
-   - **A span and a term may disagree on word count at a one-edit budget** (one space added or
-     removed): `SoftwareOne` heard as "software one". Anything looser reaches ordinary speech.
-
-   Also settled: an exact match ignoring case wins outright rather than counting towards the tie;
-   two exact matches is still a tie. A span already spelled exactly like its term is untouched and
-   does not set `changed`. **Known and accepted, pinned by a test:** a one-edit correction can fire
-   on a real word (`Slack` puts *stack* in reach).
-
-   **The plan says "the corpus checks" this step's risk. It cannot** — the extracted history has no
-   vocabulary attached, so there is nothing to measure a false-positive rate against. That test is
-   carrying the weight alone. **Step 12's threshold record must include the min-keying deviation.**
-
-4. **Two forward constraints derived during Step 3. Neither is obvious from reading the code.**
-   - **Step 4 must not re-capitalise a word that dictionary correction matched.** Step 4 capitalises
-     sentence starts; a lowercase term like `kubectl` or `npm` is corrected by Step 3 and then
-     un-corrected by Step 4, so the vocabulary silently loses. Whatever form the fix takes, Step 4
-     needs to know which spans came from the vocabulary.
-   - **Step 5's ordering lets correction rewrite inside a snippet expansion.** `run` goes snippets →
-     dictionary → mechanical, and `expand_snippets`' own doc promises the expansion is inserted
-     exactly as the user wrote it. Correcting inside it contradicts that promise. Decide at Step 5:
-     either protect expanded spans, or record that the user's own vocabulary correcting their own
-     snippet is acceptable. Not built now because it would mean `Rewrite` carrying spans, which is
-     wider than Step 3's brief.
-
-4a. **Step 4 is DONE** (`transform/determ.rs`, `mechanical_fixes`, 27 tests, commit `931bc28`).
-   Four passes in a fixed order — spoken punctuation, whitespace, capitals, trailing stop — each
-   depending on the one before. **Three departures from the plan, and the plan text now carries a
-   pointer saying so.** Do not restore any of them:
-   - **A determiner guard** (`MECHANICAL_DETERMINERS`, 20 words). The plan's only ambiguity rule is
-     "stands alone between whitespace", which turns *"a comma splice"* into *"a, splice"*.
-   - **Capitalisation compares a term's FIRST WORD**, not the whole term. This is the Step 3 forward
-     constraint discharged. Whole-term comparison fixes only single-word terms, so `git rebase`
-     would keep the defect.
-   - **Number and date normalisation is not built**, as the plan instructs — recorded as a deferral.
-
-   **The terminator guard is kept as the plan writes it, and it may be inert.** It is
-   *anti-correlated with need*: a transcriber emitting the literal word *"period"* is unlikely to
-   capitalise the next word, so it blocks when the conversion is wanted. Kept because that failure
-   is a miss and the alternative is a silent corruption. **No step may claim terminators work.**
-   Step 6's demonstration must use `new line`, which is not a terminator.
-
-   **`extract_corpus.py` now counts all nine spoken phrases across the 52 rows. Every count is
-   zero.** Unlike the filler zeroes, that is **not** evidence the feature is unwanted — nobody says
-   "new line" to an app that does not support it. Do not re-run it expecting a different answer.
-
-   A fourth departure was added after review: **an abbreviation guard**
-   (`MECHANICAL_ABBREVIATIONS`, seven words). `etc.` must not open a sentence, or *"apples etc. and
-   pears"* gains a capital — a **corruption**, in a pass defensible only because its failures are
-   misses. The corpus counter for it reads **0 / 52**; it was built anyway. **The rule this
-   illustrates:** a cheap guard against a wrong-direction failure gets built; an expensive one gets
-   pinned by a test and written down. `colon` is the second kind, `etc.` the first.
+   Three things that are **only** here:
+   - **The terminator guard may be inert, and no step may claim otherwise.** It is *anti-correlated
+     with need*: a transcriber emitting the literal word *"period"* is unlikely to capitalise the
+     next word, so it blocks when the conversion is wanted. Kept because that failure is a miss and
+     the alternative is a silent corruption. **Step 6's demonstration must use `new line`**, which
+     is not a terminator. The flag that could settle it, `--record-transcripts`, is plan **Step 0**,
+     is **not built**, and no remaining 4a step owns it.
+   - **`extract_corpus.py` now counts the nine spoken phrases and the abbreviation shapes across
+     the 52 rows. Every count is zero. Do not re-run it expecting a different answer.** Unlike the
+     filler zeroes this is **not** evidence the feature is unwanted — nobody says "new line" to an
+     app that does not support it, so the feature creates its own usage.
+   - **The rule the two guards illustrate**, worth carrying to every later step: a *cheap* guard
+     against a wrong-direction failure gets built even at 0/52 evidence (`etc.`); an *expensive*
+     one gets pinned by a test and written down (`colon cancer` → `": cancer"`, unfixed).
 
    Also settled: whitespace-only tidying does **not** set `changed` (a flag true on every dictation
    tells Step 5's report nothing); trailing line breaks survive where trailing spaces do not,
-   because a break is an explicit spoken command; the trailing full stop is inserted *before* them.
-   **Known and accepted, pinned by a test:** *"colon cancer"* becomes *": cancer"*.
+   because a break is an explicit spoken command, and the trailing full stop goes *before* them.
+
+   **The Step 3 forward constraint about re-capitalising a corrected word is DISCHARGED** — that is
+   what the first-word comparison does. The other Step 3 constraint, correction rewriting inside a
+   snippet expansion, is still open and is now item 5's third bullet.
 
 5. **Next code work is plan Step 5** (`Pipeline` in `transform/mod.rs`), then 6 — see item 7 below.
    `Rewrite { text, changed }` and `MechanicalPolicy` already exist to reuse. Carry forward:
