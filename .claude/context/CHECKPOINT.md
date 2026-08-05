@@ -1,10 +1,17 @@
 # Session checkpoint
 _Updated: 2026-08-05 (thirteenth session, Phase 4a Steps 1-5 done) — main_
 
-_**Step 5 is DONE and committed** (`96595c0`). **Tests 302 → 323, clippy silent.** `Pipeline::run`
-is the entry point. The full record is `DECISIONS.md`, 2026-08-05, "The pipeline entry point", and
+_**Step 5 is DONE, reviewed and committed** (`96595c0`, checkpoint `1ed51e8`, review follow-up
+`74d26e5`). **Tests 302 → 323, clippy silent, working tree clean.** `Pipeline::run` is the entry
+point. The full record is `DECISIONS.md`, 2026-08-05, "The pipeline entry point", and
 `PHASE4-PLAN.md` Step 5 carries the AS BUILT pointer. **Next code work is plan Step 6 — the last
 step of 4a — then STOP and put the 4a/4b decision to the user.** See items 5 and 7._
+
+_**The user has been asked whether to start Step 6 and has not yet answered.** They were told, in
+plain English, the two user-visible findings: multi-line snippets are not writable, and a lowercase
+snippet gains a capital at a sentence start. **Do not re-explain those**; they have them. If they
+say yes, Step 6 needs `AZURE_API_KEY` set first, and their memory note requires **one test
+instruction per message**._
 
 _**Step 4 is DONE and committed** (`931bc28`, plus a review follow-up adding the abbreviation
 guard). What it settled is item 4 in "Next action"; the full record is `DECISIONS.md`, 2026-08-05,
@@ -287,11 +294,13 @@ All committed; the working tree is clean.
   `softwareone.com` address, every dictated word goes to an Azure endpoint, there is no local STT
   path (§5.6, unbuilt) and no per-app exclusion list (Phase 6). Raised as a policy question for
   them, deliberately not as an objection.
-- **The advisor tool works, and has now earned its keep eleven times.** In Step 5 it caught that
+- **The advisor tool works, and has now earned its keep twelve times.** In Step 5 it caught that
   the plan's own Step 5 signature **cannot compile** — three of its fields need types from unrun
-  steps — and supplied the rule for what to build instead; it also required checking
+  steps — and supplied the rule for what to build instead; it required checking
   `normalise_whitespace` for newline survival *before* the record-versus-protect call, which is what
-  made that decision honest rather than convenient. In Step 4 it required the
+  made that decision honest rather than convenient; and on the post-work pass it found the
+  `snippet_expanded` doc asserting something **false about the code beside it**. In Step 4 it
+  required the
   corpus measurement *before* any code was written; caught that the capitalisation guard failed on
   multi-word lowercase terms (`git rebase`); and caught that `DECISIONS.md` had been given a claim
   about `--record-transcripts` that was **false in two ways** — wrong step, and not built. That
@@ -389,6 +398,17 @@ All committed; the working tree is clean.
    - **`Report` and `RefineOutcome` deliberately have no `Default`.** A report nobody produced would
      still claim, plausibly and wrongly, that nothing changed and refining was disabled. `Report` is
      built in exactly one place; keep it that way.
+   - **The two `Report` flags are NOT independent, and Step 9 depends on knowing that.**
+     `deterministic_changed` **ORs in** `snippet_expanded`, so a snippet firing sets both. The
+     snippet flag has its own field because Step 9 reads it as a **veto** — never send a pinned
+     expansion to a model, whatever its other signals say — not as one more reason to act.
+     `deterministic_changed` alone cannot serve: it cannot tell a pinned expansion from a sentence
+     capital. The field doc claimed "reported separately" and was **false about its own code**;
+     fixed in `74d26e5`. Pinned by `a_snippet_firing_is_reported_on_both_flags`.
+   - **`spoken_punctuation` defaults true through three derives** — `Pipeline` → `Policy` →
+     `MechanicalPolicy`'s **manual** `Default`. Putting `#[derive(Default)]` on `MechanicalPolicy`
+     would silently flip it to `false` for every `..default()` caller. Pinned by
+     `a_defaulted_policy_inherits_the_mechanical_default_rather_than_false`.
 
    Also settled: `Pipeline` **owns** its `Vocabulary` and `Snippets` rather than borrowing — the
    plan's `Option<&dyn TextRefiner>` would have forced `Pipeline<'a>` on every holder for a field
