@@ -30,5 +30,5 @@
 mod determ;
 mod vocab;
 
-pub use determ::{Rewrite, expand_snippets};
+pub use determ::{Rewrite, correct_terms, expand_snippets};
 pub use vocab::{Snippet, Snippets, Term, Vocabulary, edit_distance, edit_distance_within};
