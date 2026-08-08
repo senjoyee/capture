@@ -349,6 +349,7 @@ impl Renderer {
             OverlayState::Hidden => return Ok(()),
             OverlayState::Recording { .. }
             | OverlayState::Transcribing { .. }
+            | OverlayState::Refining { .. }
             | OverlayState::Inserted { .. }
             | OverlayState::Blocked { .. }
             | OverlayState::Preview { .. }
@@ -367,6 +368,7 @@ impl Renderer {
             OverlayState::Hidden => unreachable!("returned above"),
             OverlayState::Recording { locked, .. } => self.draw_recording(*locked, elapsed)?,
             OverlayState::Transcribing { .. } => self.draw_transcribing(elapsed)?,
+            OverlayState::Refining { .. } => self.draw_refining(elapsed)?,
             OverlayState::Inserted { app, chars, clipboard } => {
                 self.draw_inserted(app, *chars, *clipboard)?
             }
@@ -456,6 +458,14 @@ impl Renderer {
         self.draw_dot(rgba(120, 200, 255, 1.0))?;
         self.draw_elapsed(elapsed)?;
         self.draw_hint("transcribing…", HINT_WIDE_DIP)
+    }
+
+    /// §8.1's Refining row — same reduced contract as Transcribing, different word.
+    fn draw_refining(&mut self, elapsed: Duration) -> Result<(), OverlayError> {
+        // Violet-leaning blue so refine is distinct from STT without inventing a new layout.
+        self.draw_dot(rgba(180, 160, 255, 1.0))?;
+        self.draw_elapsed(elapsed)?;
+        self.draw_hint("refining…", HINT_WIDE_DIP)
     }
 
     /// §8.1's Inserted row: "Target app name, brief".

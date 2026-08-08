@@ -2313,3 +2313,71 @@ Applies To:
 - `REFINE_DEADLINE` = 5 s (provisional until Step 12)
 - Does not close Phase 4; does not ship Step 13 until measurement says 4b stays on
 
+### 2026-08-08 - Step 12 (partial): offline corpus rates; deadline 5 s; live sample still open
+
+Decision: keep 4b **on** in the harness. Offline measurement over the 52-row Whispr
+corpus (`corpus_measure`, aggregates only) with empty vocab/snippets and `NullRefiner`:
+
+| Metric | Value | Target |
+|---|---|---|
+| skip rate | **82.7%** (43/52) | 60–85% |
+| attempt rate | **17.3%** (9/52) | 15–40% (`REFINE_RATE_*`) |
+| deterministic_changed | 13.5% (7/52) | — |
+| dominant signal among attempts | **length** (9/9) | — |
+| word-count p50 / p75 / p90 / max | 14 / 29 / 54 / 130 | length gate 30..=90 |
+
+`REFINE_DEADLINE` stays **5 s** (Step 8 live probe 2683 ms on corporate proxy). Not raised
+back to 8 s; not lowered further until twenty live refined dictations exist.
+
+**Still open before Phase 4 exits:** twenty live dictations with Azure refine on, recording
+the split latency report, skip rate, and rejection rate under real STT text. Offline rates
+use Whispr `raw` strings, not Capture's Azure transcription output — filler/self-correction
+may fire more often live. The `Refining` pill (Step 13) is authorised because the offline
+attempt rate is low enough that the pill is rare when wired correctly (never on skip).
+
+Settled for the record (already encoded in code, restated because Step 12 owns them):
+
+- Number normalisation stays deferred (deterministic pass does not rewrite spoken numbers).
+- The model receives **deterministic** text, not raw STT.
+- Refine has **no retry**; deadline is the wall clock.
+- Refine is **blocking** on the caller thread.
+- Cloud refine is gated by the existing **`cloud-stt`** feature.
+
+Reason: Step 12's exit criterion is measurement, not more code. The offline pass answers
+"do the triggers fire in band on the only stored corpus"; the live pass answers G1 with
+refine on. Shipping Step 13 before the live sample is acceptable because a missing pill
+leaves refine looking like stuck transcription — worse UX than a rare correct pill.
+
+Alternatives considered:
+- **Ship 4b off until twenty live samples.** Rejected — harness already soft-on; offline
+  rates are inside the plan band; turning off would freeze learning on Capture's own STT.
+- **Call Azure on all 52 corpus rows.** Rejected — cost and privacy; skip-rate calibration
+  does not need the model.
+
+Tradeoff: Phase 4 is **not closed**. Claiming G1 under refine without the live sample would
+be the same mistake as judging p95 from three dictations.
+
+Applies To:
+- `.ai-workflow/corpus_review.jsonl` (private; not committed), example `corpus_measure`
+- `REFINE_DEADLINE` = 5 s
+- Authorises Step 13; does not authorise declaring Phase 4 done
+
+### 2026-08-08 - Step 13: Refining pill mirrors Transcribing; shown only on attempt
+
+Decision: add `OverlayState::Refining { since }`. Same contract as Transcribing
+(animated elapsed, click-through, default size, no dwell, no Esc). The harness peeks
+deterministic output + `should_refine` before `run_with`, and shows the pill **only** when
+an attempt will run — never on skip (§8.1).
+
+Reason: without it, refine latency looks like stuck transcription. Offline attempt rate
+(~17%) means the pill is rare when wired correctly.
+
+Tradeoff: peek runs deterministic stages twice on the refine path. Negligible vs the
+network call.
+
+Applies To:
+- `capture-overlay::{state,render,window}`, examples `dictate` / `states`
+- Does not close Phase 4 (live 20 dictations still open)
+
+
+

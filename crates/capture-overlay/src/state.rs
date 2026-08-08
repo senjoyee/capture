@@ -59,7 +59,7 @@ const _: () = assert!(PREVIEW_HEIGHT_DIP > DEFAULT_HEIGHT_DIP && PREVIEW_HEIGHT_
 
 /// Whether the overlay is showing, and as what.
 ///
-/// §8.1 lists eight rows; four are implemented. The rest are named in this module's
+/// §8.1 lists eight rows; seven are implemented. The rest are named in this module's
 /// documentation with the reason each is absent, rather than being added as variants that
 /// render nothing — a variant that exists and does nothing is indistinguishable from a bug
 /// at the call site.
@@ -105,6 +105,18 @@ pub enum OverlayState {
         /// Carried over from [`OverlayState::Recording`] rather than restarted, so the
         /// elapsed counter runs continuously across the transition instead of resetting to
         /// zero at the exact moment the user is watching it.
+        since: Instant,
+    },
+
+    /// §8.1's Refining row: the conditional model pass is in flight.
+    ///
+    /// Brief; **must never flash when the pass is skipped** (§8.1). The harness shows this
+    /// only after triggers say a refine attempt will run. Same reduced contract as
+    /// [`Self::Transcribing`]: no Esc abort (the HTTP call is blocking), animated elapsed
+    /// counter, click-through, default size.
+    Refining {
+        /// Carried from [`Self::Transcribing`] so the counter does not restart at the
+        /// refine boundary.
         since: Instant,
     },
 
@@ -243,7 +255,12 @@ impl OverlayState {
     /// read as a hang. A counter that keeps moving is the honest version of the same signal.
     #[must_use]
     pub fn animates(&self) -> bool {
-        matches!(self, OverlayState::Recording { .. } | OverlayState::Transcribing { .. })
+        matches!(
+            self,
+            OverlayState::Recording { .. }
+                | OverlayState::Transcribing { .. }
+                | OverlayState::Refining { .. }
+        )
     }
 
     /// The pill's size in device-independent pixels, which is a property of the state.
@@ -266,6 +283,7 @@ impl OverlayState {
             OverlayState::Hidden
             | OverlayState::Recording { .. }
             | OverlayState::Transcribing { .. }
+            | OverlayState::Refining { .. }
             | OverlayState::Inserted { .. } => (DEFAULT_WIDTH_DIP, DEFAULT_HEIGHT_DIP),
         }
     }
@@ -287,6 +305,7 @@ impl OverlayState {
             OverlayState::Hidden
             | OverlayState::Recording { .. }
             | OverlayState::Transcribing { .. }
+            | OverlayState::Refining { .. }
             // Both hold a dictation the user has not decided about. Timing out would
             // discard text on a clock — and for `Preview`, would also mean a dictation
             // could be injected or dropped by inaction, which is the opposite of the
@@ -314,6 +333,7 @@ impl OverlayState {
             OverlayState::Hidden
             | OverlayState::Recording { .. }
             | OverlayState::Transcribing { .. }
+            | OverlayState::Refining { .. }
             | OverlayState::Inserted { .. } => true,
             // The states this method was written for. Every other row reports; these ask,
             // and a click-through window cannot be answered.
@@ -466,6 +486,7 @@ impl OverlayState {
             OverlayState::Hidden
             | OverlayState::Recording { .. }
             | OverlayState::Transcribing { .. }
+            | OverlayState::Refining { .. }
             | OverlayState::Inserted { .. } => Vec::new(),
         }
     }
@@ -558,6 +579,7 @@ mod tests {
             "the overlay must never intercept a click meant for the app underneath"
         );
         assert!(OverlayState::Transcribing { since: Instant::now() }.click_through());
+        assert!(OverlayState::Refining { since: Instant::now() }.click_through());
         assert!(inserted(false).click_through());
     }
 
@@ -579,6 +601,7 @@ mod tests {
             OverlayState::Recording { since, locked: false },
             OverlayState::Recording { since, locked: true },
             OverlayState::Transcribing { since },
+            OverlayState::Refining { since },
             inserted(false),
             inserted(true),
         ] {
@@ -595,6 +618,7 @@ mod tests {
         assert_eq!(OverlayState::Hidden.dwell(), None);
         assert_eq!(OverlayState::Recording { since: Instant::now(), locked: false }.dwell(), None);
         assert_eq!(OverlayState::Transcribing { since: Instant::now() }.dwell(), None);
+        assert_eq!(OverlayState::Refining { since: Instant::now() }.dwell(), None);
     }
 
     #[test]
@@ -617,6 +641,19 @@ mod tests {
         let s = OverlayState::Transcribing { since: Instant::now() };
         assert!(s.animates());
         assert!(s.is_visible());
+    }
+
+    #[test]
+    fn refining_mirrors_transcribing_contract() {
+        // §8.1: brief, skipped entirely when the LLM pass is skipped — the skip is the
+        // caller's job; this state itself must still animate, click through, and never dwell.
+        let s = OverlayState::Refining { since: Instant::now() };
+        assert!(s.animates());
+        assert!(s.is_visible());
+        assert!(s.click_through());
+        assert_eq!(s.dwell(), None);
+        assert_eq!(s.size_dip(), OverlayState::Transcribing { since: Instant::now() }.size_dip());
+        assert!(s.hit_targets().is_empty());
     }
 
     fn blocked(retried: bool) -> OverlayState {
@@ -678,6 +715,7 @@ mod tests {
             OverlayState::Hidden,
             OverlayState::Recording { since: Instant::now(), locked: false },
             OverlayState::Transcribing { since: Instant::now() },
+            OverlayState::Refining { since: Instant::now() },
             inserted(false),
             blocked(false),
             // Deliberately: an error message is closer to a transcript than to a label, so
@@ -717,6 +755,7 @@ mod tests {
             OverlayState::Hidden,
             OverlayState::Recording { since: Instant::now(), locked: false },
             OverlayState::Transcribing { since: Instant::now() },
+            OverlayState::Refining { since: Instant::now() },
             inserted(true),
             blocked(false),
             blocked(true),

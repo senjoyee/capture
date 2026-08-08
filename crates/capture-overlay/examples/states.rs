@@ -75,7 +75,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("Capture — overlay state walker (§9.6)");
     println!();
-    println!("  recording | locked | transcribing   live states, with the level meter");
+    println!("  recording | locked | transcribing | refining   live states, with the level meter");
     println!("  inserted  | clipboard              the brief confirmations");
     println!("  blocked   | retried                interactive — click these");
     println!("  preview   | long                   interactive — click these");
@@ -128,6 +128,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "recording" => OverlayState::Recording { since: Instant::now(), locked: false },
             "locked" => OverlayState::Recording { since: Instant::now(), locked: true },
             "transcribing" => OverlayState::Transcribing { since: Instant::now() },
+            "refining" => OverlayState::Refining { since: Instant::now() },
 
             // The default width, and the state whose executable name overflows first. The
             // trimming ellipsis is a font measurement, so it is scale-dependent.

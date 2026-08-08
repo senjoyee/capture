@@ -703,9 +703,9 @@ fn redraw(win: &mut Win) {
     // Both timed states carry the same `since`, so the counter runs continuously across the
     // key-up transition instead of resetting under the user's eyes.
     let elapsed = match &win.state {
-        OverlayState::Recording { since, .. } | OverlayState::Transcribing { since } => {
-            since.elapsed()
-        }
+        OverlayState::Recording { since, .. }
+        | OverlayState::Transcribing { since }
+        | OverlayState::Refining { since } => since.elapsed(),
         // None of these show a counter, so there is nothing to compute.
         OverlayState::Inserted { .. }
         | OverlayState::Blocked { .. }

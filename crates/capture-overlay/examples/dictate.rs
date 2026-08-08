@@ -44,6 +44,7 @@ use capture_core::stt::{AzureTranscriber, Transcriber};
 use capture_core::target::TargetIdentity;
 use capture_core::transform::{
     AzureRefiner, Pipeline, RefineOutcome, SignalContext, Snippets, TextRefiner, Vocabulary,
+    detect, should_refine,
 };
 use capture_overlay::{Overlay, OverlayEvent, OverlayState};
 
@@ -354,6 +355,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     refiner.as_ref().map(|r| r as &dyn TextRefiner),
                     Some(&mut counters),
                     Some(&mut timeline),
+                    Some((&overlay, since)),
                 );
 
                 match deliver(&text, t, &overlay, &mut held, force_preview, Some(&mut timeline)) {
@@ -691,7 +693,7 @@ fn on_overlay_event(
             // for G1: a retry contains a failed request and a human noticing it, so
             // folding it into percentiles would flatter nothing. Counters still record —
             // skip/rejection rates care about every polished transcript.
-            let (text, _) = polish(text, pipeline, refiner, Some(counters), None);
+            let (text, _) = polish(text, pipeline, refiner, Some(counters), None, None);
             let _ = deliver(&text, target, overlay, held, force_preview, None);
         }
 
@@ -804,14 +806,33 @@ fn truncate(s: &str, n: usize) -> String {
 ///
 /// `timeline` is `None` on the retry path for the same reason `deliver` takes `None` there:
 /// a retry is not a measurement of Capture's speed. Counters still update on retry.
+///
+/// `refining_pill` is `Some((overlay, since))` on the measured path. The pill is shown
+/// **only** when triggers say a refine attempt will run — flashing `Refining` on a skip
+/// is the §8.1 failure mode this helper exists to prevent.
 fn polish(
     raw: &str,
     pipeline: &Pipeline,
     refiner: Option<&dyn TextRefiner>,
     counters: Option<&mut Counters>,
     timeline: Option<&mut Timeline>,
+    refining_pill: Option<(&Overlay, Instant)>,
 ) -> (String, bool) {
-    let outcome = pipeline.run_with(raw, &SignalContext::default(), refiner);
+    let ctx = SignalContext::default();
+
+    // Peek deterministically first so we can show `Refining` only when an attempt will run.
+    // A second `run_with` repeats that work — cheap relative to the network call it gates.
+    if refiner.is_some() {
+        if let Some((overlay, since)) = refining_pill {
+            let peek = pipeline.run(raw);
+            let signals = detect(&peek.text, &ctx);
+            if should_refine(&signals, peek.report.snippet_expanded, &peek.text) {
+                overlay.show(OverlayState::Refining { since });
+            }
+        }
+    }
+
+    let outcome = pipeline.run_with(raw, &ctx, refiner);
     if let Some(c) = counters {
         c.record(&outcome.report);
     }

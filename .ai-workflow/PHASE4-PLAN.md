@@ -377,8 +377,10 @@ place the user reads.
 `record()` delegating with `false`. Report grows two lines (total-when-skipped, total-when-refined)
 while `meets_g1()` still judges the combined distribution — the honest headline.
 
-## Step 12 — Measure, and write the decision record  **<< THIS IS THE EXIT CRITERION**
-**Files:** `.ai-workflow/DECISIONS.md`, plus threshold constants if the numbers move.
+## Step 12 — Measure, and write the decision record  **<< EXIT CRITERION — PARTIAL 2026-08-08**
+**AS MEASURED (offline):** 52-row corpus via `corpus_measure` — skip 82.7%, attempt 17.3%,
+dominant signal among attempts = length. Deadline 5 s held. **Live 20 dictations still open**
+before Phase 4 closes. Step 13 authorised on the offline band.
 1. Run the pipeline over the Step 0 corpus offline. Record skip rate, dominant predicate,
    deterministic-change rate.
 2. Set `REFINE_DEADLINE` from `refine_check`'s **measured** round trip, not a remembered figure.
@@ -389,9 +391,9 @@ while `meets_g1()` still judges the combined distribution — the honest headlin
    rather than raw transcript, the no-retry rule, the blocking-refiner choice, the feature-gating
    choice, and the measured rates against the target bands.
 
-## Step 13 — The `Refining` overlay pill (~7 tests) — ONLY if 4b ships enabled
-**Files:** `capture-overlay/src/state.rs`, `render.rs`, `lib.rs` (line 42's note),
-`examples/dictate.rs`, `examples/states.rs`.
+## Step 13 — The `Refining` overlay pill (~7 tests) — **DONE 2026-08-08**
+**AS BUILT:** `OverlayState::Refining` mirrors Transcribing; harness shows it only after
+`should_refine` is true (peek then `run_with`). `states` example accepts `refining`.
 Mirror `Transcribing`: animated, click-through, no dwell, default size. §8.1 calls it "Brief;
 skipped entirely when the LLM pass is skipped" — so **the pill must never flash for a dictation
 that skipped.** Build last, and only if 4b ships on (state.rs:62-65). If 4b ships off by default,

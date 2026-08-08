@@ -39,7 +39,6 @@
 //!
 //! ## What is not here yet
 //!
-//! - **Refining** belongs to Phase 4, which has no transform pass yet.
 //! - **Preview's `edit`** — §5.4 asks for accept/discard/**edit**, and only the first two
 //!   exist. Editing needs this window to take keyboard input, which it never has, and a
 //!   caret and selection with it. See [`state::OverlayState::Preview`].
