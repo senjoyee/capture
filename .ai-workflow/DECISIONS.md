@@ -2274,3 +2274,42 @@ a harness edit still ahead (with Step 11 counters / Step 13 pill).
 
 Applies To:
 - `transform::{signals,validate}`, `Pipeline::run_with`, `RefineOutcome::Rejected`
+
+### 2026-08-08 - Step 11: refine counters, split latency report, harness wired to AzureRefiner
+
+Decision: land `Counters` in `metrics.rs` (skip / attempt / accept / timeout / fail /
+rejection map), `Latencies::record_with(timeline, refined)`, and wire `dictate.rs` to
+`AzureRefiner::from_env` + `Pipeline::run_with`. Soft-fail when the key is missing: refine
+off, deterministic path still works. `REFINE_DEADLINE` drops from the provisional 8 s to
+**5 s**, based on the Step 8 live probe of 2683 ms on the corporate proxy — headroom without
+pretending to be Step 12's final budget.
+
+`refined` for the split latency buckets means "a refine attempt ran" (Accepted / TimedOut /
+Failed / Rejected), not only Accepted: a rejected call still spent the network time G1 cares
+about.
+
+Dependency direction stays one-way: `metrics` imports `transform::Report`; `transform` never
+imports `metrics`.
+
+Reason: §8.2's diagnostics pane needs skip rate and rejection rate next to the latency
+percentiles. Without harness wiring, Steps 9-10 are unmeasurable in real use. Soft-fail keeps
+the Phase 4a "missing env must not refuse to start" posture.
+
+Alternatives considered:
+- **Hard-require the key when refine is compiled in.** Rejected — breaks the "empty dictionary
+  still starts" habit and conflates STT availability with optional polish.
+- **Count only Accepted as refined latency.** Rejected — hides the cost of failed/rejected
+  attempts that still burned the deadline budget.
+- **Leave deadline at 8 s until Step 12.** Rejected — 8 s was a placeholder; 2683 ms measured
+  already; 5 s is still provisional and Step 12 may move it again.
+
+Tradeoff: no `Refining` overlay pill yet (Step 13). During a refine call the pill stays on
+`Transcribing` / post-STT behaviour — Esc still cannot abort mid-refine (documented on the
+trait). Step 12's twenty live dictations and corpus offline pass remain the exit criterion.
+
+Applies To:
+- `capture-core::metrics::{Counters, Latencies::record_with}`
+- `capture-overlay` example `dictate` (both polish call sites)
+- `REFINE_DEADLINE` = 5 s (provisional until Step 12)
+- Does not close Phase 4; does not ship Step 13 until measurement says 4b stays on
+

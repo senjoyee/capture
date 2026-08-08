@@ -24,6 +24,8 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use crate::transform::{RefineOutcome, Rejection, Report};
+
 /// G1's median target (`PRODUCT.md` §2).
 ///
 /// Named rather than written inline at the one comparison that uses it, because the value
@@ -34,6 +36,16 @@ pub const G1_P50: Duration = Duration::from_millis(800);
 /// G1's tail target. Unchanged by the 2026-07-29 revision: it was met at 883 ms with
 /// margin, and it is the number that constrains the delays users actually notice.
 pub const G1_P95: Duration = Duration::from_millis(1_200);
+
+/// Minimum samples before skip / rejection rates are reported (same floor as [`Latencies::meets_g1`]).
+pub const RATE_SAMPLE_FLOOR: usize = 20;
+
+/// Target band for refine skip rate (plan Step 9 / § "sane" table).
+pub const SKIP_RATE_TARGET_MIN: f64 = 0.60;
+pub const SKIP_RATE_TARGET_MAX: f64 = 0.85;
+
+/// Target ceiling for validation rejection rate among refine attempts.
+pub const REJECTION_RATE_TARGET_MAX: f64 = 0.05;
 
 /// A stage of the post-release path.
 ///
@@ -151,6 +163,8 @@ impl Timeline {
 #[derive(Debug, Default)]
 pub struct Latencies {
     totals: Vec<Duration>,
+    totals_when_skipped: Vec<Duration>,
+    totals_when_refined: Vec<Duration>,
     per_stage: BTreeMap<Stage, Vec<Duration>>,
 }
 
@@ -160,8 +174,19 @@ impl Latencies {
         Self::default()
     }
 
+    /// Record a timeline as an unrefined (skipped / disabled) path.
     pub fn record(&mut self, timeline: &Timeline) {
+        self.record_with(timeline, false);
+    }
+
+    /// Record a timeline, splitting the total into refined vs skipped buckets for the report.
+    pub fn record_with(&mut self, timeline: &Timeline, refined: bool) {
         self.totals.push(timeline.total());
+        if refined {
+            self.totals_when_refined.push(timeline.total());
+        } else {
+            self.totals_when_skipped.push(timeline.total());
+        }
         for (stage, d) in timeline.stages() {
             self.per_stage.entry(*stage).or_default().push(*d);
         }
@@ -189,7 +214,7 @@ impl Latencies {
     /// a percentile from three dictations would be worse than reporting nothing.
     #[must_use]
     pub fn meets_g1(&self) -> Option<bool> {
-        if self.count() < 20 {
+        if self.count() < RATE_SAMPLE_FLOOR {
             return None;
         }
         let p50 = self.total_percentile(50)?;
@@ -211,6 +236,20 @@ impl Latencies {
             ms(self.total_percentile(50)),
             ms(self.total_percentile(95))
         ));
+        if !self.totals_when_skipped.is_empty() {
+            out.push_str(&format!(
+                "  total-skip  p50 {}  p95 {}\n",
+                ms(percentile(&self.totals_when_skipped, 50)),
+                ms(percentile(&self.totals_when_skipped, 95))
+            ));
+        }
+        if !self.totals_when_refined.is_empty() {
+            out.push_str(&format!(
+                "  total-refine p50 {}  p95 {}\n",
+                ms(percentile(&self.totals_when_refined, 50)),
+                ms(percentile(&self.totals_when_refined, 95))
+            ));
+        }
         for stage in Stage::ALL {
             if self.per_stage.contains_key(&stage) {
                 out.push_str(&format!(
@@ -228,7 +267,124 @@ impl Latencies {
                 G1_P95.as_millis()
             )),
             Some(false) => out.push_str("  G1: NOT met\n"),
-            None => out.push_str("  G1: too few samples to judge (need 20)\n"),
+            None => out.push_str(&format!(
+                "  G1: too few samples to judge (need {RATE_SAMPLE_FLOOR})\n"
+            )),
+        }
+        out
+    }
+}
+
+/// Refine-pass counters for the diagnostics pane (§8.2).
+#[derive(Debug, Default, Clone)]
+pub struct Counters {
+    pub dictations: usize,
+    pub refine_skipped: usize,
+    pub refine_attempted: usize,
+    pub refine_accepted: usize,
+    pub refine_timed_out: usize,
+    pub refine_failed: usize,
+    pub rejected: BTreeMap<Rejection, usize>,
+}
+
+impl Counters {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Fold one pipeline [`Report`] into the counters.
+    pub fn record(&mut self, report: &Report) {
+        self.dictations += 1;
+        match report.refine {
+            RefineOutcome::Disabled => {}
+            RefineOutcome::Skipped => self.refine_skipped += 1,
+            RefineOutcome::Accepted => {
+                self.refine_attempted += 1;
+                self.refine_accepted += 1;
+            }
+            RefineOutcome::TimedOut => {
+                self.refine_attempted += 1;
+                self.refine_timed_out += 1;
+            }
+            RefineOutcome::Failed => {
+                self.refine_attempted += 1;
+                self.refine_failed += 1;
+            }
+            RefineOutcome::Rejected(reason) => {
+                self.refine_attempted += 1;
+                *self.rejected.entry(reason).or_default() += 1;
+            }
+        }
+    }
+
+    /// Fraction of trigger decisions that skipped. `None` below [`RATE_SAMPLE_FLOOR`].
+    #[must_use]
+    pub fn skip_rate(&self) -> Option<f64> {
+        let decided = self.refine_skipped + self.refine_attempted;
+        if decided < RATE_SAMPLE_FLOOR {
+            return None;
+        }
+        Some(self.refine_skipped as f64 / decided as f64)
+    }
+
+    /// Fraction of refine attempts rejected by validation. `None` below the sample floor.
+    #[must_use]
+    pub fn rejection_rate(&self) -> Option<f64> {
+        if self.refine_attempted < RATE_SAMPLE_FLOOR {
+            return None;
+        }
+        let rejected: usize = self.rejected.values().sum();
+        Some(rejected as f64 / self.refine_attempted as f64)
+    }
+
+    #[must_use]
+    pub fn dominant_rejection(&self) -> Option<Rejection> {
+        self.rejected
+            .iter()
+            .max_by_key(|(_, n)| *n)
+            .map(|(r, _)| *r)
+    }
+
+    /// Multi-line refine diagnostics, including the dominant rejection reason.
+    #[must_use]
+    pub fn report(&self) -> String {
+        if self.dictations == 0 {
+            return "no dictations recorded yet".into();
+        }
+        let mut out = format!(
+            "{} dictations, {} refine attempted, {} skipped\n",
+            self.dictations, self.refine_attempted, self.refine_skipped
+        );
+        out.push_str(&format!(
+            "  accepted {}  timed out {}  failed {}\n",
+            self.refine_accepted, self.refine_timed_out, self.refine_failed
+        ));
+        match self.skip_rate() {
+            Some(r) => out.push_str(&format!(
+                "  skip rate {:.0}% (target {:.0}-{:.0}%)\n",
+                r * 100.0,
+                SKIP_RATE_TARGET_MIN * 100.0,
+                SKIP_RATE_TARGET_MAX * 100.0
+            )),
+            None => out.push_str(&format!(
+                "  skip rate: too few trigger decisions (need {RATE_SAMPLE_FLOOR})\n"
+            )),
+        }
+        match self.rejection_rate() {
+            Some(r) => {
+                out.push_str(&format!(
+                    "  rejection rate {:.1}% (target < {:.0}%)\n",
+                    r * 100.0,
+                    REJECTION_RATE_TARGET_MAX * 100.0
+                ));
+                if let Some(dom) = self.dominant_rejection() {
+                    out.push_str(&format!("  dominant rejection: {dom:?}\n"));
+                }
+            }
+            None => out.push_str(&format!(
+                "  rejection rate: too few attempts (need {RATE_SAMPLE_FLOOR})\n"
+            )),
         }
         out
     }
@@ -392,5 +548,80 @@ mod tests {
     #[test]
     fn the_report_is_readable_before_any_dictation() {
         assert!(Latencies::new().report().contains("no dictations"));
+    }
+
+    #[test]
+    fn record_with_splits_refined_and_skipped_totals_in_the_report() {
+        let mut l = Latencies::new();
+        l.record_with(&timeline_of(&[(Stage::Transcribe, 100)]), false);
+        l.record_with(&timeline_of(&[(Stage::Transcribe, 800)]), true);
+        let r = l.report();
+        assert!(r.contains("total-skip"));
+        assert!(r.contains("total-refine"));
+        assert_eq!(l.count(), 2);
+    }
+
+    #[test]
+    fn counters_track_each_refine_outcome() {
+        use crate::transform::{RefineSignals, Report};
+
+        let mut c = Counters::new();
+        c.record(&Report {
+            deterministic_changed: false,
+            snippet_expanded: false,
+            signals: RefineSignals::default(),
+            refine: RefineOutcome::Skipped,
+        });
+        c.record(&Report {
+            deterministic_changed: false,
+            snippet_expanded: false,
+            signals: RefineSignals::default(),
+            refine: RefineOutcome::Accepted,
+        });
+        c.record(&Report {
+            deterministic_changed: false,
+            snippet_expanded: false,
+            signals: RefineSignals::default(),
+            refine: RefineOutcome::Rejected(Rejection::Preamble),
+        });
+        assert_eq!(c.dictations, 3);
+        assert_eq!(c.refine_skipped, 1);
+        assert_eq!(c.refine_attempted, 2);
+        assert_eq!(c.refine_accepted, 1);
+        assert_eq!(c.rejected.get(&Rejection::Preamble), Some(&1));
+        assert_eq!(c.dominant_rejection(), Some(Rejection::Preamble));
+    }
+
+    #[test]
+    fn skip_and_rejection_rates_need_the_sample_floor() {
+        use crate::transform::{RefineSignals, Report};
+
+        let mut c = Counters::new();
+        for _ in 0..(RATE_SAMPLE_FLOOR - 1) {
+            c.record(&Report {
+                deterministic_changed: false,
+                snippet_expanded: false,
+                signals: RefineSignals::default(),
+                refine: RefineOutcome::Skipped,
+            });
+        }
+        assert_eq!(c.skip_rate(), None);
+
+        c.record(&Report {
+            deterministic_changed: false,
+            snippet_expanded: false,
+            signals: RefineSignals::default(),
+            refine: RefineOutcome::Skipped,
+        });
+        assert_eq!(c.skip_rate(), Some(1.0));
+        assert_eq!(c.rejection_rate(), None);
+    }
+
+    #[test]
+    fn the_refine_rate_targets_are_the_ones_the_plan_states() {
+        assert!((SKIP_RATE_TARGET_MIN - 0.60).abs() < f64::EPSILON);
+        assert!((SKIP_RATE_TARGET_MAX - 0.85).abs() < f64::EPSILON);
+        assert!((REJECTION_RATE_TARGET_MAX - 0.05).abs() < f64::EPSILON);
+        assert_eq!(RATE_SAMPLE_FLOOR, 20);
     }
 }

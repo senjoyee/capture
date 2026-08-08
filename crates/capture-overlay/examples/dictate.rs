@@ -38,11 +38,13 @@ use std::time::{Duration, Instant};
 use capture_core::audio::{AudioEngine, DEFAULT_PREROLL, DefaultInputDevice, MonoAudio, Outcome};
 use capture_core::hotkey::{Binding, HotkeyHook};
 use capture_core::inject::{Injection, Method, inject};
-use capture_core::metrics::{Latencies, Stage, Timeline};
+use capture_core::metrics::{Counters, Latencies, Stage, Timeline};
 use capture_core::ptt::Action;
 use capture_core::stt::{AzureTranscriber, Transcriber};
 use capture_core::target::TargetIdentity;
-use capture_core::transform::{Pipeline, Snippets, Vocabulary};
+use capture_core::transform::{
+    AzureRefiner, Pipeline, RefineOutcome, SignalContext, Snippets, TextRefiner, Vocabulary,
+};
 use capture_overlay::{Overlay, OverlayEvent, OverlayState};
 
 /// How long the harness waits for a hotkey action before looping.
@@ -86,18 +88,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // settings store replaces this caller. Absent or unreadable → empty, not a hard stop:
     // a missing personal dictionary must not prevent Capture from starting.
     let pipeline = load_pipeline();
+    // Phase 4b: same Azure key as transcription. Failure here is soft — dictation still
+    // works with deterministic cleanup only (RefineOutcome::Disabled).
+    let refiner = match AzureRefiner::from_env() {
+        Ok(r) => Some(r),
+        Err(e) => {
+            eprintln!("  refine off at startup: {e}");
+            None
+        }
+    };
 
     let mut engine = AudioEngine::start(Box::new(DefaultInputDevice::new()), DEFAULT_PREROLL)?;
     let format = engine.format();
     let (_hook, actions) = HotkeyHook::install(binding)?;
     let (overlay, overlay_events) = Overlay::spawn()?;
 
-    println!("Capture — Phase 4a harness");
+    println!("Capture — Phase 4b harness");
     println!("  device      {} Hz, {} channels", format.sample_rate, format.channels);
     println!("  transcriber Azure deployment `{}`", transcriber.name());
     println!("  hold        {binding}   (double-tap to lock, Esc while held to cancel)");
     println!("  overlay     bottom-centre of the focused monitor, while recording");
     describe_pipeline(&pipeline);
+    match &refiner {
+        Some(r) => println!("  refine      {} ({:?})", r.name(), r.deployment().route),
+        None => println!("  refine      off"),
+    }
     if force_preview {
         println!("  preview     forced ON for every application (--preview)");
     } else {
@@ -116,6 +131,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut audio: Option<MonoAudio> = None;
     let mut started: Option<Instant> = None;
     let mut latencies = Latencies::new();
+    let mut counters = Counters::new();
     // When the previous dictation finished. Printed alongside the transcription time
     // because the HTTP connection pool has an idle timeout: whether a dictation reused a
     // warm connection or paid for a new proxy tunnel and TLS handshake depends on this
@@ -149,6 +165,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         &mut held,
                         &transcriber,
                         &pipeline,
+                        refiner.as_ref().map(|r| r as &dyn TextRefiner),
+                        &mut counters,
                         force_preview,
                     );
                 }
@@ -326,10 +344,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     continue;
                 };
 
-                // Phase 4a: polish before deliver so the Preview pill and the paste see
-                // the same string (§5.4). One helper, shared with the retry path below —
-                // two copies of "where text becomes final" is how those paths drift.
-                let text = polish(text, &pipeline, Some(&mut timeline));
+                // Phase 4b: polish (deterministic + conditional refine) before deliver so
+                // the Preview pill and the paste see the same string (§5.4). One helper,
+                // shared with the retry path — two copies of "where text becomes final"
+                // is how those paths drift.
+                let (text, refined) = polish(
+                    text,
+                    &pipeline,
+                    refiner.as_ref().map(|r| r as &dyn TextRefiner),
+                    Some(&mut counters),
+                    Some(&mut timeline),
+                );
 
                 match deliver(&text, t, &overlay, &mut held, force_preview, Some(&mut timeline)) {
                     // After `timeline.mark(Stage::Inject)` inside `deliver`, deliberately:
@@ -340,14 +365,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             "  spoke {:.1}s, waited {stt_ms} ms after release",
                             spoke_for.as_secs_f64()
                         );
-                        latencies.record(&timeline);
+                        latencies.record_with(&timeline, refined);
                         println!("  {}", timeline.summary());
                         if latencies.count().is_multiple_of(5) {
-                            print!(
-                                "
-{}",
-                                latencies.report()
-                            );
+                            print!("\n{}", latencies.report());
+                            print!("{}", counters.report());
                         }
                     }
                     // The timeline is abandoned rather than recorded. A preview includes
@@ -605,6 +627,8 @@ fn on_overlay_event(
     held: &mut Option<Held>,
     transcriber: &dyn Transcriber,
     pipeline: &Pipeline,
+    refiner: Option<&dyn TextRefiner>,
+    counters: &mut Counters,
     force_preview: bool,
 ) {
     match (event, held.take()) {
@@ -663,10 +687,11 @@ fn on_overlay_event(
                 show_failure(overlay, "no bound target — refusing to inject the retry");
                 return;
             };
-            // Same polish as the first attempt, then the same deliver route. Unmeasured:
-            // a retry contains a failed request and a human noticing it, so folding it
-            // into G1 would flatter nothing and distort the percentiles.
-            let text = polish(text, pipeline, None);
+            // Same polish as the first attempt, then the same deliver route. Unmeasured
+            // for G1: a retry contains a failed request and a human noticing it, so
+            // folding it into percentiles would flatter nothing. Counters still record —
+            // skip/rejection rates care about every polished transcript.
+            let (text, _) = polish(text, pipeline, refiner, Some(counters), None);
             let _ = deliver(&text, target, overlay, held, force_preview, None);
         }
 
@@ -768,7 +793,9 @@ fn truncate(s: &str, n: usize) -> String {
     s.chars().take(n.saturating_sub(1)).collect::<String>() + "…"
 }
 
-/// Runs the Phase 4a deterministic pass and stamps `Stage::Transform` when measured.
+/// Runs the transform pipeline (deterministic + optional refine) and returns the text
+/// Preview and inject must both see (§5.4), plus whether this dictation paid for a refine
+/// attempt (for the split latency report).
 ///
 /// One helper for both call sites. Putting the polish inside [`deliver`] would make the
 /// Preview pill show raw text and inject polished text, which is exactly the §5.4 failure
@@ -776,16 +803,47 @@ fn truncate(s: &str, n: usize) -> String {
 /// retries raw — the drift this phase is trying to close.
 ///
 /// `timeline` is `None` on the retry path for the same reason `deliver` takes `None` there:
-/// a retry is not a measurement of Capture's speed.
-fn polish(raw: &str, pipeline: &Pipeline, timeline: Option<&mut Timeline>) -> String {
-    let outcome = pipeline.run(raw);
+/// a retry is not a measurement of Capture's speed. Counters still update on retry.
+fn polish(
+    raw: &str,
+    pipeline: &Pipeline,
+    refiner: Option<&dyn TextRefiner>,
+    counters: Option<&mut Counters>,
+    timeline: Option<&mut Timeline>,
+) -> (String, bool) {
+    let outcome = pipeline.run_with(raw, &SignalContext::default(), refiner);
+    if let Some(c) = counters {
+        c.record(&outcome.report);
+    }
     if let Some(tl) = timeline {
         tl.mark(Stage::Transform);
     }
-    if outcome.report.deterministic_changed && outcome.text != raw {
-        println!("  polished: {}", outcome.text);
+
+    let refined = matches!(
+        outcome.report.refine,
+        RefineOutcome::Accepted
+            | RefineOutcome::TimedOut
+            | RefineOutcome::Failed
+            | RefineOutcome::Rejected(_)
+    );
+
+    match outcome.report.refine {
+        RefineOutcome::Accepted if outcome.text != raw => {
+            println!("  refined: {}", outcome.text);
+        }
+        RefineOutcome::Rejected(reason) => {
+            println!("  refine rejected ({reason:?}) — kept deterministic");
+        }
+        RefineOutcome::TimedOut => println!("  refine timed out — kept deterministic"),
+        RefineOutcome::Failed => println!("  refine failed — kept deterministic"),
+        RefineOutcome::Skipped | RefineOutcome::Disabled | RefineOutcome::Accepted => {
+            if outcome.report.deterministic_changed && outcome.text != raw {
+                println!("  polished: {}", outcome.text);
+            }
+        }
     }
-    outcome.text
+
+    (outcome.text, refined)
 }
 
 /// Builds the transform pipeline from optional env-named files.

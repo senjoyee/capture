@@ -20,10 +20,10 @@ use super::prompt::{PROMPT_VERSION, SYSTEM_PROMPT};
 
 /// Hard wall-clock cap for one refine attempt.
 ///
-/// Provisional. Step 12 replaces this with a figure measured from `refine_check`, not a
-/// remembered number. Eight seconds is wide enough for a cold Foundry call on a corporate
-/// proxy without pretending to be the final budget.
-pub const REFINE_DEADLINE: Duration = Duration::from_secs(8);
+/// Provisional. Step 12 replaces this with a figure measured from `refine_check`.
+/// Live probe 2026-08-08: DeepSeek Foundry v1 answered in **2683 ms** on a corporate
+/// proxy. Five seconds leaves headroom without pretending to be the final budget.
+pub const REFINE_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Per-app tone for the prompt. Phase 6 fills this from settings; until then the harness
 /// can pass [`Tone::Default`].

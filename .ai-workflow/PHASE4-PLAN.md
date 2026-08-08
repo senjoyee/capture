@@ -354,7 +354,10 @@ Tests include: truncation, hallucinated expansion, refusal, echoed instruction, 
 correctly-quoted input staying quoted, a number changed, a name dropped, a URL mangled, and the
 whole-pipeline property that a rejected refinement produces **exactly** the deterministic string.
 
-## Step 11 — Counters in metrics.rs + split latency report (~14 tests)
+## Step 11 — Counters in metrics.rs + split latency report (~14 tests)  **DONE 2026-08-08**
+**AS BUILT:** `Counters` + `Latencies::record_with`; skip/rejection rates behind the same
+20-sample floor as G1; report names dominant rejection; `dictate.rs` calls `run_with` with
+`AzureRefiner` (soft-off without key); `REFINE_DEADLINE` = 5 s from the 2683 ms probe.
 **File:** `crates/capture-core/src/metrics.rs`. Counts, not distributions, but §8.2 lists per-stage
 percentiles, skip rate and rejection rate as **one** Diagnostics pane — one report string means one
 place the user reads.
