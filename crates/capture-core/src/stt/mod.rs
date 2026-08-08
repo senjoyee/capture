@@ -27,7 +27,7 @@ mod azure;
 #[cfg(feature = "cloud-stt")]
 mod openai;
 #[cfg(feature = "cloud-stt")]
-mod wire;
+pub(crate) mod wire;
 
 #[cfg(feature = "cloud-stt")]
 pub use azure::AzureTranscriber;

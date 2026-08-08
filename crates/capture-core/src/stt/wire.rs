@@ -39,7 +39,7 @@ use super::SttError;
 ///
 /// Both failures arrive as a bare `os error 10054` with nothing in it about TLS or
 /// proxying, which is why they are documented here rather than left to be rediscovered.
-pub(super) fn agent(timeout: std::time::Duration) -> ureq::Agent {
+pub(crate) fn agent(timeout: std::time::Duration) -> ureq::Agent {
     ureq::Agent::new_with_config(
         ureq::config::Config::builder()
             .timeout_global(Some(timeout))
@@ -191,7 +191,7 @@ pub(super) fn parse_transcript(body: &str) -> Result<String, SttError> {
 }
 
 /// Extract the human-readable part of an error response, without echoing the whole body.
-pub(super) fn provider_message(body: &str) -> String {
+pub(crate) fn provider_message(body: &str) -> String {
     serde_json::from_str::<serde_json::Value>(body)
         .ok()
         .and_then(|v| {

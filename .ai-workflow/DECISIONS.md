@@ -2196,3 +2196,38 @@ wire snippet, not flipping a name in settings. That is the invariant-7 cost of h
 Applies To:
 - `capture-core::stt::models` — `AZURE_CHAT_DEPLOYMENTS` is DeepSeek-only
 - Does not delete the deployments on Azure; only Capture's willingness to name them
+
+### 2026-08-08 - Step 8: refine trait on Foundry v1; deterministic text in, one attempt, cloud-stt gated
+
+Decision: ship `TextRefiner` / `NullRefiner` / `ScriptedRefiner` / `AzureRefiner` under
+`transform`, with a versioned prompt (`PROMPT_VERSION = "1"`). `AzureRefiner` reuses
+`stt::wire::agent`, does **not** call `with_retry`, and is gated on the existing `cloud-stt`
+feature. The prompt is fed the **deterministic** transcript, not the raw STT string — a
+deliberate departure from §7.4.3's wording (spec conflict 11 in `PHASE4-PLAN.md`).
+
+**Live probe (2026-08-08).** `cargo run -p capture-core --example refine_check` against
+`DeepSeek-V4-Flash` on Foundry v1 returned HTTP 200 in **2683 ms**. Auth is `Authorization:
+Bearer` (matching the Foundry OpenAI-client snippet). `ParamStyle::Classic` (`max_tokens` +
+`temperature: 0`) was accepted. Input
+`um I mean the deploy finished at three pm thanks` →
+`The deploy finished at 3 PM. Thanks.` — route and params are settled; entity/number
+rewrites are Step 10's problem.
+
+`REFINE_DEADLINE` stays at 8 s provisionally; Step 12 replaces it from measured round trips.
+
+Reason: Step 8's job is a working refiner seam and a proven wire shape before triggers
+(Step 9) decide when to call it. `Pipeline::run` still does not invoke a refiner.
+
+Alternatives considered:
+- **Separate `cloud-refine` feature.** Rejected — "no cloud STT implies no cloud refine" is
+  the stronger privacy cut and avoids a matrix.
+- **Retry on refine failure.** Rejected — doubles the worst case; deterministic text is valid.
+- **Send raw STT to the model.** Rejected — would invite undoing dictionary/snippet work.
+
+Tradeoff: blocking refine cannot honour `Esc` mid-call (same as `Transcribing`). The deadline
+bounds it.
+
+Applies To:
+- `capture-core::transform::{refine,prompt,azure}`, example `refine_check`
+- Settles DeepSeek Foundry v1 auth + Classic params from the live 200
+- Does not wire refine into `Pipeline` or the harness yet (Steps 9+)

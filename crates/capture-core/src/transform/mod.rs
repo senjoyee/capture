@@ -1,13 +1,14 @@
 //! Phase 4: turn a raw transcript into polished text (`PRODUCT.md` §7.4).
 //!
 //! `.ai-workflow/DECISIONS.md`, 2026-08-05, splits Phase 4 into a deterministic half and a
-//! model half. This module is **4a, the deterministic half** (§7.4.2): snippet expansion,
-//! dictionary correction, and mechanical fixes — pure Rust, no network call, no new
-//! dependency. **4b, the conditional model pass (§7.4.3), is not authorised** and nothing
-//! in this module calls a model or depends on one existing.
+//! model half. **4a** (§7.4.2) is the deterministic half: snippet expansion, dictionary
+//! correction, and mechanical fixes. **4b** (§7.4.3) is authorised as of 2026-08-08; the
+//! refiner trait and Azure/Foundry client live in [`refine`] / [`azure`], but
+//! [`Pipeline::run`] does not call them yet — Step 9's triggers decide when.
 //!
-//! [`Pipeline`] is the entry point. Everything else here is either the data it holds — a
-//! personal [`Vocabulary`] and a set of [`Snippets`] — or the [`Report`] it hands back.
+//! [`Pipeline`] is the entry point for the deterministic pass. Everything else here is
+//! either the data it holds — a personal [`Vocabulary`] and a set of [`Snippets`] — or the
+//! [`Report`] it hands back.
 //!
 //! ## Why the types live here and reading a file does not
 //!
@@ -28,24 +29,32 @@
 //! ## What is deliberately not built yet
 //!
 //! `PHASE4-PLAN.md` Step 5 also specifies a `refiner` field, a `signals` field on the
-//! report, and a `ctx` argument to [`Pipeline::run`]. **None of the three is built**, and
-//! the reason is the same for all of them: their contents are decided by steps that have
-//! not run. `SignalSet`'s thresholds come out of Step 9's measurement and `Rejection`'s
-//! variants out of Step 10's adversarial tests, so a placeholder written now is a guess
-//! that a later step deletes. A missing type is honest; a wrong one gets built on.
+//! report, and a `ctx` argument to [`Pipeline::run`]. **Those still wait on Step 9+.** A
+//! [`refine::TextRefiner`] exists now so Step 9 can plug one in without inventing the HTTP
+//! client at the same time.
 //!
-//! [`RefineOutcome`] is the exception and is built now, because 4a does settle it: the
-//! answer in 4a is always [`RefineOutcome::Disabled`], and having the field present means
-//! 4b widens an enum rather than changing the shape of every report. Its `Rejected` variant
-//! is left out for the reason above — it would have to carry a `Rejection`.
+//! [`RefineOutcome`] is built; its `Rejected` variant is left out until Step 10 defines
+//! `Rejection`.
 //!
 //! Recorded in `DECISIONS.md`, 2026-08-05, "The pipeline entry point".
 
 mod determ;
+mod prompt;
+mod refine;
 mod vocab;
 
+#[cfg(feature = "cloud-stt")]
+mod azure;
+
 pub use determ::MechanicalPolicy;
+pub use refine::{
+    NullRefiner, REFINE_DEADLINE, RefineError, RefineRequest, RefineSignals, ScriptedRefiner,
+    TextRefiner, Tone, user_message,
+};
 pub use vocab::{Snippet, Snippets, Term, Vocabulary, edit_distance, edit_distance_within};
+
+#[cfg(feature = "cloud-stt")]
+pub use azure::AzureRefiner;
 
 /// What the deterministic pass is allowed to do.
 ///

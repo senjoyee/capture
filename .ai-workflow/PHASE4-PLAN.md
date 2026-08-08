@@ -273,6 +273,9 @@ Risk: medium, external. A deployment may have been deleted since 2026-07-29. Tha
 re-verifying; the fix is to delete the row.
 
 ## Step 8 — Refiner trait, null refiner, deadline (~15 tests)
+**AS BUILT 2026-08-08:** `refine.rs` / `prompt.rs` / `azure.rs` + `examples/refine_check.rs`.
+Live DeepSeek Foundry v1 call HTTP 200 in 2683 ms; Bearer auth; Classic params accepted.
+`Pipeline::run` not yet calling a refiner. Record: `DECISIONS.md` 2026-08-08 Step 8.
 **Files:** new `transform/refine.rs`, `transform/prompt.rs`, `transform/azure.rs`, new example
 `crates/capture-core/examples/refine_check.rs`; small edits to `stt/wire.rs`, `stt/mod.rs`.
 
