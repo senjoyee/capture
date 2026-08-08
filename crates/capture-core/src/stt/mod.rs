@@ -35,8 +35,10 @@ pub use azure::AzureTranscriber;
 pub use openai::OpenAiTranscriber;
 
 pub use models::{
-    AZURE_AUDIO_DEPLOYMENTS, AzureDeployment, SttModel, Streaming, TranscriptionSpeed,
-    azure_audio_deployment, live_cost_multiple, model_for,
+    AZURE_AUDIO_DEPLOYMENTS, AZURE_CHAT_DEPLOYMENTS, AZURE_ENDPOINT, AZURE_FOUNDRY_ENDPOINT,
+    AZURE_FOUNDRY_OPENAI_V1, AzureChatDeployment, AzureDeployment, ChatRoute, LatencyClass,
+    ParamStyle, SttModel, Streaming, TranscriptionSpeed, azure_audio_deployment,
+    azure_chat_deployment, default_chat_deployment, live_cost_multiple, model_for,
 };
 
 use crate::audio::DeviceFormat;

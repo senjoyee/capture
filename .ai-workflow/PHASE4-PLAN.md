@@ -240,6 +240,10 @@ before Phase 4's polish, and 4a may satisfy "polished text" well enough to make 
 # PHASE 4b — conditional model pass
 
 ## Step 7 — Re-verify chat deployments, extend the config table (~6 tests)
+**AS BUILT 2026-08-08:** live re-list confirmed all five chat rows still `succeeded`. New
+`AzureChatDeployment` (+ `ParamStyle`, `LatencyClass`, `ChatRoute`, `AZURE_CHAT_API_VERSION`,
+`default_chat_deployment`, `azure_chat_deployment`) in `models.rs`; 6 tests. DeepSeek
+ParamStyle/route remain provisional for Step 8. Record: `DECISIONS.md` 2026-08-08.
 **Files:** `stt/models.rs`, `stt/mod.rs` re-exports.
 
 **Manual first:** user sets `AZURE_API_KEY` in the same PowerShell window everything else runs in.

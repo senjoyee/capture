@@ -2087,3 +2087,112 @@ Applies To:
 - **Answers** the open question left for Step 5 by the "Mechanical fixes" entry above, and the
   correction-inside-an-expansion constraint carried forward from Step 3
 - Does **not** authorise 4b, and does not close Phase 4
+
+### 2026-08-08 - Phase 4b authorised; chat deployments re-listed and given their own config type
+
+Decision: **4b is authorised.** After 4a shipped (pipeline wired into the harness, plus the
+spoken-punctuation shapes Azure actually wrote), the user chose to continue into the conditional
+model pass rather than deferring it. Step 7 ran first: the live deployments listing was repeated
+and the chat rows were widened into a dedicated type.
+
+**The re-list (2026-08-08).** Same query as 2026-07-29 —
+`GET {AZURE_ENDPOINT}/openai/deployments?api-version=2023-03-15-preview`. Chat rows still present
+and `succeeded`: `gpt-5.4-nano`, `gpt-5.4-mini`, `gpt-5.4`, `gpt-5.6-luna`, `DeepSeek-V4-Flash`.
+Audio rows unchanged. Embedding deployments exist on the resource and are deliberately omitted
+from Capture's tables.
+
+**The type.** Chat does not reuse `AzureDeployment` (name+label only). New
+`AzureChatDeployment` carries `api_version`, `ParamStyle`, `LatencyClass`, and `ChatRoute`.
+`default_chat_deployment()` selects by `LatencyClass::Fast`, never by a name string (invariant 7).
+Today that resolves to `gpt-5.4-nano`.
+
+**Provisional wire facts, owned by Step 8.** `AZURE_CHAT_API_VERSION = 2024-10-21` (GA
+data-plane that documents chat completions; separate from transcription's `2024-06-01`). GPT-5.x
+rows are `ParamStyle::Reasoning` from Microsoft Learn's reasoning page (max_completion_tokens;
+temperature unsupported). DeepSeek is `ParamStyle::Classic` on `ChatRoute::DeploymentsChat`
+until `refine_check` proves or disproves that — the listing cannot.
+
+Reason: invariant 7 forbids depending on a chat model until the table is current; the July listing
+was stale relative to 4b starting. Splitting the struct now means Step 8 reads capabilities from
+the table instead of inventing them at the call site.
+
+Alternatives considered:
+- **Skip the re-list and trust July.** Rejected — the plan names deletion as the failure mode a
+  re-list exists to catch.
+- **Reuse `AzureDeployment` and stuff chat fields into comments.** Rejected — Step 8 would then
+  hardcode api-version and param style outside the table.
+- **Drop DeepSeek until the route is proven.** Rejected — keep the row, mark the uncertainty,
+  let Step 8 delete or reroute with evidence.
+
+Tradeoff: ParamStyle and ChatRoute for DeepSeek may be wrong for one commit. The cost of being
+wrong is a 400/404 in `refine_check`, which is exactly the probe that corrects the table. The cost
+of guessing a Foundry-specific path without a probe is a second place that invents URLs.
+
+Applies To:
+- `capture-core::stt::models` — `AzureChatDeployment`, `ParamStyle`, `LatencyClass`, `ChatRoute`,
+  `AZURE_CHAT_API_VERSION`, `default_chat_deployment`, `azure_chat_deployment`; 6 new tests
+- Authorises Phase 4b work from Step 7 onward
+- Does **not** settle ParamStyle/route for DeepSeek, and does not close Phase 4
+
+### 2026-08-08 - DeepSeek-V4-Flash is the refine default, on Foundry v1
+
+Decision: the conditional refine pass defaults to **`DeepSeek-V4-Flash`**, reached via Azure AI
+Foundry's OpenAI-compatible **`/openai/v1/`** surface — not the Cognitive Services
+`/openai/deployments/{name}/chat/completions?api-version=` path.
+
+**Evidence.** The user supplied their Foundry snippet on 2026-08-08:
+
+- host `https://ai-joyeesen-5297.services.ai.azure.com` (different from `AZURE_ENDPOINT`'s
+  `*.cognitiveservices.azure.com`)
+- `base_url` = `{host}/openai/v1/`
+- `model` = deployment name `DeepSeek-V4-Flash`
+- no `api-version` query parameter
+
+That settles the Step 7 open question that Foundry might need a different route. New
+[`ChatRoute::FoundryV1`], constants `AZURE_FOUNDRY_ENDPOINT` / `AZURE_FOUNDRY_OPENAI_V1`,
+DeepSeek moved to first Fast row so `default_chat_deployment()` selects it by capability
+order. GPT-5 rows stay on [`ChatRoute::DeploymentsChat`] until someone produces the same
+kind of evidence for them.
+
+Reason: user choice of model, plus a concrete wire shape that inventing from the July listing
+would have gotten wrong (same host, wrong path).
+
+Alternatives considered:
+- **Keep nano as default, add DeepSeek as an option.** Rejected — user said go with DeepSeek.
+- **Point all chat rows at Foundry v1.** Rejected — only DeepSeek has a Foundry snippet;
+  GPT-5 may still be on the classic path.
+- **Wait for Step 8's refine_check before recording the route.** Rejected for the route
+  itself — the snippet is stronger evidence than a probe we have not run. Step 8 still
+  confirms the call works and settles Classic param acceptance with a live 200/400.
+
+Tradeoff: two Azure hosts in the config table. Transcription stays on Cognitive Services;
+refine's default leaves that host. A single `AZURE_ENDPOINT` can no longer describe both.
+
+Applies To:
+- `capture-core::stt::models` — `ChatRoute::FoundryV1`, Foundry endpoint constants, DeepSeek
+  as first Fast row / default
+- Step 8's `AzureRefiner` must branch on `route` and must not append `api-version` on FoundryV1
+- Updates the provisional DeepSeek note in the 4b-authorisation entry above
+
+### 2026-08-08 - GPT-5 chat rows dropped; DeepSeek is the only refine model in the table
+
+Decision: remove `gpt-5.4`, `gpt-5.4-mini`, `gpt-5.4-nano`, and `gpt-5.6-luna` from
+`AZURE_CHAT_DEPLOYMENTS`. They remain on the Azure resource; Capture simply does not call them.
+`ParamStyle::Reasoning`, `LatencyClass::{Balanced,Quality}`, and `ChatRoute::DeploymentsChat`
+stay in the type system so a future row can return without a schema change.
+
+Reason: unused alternatives leave wire facts half-guessed (api-version, reasoning vs classic,
+Cognitive vs Foundry host). The user asked why GPT-5 was needed; it was not. One settled row
+beats four provisional ones.
+
+Alternatives considered:
+- **Keep them as dormant options for a settings picker.** Rejected — Phase 6 can add a picker
+  when there is a second settled snippet to put behind it.
+- **Delete the unused enum variants too.** Rejected — wider churn for no runtime win.
+
+Tradeoff: switching refine to a GPT-5 deployment later means a deliberate table edit plus a
+wire snippet, not flipping a name in settings. That is the invariant-7 cost of honesty.
+
+Applies To:
+- `capture-core::stt::models` — `AZURE_CHAT_DEPLOYMENTS` is DeepSeek-only
+- Does not delete the deployments on Azure; only Capture's willingness to name them

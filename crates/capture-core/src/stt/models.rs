@@ -23,7 +23,7 @@
 ///
 /// Surfaced in diagnostics (§8.2). A stale date is the signal to re-check, since model
 /// availability and price change faster than anyone updates prose.
-pub const VERIFIED_ON: &str = "2026-07-28";
+pub const VERIFIED_ON: &str = "2026-08-08";
 
 /// A transcription model offered by a provider.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -113,8 +113,25 @@ pub const OPENAI_STT_MODELS: &[SttModel] = &[
 // need not match any published model id, so they cannot be inferred — they must be read
 // from the resource.
 
-/// Resource base URL. The `/openai/deployments/...` path is built in code.
+/// Resource base URL for Azure OpenAI on Cognitive Services.
+///
+/// Used for transcription and for chat deployments on [`ChatRoute::DeploymentsChat`].
+/// DeepSeek on this resource is served from [`AZURE_FOUNDRY_ENDPOINT`] instead — see
+/// [`ChatRoute::FoundryV1`].
 pub const AZURE_ENDPOINT: &str = "https://ai-joyeesen-5297.cognitiveservices.azure.com";
+
+/// Azure AI Foundry resource base URL (no path).
+///
+/// Distinct host from [`AZURE_ENDPOINT`]. The user's Foundry snippet (2026-08-08) uses
+/// `{this}/openai/v1/` as the OpenAI-client `base_url` for `DeepSeek-V4-Flash`.
+pub const AZURE_FOUNDRY_ENDPOINT: &str = "https://ai-joyeesen-5297.services.ai.azure.com";
+
+/// OpenAI-compatible Foundry base URL, including the `/openai/v1/` suffix.
+///
+/// Matches the Foundry "OpenAI client" example: `base_url` ends with `/openai/v1/`, and the
+/// deployment name is sent as the JSON `model` field — no `api-version` query parameter.
+pub const AZURE_FOUNDRY_OPENAI_V1: &str =
+    "https://ai-joyeesen-5297.services.ai.azure.com/openai/v1/";
 
 /// API version pinned for the transcription endpoint.
 pub const AZURE_API_VERSION: &str = "2024-06-01";
@@ -138,10 +155,10 @@ pub struct AzureDeployment {
 
 /// Audio deployments present on the resource.
 ///
-/// Read from the live resource on 2026-07-29 via
-/// `GET {endpoint}/openai/deployments?api-version=2023-03-15-preview`. Note the api-version:
-/// the data-plane deployments listing 404s on 2024-06-01, which is the version used for
-/// transcription itself.
+/// Re-listed from the live resource on 2026-08-08 via
+/// `GET {endpoint}/openai/deployments?api-version=2023-03-15-preview` (same listing
+/// endpoint as 2026-07-29; transcription's own `2024-06-01` still 404s there). Both
+/// audio rows unchanged.
 ///
 /// **There is no realtime or live transcription deployment on this resource.** Nothing in
 /// the list streams audio as it is captured, so §5.1's overlap of transcription with
@@ -152,16 +169,89 @@ pub const AZURE_AUDIO_DEPLOYMENTS: &[AzureDeployment] = &[
     AzureDeployment { name: "whisper", label: "Whisper" },
 ];
 
-/// Chat deployments present on the resource, for Phase 4's conditional refine pass.
+/// API version for Azure chat completions.
 ///
-/// Listed from the same query. Recorded now because the listing was made now; Phase 4
-/// re-verifies before depending on any of them.
-pub const AZURE_CHAT_DEPLOYMENTS: &[AzureDeployment] = &[
-    AzureDeployment { name: "gpt-5.4-mini", label: "GPT-5.4 mini" },
-    AzureDeployment { name: "gpt-5.4-nano", label: "GPT-5.4 nano" },
-    AzureDeployment { name: "gpt-5.4", label: "GPT-5.4" },
-    AzureDeployment { name: "gpt-5.6-luna", label: "GPT-5.6 Luna" },
-    AzureDeployment { name: "DeepSeek-V4-Flash", label: "DeepSeek V4 Flash" },
+/// Separate from [`AZURE_API_VERSION`] (transcription). Microsoft Learn's REST examples
+/// still show date-stamped query versions for
+/// `/openai/deployments/{id}/chat/completions`; `2024-10-21` is the GA data-plane release
+/// that documents chat completions. **Whether every row below accepts this version is
+/// settled by Step 8's live `refine_check`, not by this listing.**
+pub const AZURE_CHAT_API_VERSION: &str = "2024-10-21";
+
+/// How a chat deployment wants its length / sampling fields spelled.
+///
+/// Provisional from Microsoft Learn's reasoning-models page (read 2026-08-08): GPT-5.x
+/// reasoning deployments take `max_completion_tokens` and reject `temperature` /
+/// `max_tokens`. DeepSeek is [`ParamStyle::Classic`] — the Foundry OpenAI-client example
+/// uses the standard chat.completions shape; Step 8's live call still confirms acceptance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParamStyle {
+    /// `max_tokens` and `temperature` are accepted.
+    Classic,
+    /// `max_completion_tokens` only; `temperature` / `max_tokens` are rejected.
+    Reasoning,
+}
+
+/// Latency/cost band for selecting a chat deployment by capability (invariant 7).
+///
+/// Nothing outside this module may pick a deployment by name string. The refine pass
+/// defaults to [`LatencyClass::Fast`] so G1's budget is the first constraint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LatencyClass {
+    /// Prefer wall-clock speed. Default for the conditional refine pass.
+    Fast,
+    /// Mid-tier.
+    Balanced,
+    /// Prefer answer quality over speed.
+    Quality,
+}
+
+/// Which URL shape serves this chat deployment.
+///
+/// - [`ChatRoute::DeploymentsChat`] — classic Cognitive Services path with `api-version`.
+/// - [`ChatRoute::FoundryV1`] — Azure AI Foundry OpenAI-compatible `/openai/v1/` surface;
+///   deployment name goes in the JSON `model` field. Settled for `DeepSeek-V4-Flash` by the
+///   user's Foundry snippet on 2026-08-08 (host `*.services.ai.azure.com`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatRoute {
+    /// `POST {AZURE_ENDPOINT}/openai/deployments/{name}/chat/completions?api-version=…`
+    DeploymentsChat,
+    /// `POST {AZURE_FOUNDRY_OPENAI_V1}chat/completions` with `{"model": name, …}`.
+    FoundryV1,
+}
+
+/// A chat model deployed on the Azure resource, for Phase 4b's conditional refine pass.
+///
+/// Deliberately not [`AzureDeployment`]: audio only needs name+label, chat needs the
+/// wire shape (api-version, param style, route) and a capability class for selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AzureChatDeployment {
+    /// The deployment name as created on the resource — this goes in the URL path.
+    pub name: &'static str,
+    pub label: &'static str,
+    pub api_version: &'static str,
+    pub params: ParamStyle,
+    pub class: LatencyClass,
+    pub route: ChatRoute,
+}
+
+/// Chat deployments present on the resource that Capture is willing to call.
+///
+/// Re-listed 2026-08-08. GPT-5.x chat deployments exist on the same resource but are
+/// **not** in this table: the user chose DeepSeek as the sole refine model (2026-08-08),
+/// and unused rows would leave ParamStyle/route half-guessed. Add a row back only with a
+/// Foundry or Cognitive Services snippet that settles the wire shape — same bar DeepSeek met.
+pub const AZURE_CHAT_DEPLOYMENTS: &[AzureChatDeployment] = &[
+    AzureChatDeployment {
+        name: "DeepSeek-V4-Flash",
+        label: "DeepSeek V4 Flash",
+        // Foundry v1 ignores the query api-version; the field is retained so the type stays
+        // uniform. Step 8 must not append `?api-version=` on [`ChatRoute::FoundryV1`].
+        api_version: AZURE_CHAT_API_VERSION,
+        params: ParamStyle::Classic,
+        class: LatencyClass::Fast,
+        route: ChatRoute::FoundryV1,
+    },
 ];
 
 /// The audio deployment used unless the user picks another.
@@ -181,6 +271,25 @@ pub fn default_azure_deployment() -> AzureDeployment {
 #[must_use]
 pub fn azure_audio_deployment(name: &str) -> Option<AzureDeployment> {
     AZURE_AUDIO_DEPLOYMENTS.iter().copied().find(|d| d.name == name)
+}
+
+/// The chat deployment used for refine unless the user picks another.
+///
+/// Selected by [`LatencyClass::Fast`], never by a hardcoded name (invariant 7). After the
+/// 2026-08-08 Foundry snippet, the first Fast row is `DeepSeek-V4-Flash`.
+#[must_use]
+pub fn default_chat_deployment() -> AzureChatDeployment {
+    AZURE_CHAT_DEPLOYMENTS
+        .iter()
+        .copied()
+        .find(|d| d.class == LatencyClass::Fast)
+        .unwrap_or(AZURE_CHAT_DEPLOYMENTS[0])
+}
+
+/// Look up a chat deployment by the name it was created with on the resource.
+#[must_use]
+pub fn azure_chat_deployment(name: &str) -> Option<AzureChatDeployment> {
+    AZURE_CHAT_DEPLOYMENTS.iter().copied().find(|d| d.name == name)
 }
 
 /// The user-facing latency/cost choice (§8.2's Transcription tab).
@@ -345,5 +454,64 @@ mod tests {
         // Not a freshness check — nothing here can know today's date at compile time.
         // It exists so the constant cannot be quietly deleted when someone edits a price.
         assert_eq!(VERIFIED_ON.len(), "YYYY-MM-DD".len());
+    }
+
+    #[test]
+    fn the_default_chat_deployment_is_deepseek_on_foundry_v1() {
+        let d = default_chat_deployment();
+        assert_eq!(d.class, LatencyClass::Fast);
+        assert_eq!(d.name, "DeepSeek-V4-Flash");
+        assert_eq!(d.route, ChatRoute::FoundryV1);
+        assert_eq!(d.params, ParamStyle::Classic);
+        assert!(azure_chat_deployment(d.name).is_some());
+    }
+
+    #[test]
+    fn chat_deployment_names_are_unique() {
+        for (i, a) in AZURE_CHAT_DEPLOYMENTS.iter().enumerate() {
+            for b in &AZURE_CHAT_DEPLOYMENTS[i + 1..] {
+                assert_ne!(a.name, b.name, "duplicate chat deployment {}", a.name);
+            }
+        }
+    }
+
+    #[test]
+    fn the_chat_table_is_deepseek_only() {
+        // GPT-5.x rows were dropped 2026-08-08: unused alternatives leave wire facts
+        // half-guessed. The resource may still host them; Capture does not call them.
+        assert_eq!(AZURE_CHAT_DEPLOYMENTS.len(), 1);
+        assert_eq!(AZURE_CHAT_DEPLOYMENTS[0].name, "DeepSeek-V4-Flash");
+        assert!(
+            AZURE_CHAT_DEPLOYMENTS.iter().all(|d| !d.name.starts_with("gpt-5")),
+            "GPT-5 chat rows must not reappear without a settled wire snippet"
+        );
+    }
+
+    #[test]
+    fn deepseek_uses_the_foundry_v1_host_from_the_users_snippet() {
+        let d = azure_chat_deployment("DeepSeek-V4-Flash").expect("row present after re-list");
+        assert_eq!(d.route, ChatRoute::FoundryV1);
+        assert_eq!(d.params, ParamStyle::Classic);
+        assert_eq!(d.class, LatencyClass::Fast);
+        assert!(AZURE_FOUNDRY_OPENAI_V1.starts_with(AZURE_FOUNDRY_ENDPOINT));
+        assert!(AZURE_FOUNDRY_OPENAI_V1.ends_with("/openai/v1/"));
+        assert_ne!(AZURE_FOUNDRY_ENDPOINT, AZURE_ENDPOINT);
+    }
+
+    #[test]
+    fn a_fast_chat_deployment_exists_for_the_refine_default() {
+        assert!(
+            AZURE_CHAT_DEPLOYMENTS.iter().any(|d| d.class == LatencyClass::Fast),
+            "refine defaults to Fast; the table must keep at least one"
+        );
+    }
+
+    #[test]
+    fn latency_class_and_param_style_variants_remain_available() {
+        // The enums stay even with one row: settings / a future second model need them,
+        // and deleting unused variants would force a wider diff when a row returns.
+        let _ = [LatencyClass::Fast, LatencyClass::Balanced, LatencyClass::Quality];
+        let _ = [ParamStyle::Classic, ParamStyle::Reasoning];
+        let _ = [ChatRoute::DeploymentsChat, ChatRoute::FoundryV1];
     }
 }
