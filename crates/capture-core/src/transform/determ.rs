@@ -92,15 +92,17 @@ struct SpokenMark {
 /// Longest first because the first match at a position is taken, so a two-word phrase must
 /// be tried before any one-word phrase that could start at the same place.
 ///
-/// Deliberately no aliases: *"exclamation point"* and *"semi colon"* are both real ways to
-/// say these and both are absent, because the plan names nine and adding a tenth silently
-/// widens what can fire on ordinary speech. Add them with evidence, not from memory.
+/// Aliases are added only with evidence. *"exclamation point"* and *"semi colon"* are still
+/// absent — they were never observed. **`newline`** was: the Phase 4a harness demo (2026-08-08)
+/// showed Azure writing the one-word form when the pause between *new* and *line* was short,
+/// so leaving it out made the command look broken for the common case.
 const SPOKEN_PUNCTUATION: &[SpokenMark] = &[
     SpokenMark { words: &["full", "stop"], mark: ".", terminator: true },
     SpokenMark { words: &["question", "mark"], mark: "?", terminator: true },
     SpokenMark { words: &["exclamation", "mark"], mark: "!", terminator: true },
     SpokenMark { words: &["new", "paragraph"], mark: "\n\n", terminator: false },
     SpokenMark { words: &["new", "line"], mark: "\n", terminator: false },
+    SpokenMark { words: &["newline"], mark: "\n", terminator: false },
     SpokenMark { words: &["period"], mark: ".", terminator: true },
     SpokenMark { words: &["comma"], mark: ",", terminator: false },
     SpokenMark { words: &["colon"], mark: ":", terminator: false },
@@ -631,7 +633,10 @@ fn convert_spoken_punctuation(text: &str) -> (String, bool) {
         out.push_str(&text[copied_to..tokens[index].start]);
         out.push_str(mark.mark);
 
-        copied_to = tokens[index + run - 1].end;
+        // Skip punctuation the transcriber stuck on the last word of the phrase
+        // (`new line,` → break, not `break` + leftover comma). Measured 2026-08-08:
+        // Azure wrote `Milk, new line, eggs.` for a short pause between the two words.
+        copied_to = skip_trailing_punctuation(text, tokens[index + run - 1].end);
         index += run;
         converted = true;
     }
@@ -656,13 +661,32 @@ fn spoken_mark_at(text: &str, tokens: &[Token], index: usize) -> Option<&'static
             return false;
         };
 
-        let spoken = phrase
-            .iter()
-            .zip(mark.words)
-            .all(|(token, word)| &token.lowercase == word && stands_alone(text, token));
+        // Multi-word commands (`new line`) match on the words alone. So does `newline`:
+        // it is a command word, not ordinary English, and Azure writes it with list commas
+        // (`newline,`) the same way. The stand-alone guard stays on single-word marks that
+        // are also real words (`period`, `comma`): `"period."` / `(comma)` must stay speech.
+        let spoken = phrase.iter().zip(mark.words).all(|(token, word)| {
+            &token.lowercase == word
+                && (mark.words.len() > 1
+                    || mark.mark.contains('\n')
+                    || stands_alone(text, token))
+        });
 
         spoken && (!mark.terminator || starts_a_sentence_after(text, tokens, index + phrase.len()))
     })
+}
+
+/// Advances past punctuation glued to a just-converted phrase (`line,` / `newline.`).
+///
+/// Stops at whitespace or an alphanumeric so the next word is left for later passes.
+fn skip_trailing_punctuation(text: &str, mut end: usize) -> usize {
+    for ch in text[end..].chars() {
+        if ch.is_whitespace() || ch.is_alphanumeric() {
+            break;
+        }
+        end += ch.len_utf8();
+    }
+    end
 }
 
 /// Whether this is a determiner, which makes the word after it speech rather than a command.
@@ -1251,6 +1275,24 @@ mod tests {
     #[test]
     fn new_line_becomes_a_line_break_without_starting_a_sentence() {
         assert_eq!(mechanical("milk new line eggs").text, "Milk\neggs");
+    }
+
+    #[test]
+    fn new_line_still_converts_when_the_transcriber_adds_list_commas() {
+        // The shape Azure wrote in the Phase 4a demo (2026-08-08). The stand-alone guard
+        // on every word blocked this; multi-word phrases no longer require it, and the
+        // comma stuck to `line` is consumed with the phrase.
+        assert_eq!(mechanical("Milk, new line, eggs.").text, "Milk,\neggs.");
+    }
+
+    #[test]
+    fn newline_as_one_word_also_becomes_a_line_break() {
+        assert_eq!(mechanical("milk newline eggs").text, "Milk\neggs");
+    }
+
+    #[test]
+    fn newline_with_a_trailing_comma_still_converts() {
+        assert_eq!(mechanical("Milk, newline, eggs.").text, "Milk,\neggs.");
     }
 
     #[test]
