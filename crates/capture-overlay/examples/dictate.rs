@@ -42,6 +42,7 @@ use capture_core::metrics::{Latencies, Stage, Timeline};
 use capture_core::ptt::Action;
 use capture_core::stt::{AzureTranscriber, Transcriber};
 use capture_core::target::TargetIdentity;
+use capture_core::transform::{Pipeline, Snippets, Vocabulary};
 use capture_overlay::{Overlay, OverlayEvent, OverlayState};
 
 /// How long the harness waits for a hotkey action before looping.
@@ -80,17 +81,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     let binding = Binding::dictate_default();
+    // Phase 4a: word list and snippets live in plain files named by env vars. Types are
+    // owned by `capture-core`; reading the files is the harness's job until Phase 6's
+    // settings store replaces this caller. Absent or unreadable → empty, not a hard stop:
+    // a missing personal dictionary must not prevent Capture from starting.
+    let pipeline = load_pipeline();
 
     let mut engine = AudioEngine::start(Box::new(DefaultInputDevice::new()), DEFAULT_PREROLL)?;
     let format = engine.format();
     let (_hook, actions) = HotkeyHook::install(binding)?;
     let (overlay, overlay_events) = Overlay::spawn()?;
 
-    println!("Capture — Phase 3 harness");
+    println!("Capture — Phase 4a harness");
     println!("  device      {} Hz, {} channels", format.sample_rate, format.channels);
     println!("  transcriber Azure deployment `{}`", transcriber.name());
     println!("  hold        {binding}   (double-tap to lock, Esc while held to cancel)");
     println!("  overlay     bottom-centre of the focused monitor, while recording");
+    describe_pipeline(&pipeline);
     if force_preview {
         println!("  preview     forced ON for every application (--preview)");
     } else {
@@ -141,6 +148,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         &overlay,
                         &mut held,
                         &transcriber,
+                        &pipeline,
                         force_preview,
                     );
                 }
@@ -318,7 +326,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     continue;
                 };
 
-                match deliver(text, t, &overlay, &mut held, force_preview, Some(&mut timeline)) {
+                // Phase 4a: polish before deliver so the Preview pill and the paste see
+                // the same string (§5.4). One helper, shared with the retry path below —
+                // two copies of "where text becomes final" is how those paths drift.
+                let text = polish(text, &pipeline, Some(&mut timeline));
+
+                match deliver(&text, t, &overlay, &mut held, force_preview, Some(&mut timeline)) {
                     // After `timeline.mark(Stage::Inject)` inside `deliver`, deliberately:
                     // the summary is feedback about work already finished, and must never
                     // appear inside G1's measurement.
@@ -591,6 +604,7 @@ fn on_overlay_event(
     overlay: &Overlay,
     held: &mut Option<Held>,
     transcriber: &dyn Transcriber,
+    pipeline: &Pipeline,
     force_preview: bool,
 ) {
     match (event, held.take()) {
@@ -649,10 +663,11 @@ fn on_overlay_event(
                 show_failure(overlay, "no bound target — refusing to inject the retry");
                 return;
             };
-            // The same route a first attempt takes, preview check included, and
-            // unmeasured: a retry contains a failed request and a human noticing it, so
-            // folding it into G1 would flatter nothing and distort the percentiles.
-            let _ = deliver(text, target, overlay, held, force_preview, None);
+            // Same polish as the first attempt, then the same deliver route. Unmeasured:
+            // a retry contains a failed request and a human noticing it, so folding it
+            // into G1 would flatter nothing and distort the percentiles.
+            let text = polish(text, pipeline, None);
+            let _ = deliver(&text, target, overlay, held, force_preview, None);
         }
 
         (OverlayEvent::Accept, Some(Held::Preview { text, target })) => {
@@ -751,4 +766,87 @@ fn truncate(s: &str, n: usize) -> String {
         return s.to_owned();
     }
     s.chars().take(n.saturating_sub(1)).collect::<String>() + "…"
+}
+
+/// Runs the Phase 4a deterministic pass and stamps `Stage::Transform` when measured.
+///
+/// One helper for both call sites. Putting the polish inside [`deliver`] would make the
+/// Preview pill show raw text and inject polished text, which is exactly the §5.4 failure
+/// the preview exists to prevent. Putting it only on the first-attempt path would leave
+/// retries raw — the drift this phase is trying to close.
+///
+/// `timeline` is `None` on the retry path for the same reason `deliver` takes `None` there:
+/// a retry is not a measurement of Capture's speed.
+fn polish(raw: &str, pipeline: &Pipeline, timeline: Option<&mut Timeline>) -> String {
+    let outcome = pipeline.run(raw);
+    if let Some(tl) = timeline {
+        tl.mark(Stage::Transform);
+    }
+    if outcome.report.deterministic_changed && outcome.text != raw {
+        println!("  polished: {}", outcome.text);
+    }
+    outcome.text
+}
+
+/// Builds the transform pipeline from optional env-named files.
+///
+/// `CAPTURE_VOCAB` and `CAPTURE_SNIPPETS` name plain-text files. Absent means empty.
+/// Unreadable means empty with a printed warning — refuse-to-start is the wrong failure
+/// for a personal dictionary the user can fix later.
+fn load_pipeline() -> Pipeline {
+    Pipeline {
+        vocab: load_vocab(),
+        snippets: load_snippets(),
+        policy: Default::default(),
+    }
+}
+
+fn load_vocab() -> Vocabulary {
+    match read_env_file("CAPTURE_VOCAB") {
+        None => Vocabulary::default(),
+        Some(contents) => Vocabulary::parse(&contents),
+    }
+}
+
+fn load_snippets() -> Snippets {
+    match read_env_file("CAPTURE_SNIPPETS") {
+        None => Snippets::default(),
+        Some(contents) => Snippets::parse(&contents),
+    }
+}
+
+/// Reads the file named by `var`, or returns `None` when the var is unset or unreadable.
+fn read_env_file(var: &str) -> Option<String> {
+    let path = match std::env::var(var) {
+        Ok(p) if !p.is_empty() => p,
+        _ => return None,
+    };
+    match std::fs::read_to_string(&path) {
+        Ok(contents) => Some(contents),
+        Err(e) => {
+            eprintln!("  ⚠ {var}={path} unreadable ({e}) — continuing with empty");
+            None
+        }
+    }
+}
+
+fn describe_pipeline(pipeline: &Pipeline) {
+    match std::env::var("CAPTURE_VOCAB") {
+        Ok(path) if !path.is_empty() => {
+            println!(
+                "  vocabulary  {} term(s) from {path}",
+                pipeline.vocab.terms.len()
+            );
+        }
+        _ => println!("  vocabulary  (none — set CAPTURE_VOCAB to a file)"),
+    }
+    match std::env::var("CAPTURE_SNIPPETS") {
+        Ok(path) if !path.is_empty() => {
+            println!(
+                "  snippets    {} cue(s) from {path}",
+                pipeline.snippets.entries.len()
+            );
+        }
+        _ => println!("  snippets    (none — set CAPTURE_SNIPPETS to a file)"),
+    }
 }
