@@ -41,6 +41,8 @@
 mod determ;
 mod prompt;
 mod refine;
+mod signals;
+mod validate;
 mod vocab;
 
 #[cfg(feature = "cloud-stt")]
@@ -51,6 +53,11 @@ pub use refine::{
     NullRefiner, REFINE_DEADLINE, RefineError, RefineRequest, RefineSignals, ScriptedRefiner,
     TextRefiner, Tone, user_message,
 };
+pub use signals::{
+    ENUMERATION_MIN, LENGTH_LOWER, LENGTH_UPPER, REFINE_RATE_MAX, REFINE_RATE_MIN, SignalContext,
+    UNSTRUCTURED_MIN_WORDS, detect, should_refine, word_count,
+};
+pub use validate::{LENGTH_RATIO_MAX, LENGTH_RATIO_MIN, Rejection, validate};
 pub use vocab::{Snippet, Snippets, Term, Vocabulary, edit_distance, edit_distance_within};
 
 #[cfg(feature = "cloud-stt")]
@@ -68,18 +75,9 @@ pub struct Policy {
 }
 
 /// What happened to the conditional model pass (§7.4.3).
-///
-/// In 4a the answer is always [`RefineOutcome::Disabled`] — there is no refiner to call.
-/// The enum exists now so that 4b adds variants to a field that is already being reported
-/// and recorded, rather than changing the shape of [`Report`] after the harness reads it.
-///
-/// **`Rejected` is deliberately absent.** `PHASE4-PLAN.md` Step 5 lists it as
-/// `Rejected(Rejection)`, and `Rejection`'s variants are the output of Step 10. Adding a
-/// variant later costs a match arm inside this crate; guessing its payload now costs a
-/// migration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefineOutcome {
-    /// No refiner configured. The only 4a answer.
+    /// No refiner was passed to [`Pipeline::run_with`].
     Disabled,
     /// A refiner exists, and the triggers said this transcript did not need it.
     Skipped,
@@ -89,13 +87,15 @@ pub enum RefineOutcome {
     TimedOut,
     /// The call failed. The deterministic text is what lands.
     Failed,
+    /// The model answered, but [`validate`] rejected it. Deterministic text lands.
+    Rejected(Rejection),
 }
 
 /// What one run of the pipeline did, for diagnostics and for 4b's trigger rules.
 ///
-/// Constructed only by [`Pipeline::run`] — deliberately not [`Default`], because a report
-/// that nobody produced would still claim, plausibly and wrongly, that refining was
-/// disabled and nothing changed.
+/// Constructed only by [`Pipeline::run`] / [`Pipeline::run_with`] — deliberately not
+/// [`Default`], because a report that nobody produced would still claim, plausibly and
+/// wrongly, that refining was disabled and nothing changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
     /// Any of the three deterministic stages did something, **[`Self::snippet_expanded`]
@@ -121,7 +121,10 @@ pub struct Report {
     /// wording is pinned either way.
     pub snippet_expanded: bool,
 
-    /// What happened to the model pass. Always [`RefineOutcome::Disabled`] in 4a.
+    /// Signals detected on the deterministic text. Empty when refine was disabled.
+    pub signals: RefineSignals,
+
+    /// What happened to the model pass.
     pub refine: RefineOutcome,
 }
 
@@ -133,22 +136,26 @@ pub struct Outcome {
     pub report: Report,
 }
 
-/// Runs the deterministic passes over a raw transcript, in order.
+/// Runs the deterministic passes over a raw transcript, then optionally the model pass.
 ///
-/// Owns its data rather than borrowing it. The plan's `Option<&dyn TextRefiner>` field
-/// would make this `Pipeline<'a>`, and that lifetime spreads to everything holding one —
-/// paid in full, in 4a, for a field that is always `None`.
+/// Owns its vocabulary and snippets rather than borrowing them. A refiner is passed into
+/// [`Pipeline::run_with`] per call so this type stays free of a lifetime (and so tests can
+/// keep calling [`Pipeline::run`] with no model).
 ///
 /// ## The order, and why it is not adjustable
 ///
-/// Snippets, then dictionary, then mechanical. Each stage depends on the one before:
+/// Snippets, then dictionary, then mechanical, then conditional refine. Each deterministic
+/// stage depends on the one before:
 ///
 /// 1. **Snippets first**, because a cue is matched against what was *said*. Running any
 ///    tidying first would change the words the cue is looking for.
 /// 2. **Dictionary second**, because restoring a spelling needs the final choice of words,
 ///    and because the mechanical stage uses the word list to decide what not to capitalise.
-/// 3. **Mechanical last**, on the finished text, because the trailing full stop is a
-///    judgement about the whole transcript and the earlier stages can still change it.
+/// 3. **Mechanical last** among the local passes, on the finished text, because the trailing
+///    full stop is a judgement about the whole transcript and the earlier stages can still
+///    change it.
+/// 4. **Refine** only when [`should_refine`] says so, on the deterministic string, validated
+///    before it can replace that string.
 ///
 /// ## Recorded behaviour: the later stages reach inside a snippet expansion
 ///
@@ -175,25 +182,102 @@ pub struct Pipeline {
 }
 
 impl Pipeline {
-    /// Transforms one raw transcript.
-    ///
-    /// Takes no context argument. `PHASE4-PLAN.md` Step 5 gives `run` a `ctx`, but nothing
-    /// in 4a reads one, and adding it now would mean building one at both of the
-    /// `dictate.rs` call sites that Step 6 already flags as this phase's drift hazard. The
-    /// argument arrives with the step that reads it.
+    /// Deterministic-only transform. Equivalent to [`Self::run_with`] with no refiner.
     #[must_use]
     pub fn run(&self, raw: &str) -> Outcome {
+        self.run_with(raw, &SignalContext::default(), None)
+    }
+
+    /// Deterministic passes, then conditional refine when `refiner` is present and triggers fire.
+    #[must_use]
+    pub fn run_with(
+        &self,
+        raw: &str,
+        ctx: &SignalContext,
+        refiner: Option<&dyn TextRefiner>,
+    ) -> Outcome {
         let expanded = determ::expand_snippets(raw, &self.snippets);
         let corrected = determ::correct_terms(&expanded.text, &self.vocab);
         let tidied = determ::mechanical_fixes(&corrected.text, &self.vocab, self.policy.mechanical);
 
-        Outcome {
-            text: tidied.text,
-            report: Report {
-                deterministic_changed: expanded.changed || corrected.changed || tidied.changed,
-                snippet_expanded: expanded.changed,
-                refine: RefineOutcome::Disabled,
+        let deterministic = tidied.text;
+        let snippet_expanded = expanded.changed;
+        let deterministic_changed = expanded.changed || corrected.changed || tidied.changed;
+
+        let Some(refiner) = refiner else {
+            return Outcome {
+                text: deterministic,
+                report: Report {
+                    deterministic_changed,
+                    snippet_expanded,
+                    signals: RefineSignals::default(),
+                    refine: RefineOutcome::Disabled,
+                },
+            };
+        };
+
+        let signals = detect(&deterministic, ctx);
+        if !should_refine(&signals, snippet_expanded, &deterministic) {
+            return Outcome {
+                text: deterministic,
+                report: Report {
+                    deterministic_changed,
+                    snippet_expanded,
+                    signals,
+                    refine: RefineOutcome::Skipped,
+                },
+            };
+        }
+
+        let req = RefineRequest {
+            text: &deterministic,
+            app: "",
+            window_title: None,
+            tone: ctx.tone,
+            signals: signals.clone(),
+        };
+
+        match refiner.refine(&req) {
+            Ok(refined) => match validate(&deterministic, &refined) {
+                Ok(()) => Outcome {
+                    text: refined,
+                    report: Report {
+                        deterministic_changed,
+                        snippet_expanded,
+                        signals,
+                        refine: RefineOutcome::Accepted,
+                    },
+                },
+                Err(reason) => Outcome {
+                    text: deterministic,
+                    report: Report {
+                        deterministic_changed,
+                        snippet_expanded,
+                        signals,
+                        refine: RefineOutcome::Rejected(reason),
+                    },
+                },
             },
+            Err(err) => {
+                let refine = match &err {
+                    RefineError::Network(msg)
+                        if msg.to_lowercase().contains("timed out")
+                            || msg.to_lowercase().contains("timeout") =>
+                    {
+                        RefineOutcome::TimedOut
+                    }
+                    _ => RefineOutcome::Failed,
+                };
+                Outcome {
+                    text: deterministic,
+                    report: Report {
+                        deterministic_changed,
+                        snippet_expanded,
+                        signals,
+                        refine,
+                    },
+                }
+            }
         }
     }
 }
@@ -287,10 +371,62 @@ mod tests {
     }
 
     #[test]
-    fn the_model_pass_is_disabled_in_4a() {
+    fn the_model_pass_is_disabled_without_a_refiner() {
         let outcome = pipeline("", "").run("anything at all");
 
         assert_eq!(outcome.report.refine, RefineOutcome::Disabled);
+        assert!(!outcome.report.signals.any());
+    }
+
+    #[test]
+    fn a_refiner_is_skipped_on_a_short_clean_sentence() {
+        let refiner = ScriptedRefiner::returns("SHOULD NOT LAND");
+        let outcome = pipeline("", "").run_with(
+            "The deploy finished at three.",
+            &SignalContext::default(),
+            Some(&refiner),
+        );
+        assert_eq!(outcome.text, "The deploy finished at three.");
+        assert_eq!(outcome.report.refine, RefineOutcome::Skipped);
+    }
+
+    #[test]
+    fn an_accepted_refinement_replaces_the_deterministic_text() {
+        let mid = (0..40).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" ");
+        let polished = format!("{mid} done");
+        let refiner = ScriptedRefiner::returns(polished.clone());
+        let outcome =
+            pipeline("", "").run_with(&mid, &SignalContext::default(), Some(&refiner));
+        assert_eq!(outcome.text, polished);
+        assert_eq!(outcome.report.refine, RefineOutcome::Accepted);
+        assert!(outcome.report.signals.length);
+    }
+
+    #[test]
+    fn a_rejected_refinement_returns_exactly_the_deterministic_string() {
+        let mid = (0..40).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" ");
+        let deterministic = pipeline("", "").run(&mid).text;
+        // Same length ballpark as the input, but a clear preamble.
+        let bad = format!("Here is the cleaned version of {mid}");
+        let refiner = ScriptedRefiner::returns(bad);
+        let outcome =
+            pipeline("", "").run_with(&mid, &SignalContext::default(), Some(&refiner));
+        assert_eq!(outcome.text, deterministic);
+        assert_eq!(
+            outcome.report.refine,
+            RefineOutcome::Rejected(Rejection::Preamble)
+        );
+    }
+
+    #[test]
+    fn a_failed_refiner_keeps_deterministic_text() {
+        let mid = (0..40).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" ");
+        let deterministic = pipeline("", "").run(&mid).text;
+        let refiner = ScriptedRefiner::fails(RefineError::Empty);
+        let outcome =
+            pipeline("", "").run_with(&mid, &SignalContext::default(), Some(&refiner));
+        assert_eq!(outcome.text, deterministic);
+        assert_eq!(outcome.report.refine, RefineOutcome::Failed);
     }
 
     // The policy reaches the stage that owns it.

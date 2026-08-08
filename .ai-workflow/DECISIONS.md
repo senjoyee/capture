@@ -2231,3 +2231,46 @@ Applies To:
 - `capture-core::transform::{refine,prompt,azure}`, example `refine_check`
 - Settles DeepSeek Foundry v1 auth + Classic params from the live 200
 - Does not wire refine into `Pipeline` or the harness yet (Steps 9+)
+
+### 2026-08-08 - Step 9: refine triggers; Length band 30..=90 from corpus quartiles
+
+Decision: land `detect` / `should_refine` in `transform/signals.rs`. Refine runs only when a
+signal fired, no snippet expanded, and word count is in **30..=90**. Length lower bound sits
+just above corpus p75 (29); upper bound covers p90 (54) with headroom and excludes the
+extreme tail that sets G1's p95.
+
+Filler / self-correction / enumeration predicates are implemented as specified even though
+they hit 0/52 on the stored prototype text — they exist for Capture's own future transcripts
+(`--record-transcripts` is still unbuilt). Unstructured uses the same 6-word floor as the
+mechanical trailing stop.
+
+Reason: the plan's skip rule and the latency argument both need an upper length bound, not
+only a lower one. Constants are named and pinned by tests so Step 12 moves them deliberately.
+
+Alternatives considered:
+- **Unstructured alone as the main trigger.** Rejected for the deterministic path — Step 4
+  already appends a full stop, so unstructured on polished text is mostly dark.
+- **No upper bound.** Rejected — length selects the p95 tail.
+
+Tradeoff: a 25-word messy dictation with filler will not refine (below LENGTH_LOWER). That is
+the cost of protecting G1; local cleanup still ran.
+
+Applies To:
+- `capture-core::transform::signals`
+- Does not yet call Azure from `Pipeline`
+
+### 2026-08-08 - Steps 9-10: triggers, validation gate, Pipeline::run_with
+
+Decision: ship signal detection (`30..=90` word gate, snippet veto), the §7.4.4 validation
+gate (`Rejection` + `validate`), and `Pipeline::run_with(raw, ctx, refiner)`. `run()` stays
+deterministic-only for the harness until it opts in. A rejected or failed refine returns
+**exactly** the deterministic string (invariant 8).
+
+Reason: Step 8 proved the wire; Steps 9-10 decide when to call and when to discard. Keeping
+`run()` unchanged avoids forcing the overlay harness onto Azure mid-slice.
+
+Tradeoff: dictate.rs still calls `run()` / `polish` without a refiner — live 4b in the app is
+a harness edit still ahead (with Step 11 counters / Step 13 pill).
+
+Applies To:
+- `transform::{signals,validate}`, `Pipeline::run_with`, `RefineOutcome::Rejected`

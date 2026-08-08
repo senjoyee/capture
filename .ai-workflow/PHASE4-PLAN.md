@@ -314,6 +314,9 @@ response body on failure. Settles `ParamStyle` and the DeepSeek route. Note its 
 use it to set `REFINE_DEADLINE` in Step 12.
 
 ## Step 9 — Trigger predicates (~22 tests)
+**AS BUILT 2026-08-08:** `transform/signals.rs` — `detect` / `should_refine`, Length band
+30..=90 from corpus p75/p90, snippet veto, synthetic 52-count rate in 15-40%. Tone dark until
+Phase 6. 13 tests (plan's ~22 was a ceiling).
 **File:** new `transform/signals.rs`. Pure functions → `Signal`; `signals(text, ctx) -> SignalSet`.
 Refine when the set is non-empty **AND** no snippet expanded **AND** length within the band.
 
@@ -330,6 +333,8 @@ Refine when the set is non-empty **AND** no snippet expanded **AND** length with
 constants with a test asserting the combined refine rate over the corpus falls in 15-40%.
 
 ## Step 10 — Validation gate (~28 tests, adversarial per §10.1)
+**AS BUILT 2026-08-08:** `validate.rs` + `RefineOutcome::Rejected` + `Pipeline::run_with`.
+Rejected refinements return exactly the deterministic string. Wired with Step 9 triggers.
 **File:** new `transform/validate.rs`.
 `validate(input, output) -> Result<(), Rejection>` with
 `Rejection { LengthRatio, Preamble, Wrapped, Refusal, EntityLost }` — returning **which** check

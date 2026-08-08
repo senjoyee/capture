@@ -33,11 +33,11 @@ pub enum Tone {
     Default,
 }
 
-/// Which cleanup signals fired. Step 9 owns the predicates; this is the bag they fill.
+/// Which cleanup signals fired. Filled by [`super::signals::detect`]; the skip rule is
+/// [`super::signals::should_refine`].
 ///
-/// An empty set still permits a refine call (used by `refine_check` and by a future
-/// "always refine" debug path). The pipeline's skip rule — refine only when non-empty —
-/// lands in Step 9, not here.
+/// An empty set still permits a direct refine call (used by `refine_check`). The pipeline
+/// skips when [`super::signals::should_refine`] is false.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RefineSignals {
     pub filler: bool,
