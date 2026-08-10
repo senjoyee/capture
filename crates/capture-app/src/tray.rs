@@ -503,6 +503,28 @@ mod tests {
         assert_eq!(buf[2], 0);
     }
 
+    /// The tray's whole lifecycle: create the window, add the icon, tear it down, join.
+    ///
+    /// This is the one test that executes any Win32 in this module, and it exists because
+    /// `main` treats `start()` failing as **fatal** — a broken tray does not degrade Capture,
+    /// it stops it launching. The three string tests above would all pass with the window
+    /// creation completely broken.
+    ///
+    /// It also pins the shutdown ordering. `Drop` posts `WM_TRAY_QUIT` and then *joins* the
+    /// tray thread; if the loop ever stopped answering that message, this test hangs rather
+    /// than the user's machine keeping a stray process and a ghost icon after Quit.
+    ///
+    /// Briefly adds and removes a real notification-area icon. That is the point.
+    #[cfg(windows)]
+    #[test]
+    fn the_tray_starts_and_shuts_down_cleanly() {
+        let (tray, _commands) = start().expect("the tray must start — main treats this as fatal");
+        // Exercise the tooltip-update message path too: it posts to the same loop.
+        tray.set_paused(true);
+        tray.set_paused(false);
+        drop(tray); // Must return. A hang here is the regression this test exists to catch.
+    }
+
     #[cfg(windows)]
     #[test]
     fn the_tooltip_says_whether_capture_is_paused() {
