@@ -1,17 +1,24 @@
 # Session checkpoint
-_Updated: 2026-08-10 (fourteenth session — the app shell) — main_
+_Updated: 2026-08-10 (fifteenth session — icons, README, first push) — main_
 
-_**Capture is now a real program.** `capture.exe` exists, stores its key in Windows Credential
-Manager, has a tray icon, and can start at login. **Working tree clean, two commits:** `c19bd3b`
-(the app shell) and `8800036` (the tray lifecycle test). **Tests 403, all green; clippy clean on
-all new code** (six pre-existing warnings remain in `validate.rs` and `signals.rs` — not mine, not
-touched)._
+_**Capture is now a real program, and the manual test passed.** `capture.exe` stores its key in
+Windows Credential Manager, has a **microphone** tray icon, and starts at login. **Working tree
+clean, four commits this run:** `c19bd3b` (app shell), `8800036` (tray lifecycle test), `8ffe21e`
+(checkpoint) and `5a27d53` (icons + README + test fix). **Tests 405, all green.**_
 
-_**The user is testing right now.** They were given a nine-step numbered checklist and asked to
-report back **once**, in one message. **Do not re-explain the build to them; do not send more test
-instructions until they reply.** What they cannot have tested before replying: the tray context
-menu (needs a real mouse click — `TrackPopupMenu` is the only new code path with no automated
-coverage), dictation into their real apps, and the reboot._
+_**The fourteenth session's checklist is fully discharged.** The user ran every step: key stored,
+dictation into Notepad, refine correctly rejected a bad rewrite (`EntityLost`), tray Pause/Resume
+closed and reopened the microphone, Quit exited cleanly, `--install-startup` registered and read
+back. **First dictation 3170 ms (cold + refine), second 897 ms with refine skipped** — invariant 10
+visibly working. Their only complaint was the stock icon, which this session replaced._
+
+_**TWO THINGS ARE OPEN AND BOTH ARE THE USER'S TO ANSWER — do not act ahead of either.**_
+1. _**The icon has not been seen yet.** They were asked to run `target\release\capture.exe`, look
+   for a blue microphone by the clock, and right-click → Pause to confirm it greys out. The
+   automated test proves the two icons are embedded and distinct; **it cannot prove the shell draws
+   them or that the user likes them.** Silence is not approval._
+2. _**A private GitHub repo was proposed and is awaiting an explicit yes.** Nothing has been
+   pushed. Commands are in "Next action". **Do not push without their word.**_
 
 _**Their standing goal has been "stop building, start using it" since 2026-08-05.** The app shell
 was built specifically to discharge it. Phase 5 is next but is not urgent ahead of their feedback._
@@ -47,6 +54,15 @@ measurement is still open — the offline corpus run gave skip 82.7% / attempt 1
 3. **`capture-app/src/tray.rs`** — notification-area icon, own thread, Pause/Resume/Quit.
 4. **`capture-app/src/startup.rs` + `cli.rs`** — launch at login and the one-time setup commands.
 
+**Phase 4.6 (unplanned, this session): icons and the setup guide. DONE, committed `5a27d53`.**
+1. **`crates/capture-app/assets/`** — `make-icons.ps1` draws a microphone with GDI+ and writes
+   `capture.ico` (blue, running) and `capture-paused.ico` (grey), eight sizes each. `capture.rc` +
+   a new `build.rs` compile them in via `embed-resource` 3.0.11.
+2. **`tray.rs`** loads them with `LoadImageW` at `SM_CXSMICON` and swaps on pause.
+3. **`README.md`** — set-up for a machine with no compiler on it. **This is the only file in the
+   repo written for a *user* rather than a builder; keep the audiences separate.**
+4. **One test fixed** that had been failing on any machine where the key was actually stored.
+
 **Two Phase 3 leftovers remain, neither buildable right now:**
 1. **Rolling partial transcripts** — blocked on the provider; no live-streaming deployment exists on
    the configured Azure resource. Needs a **formal written deferral**, not an attempt. Still owed.
@@ -54,7 +70,7 @@ measurement is still open — the offline corpus run gave skip 82.7% / attempt 1
 
 The eighth §8.1 state (`Refining`) was built in Step 13, so all eight now exist.
 
-**Tests: 403 workspace-wide** (12 + 307 + 19 + 4 + 3 + 17 + 42), 2 ignored by choice. **A test count
+**Tests: 405 workspace-wide** (13 + 307 + 19 + 4 + 3 + 17 + 42), 2 ignored by choice. **A test count
 that has not moved is the failure signal on this repo** — a new module is not compiled until its
 parent has a `mod` line, so `cargo test` returns the old count and looks like success. Write the
 `mod` line in the same edit that creates the file. **Keep this number current.**
@@ -96,6 +112,35 @@ Full record: `DECISIONS.md`, 2026-08-10, "Capture becomes an application". Short
 - **Invariant 12 is still unmet and was not softened.** No spool; a crash or restart loses the
   recording. Daily use raises the cost of that gap rather than lowering it.
 
+## Decisions — icons and the setup guide
+
+Full record: `DECISIONS.md`, 2026-08-10, "A microphone icon of its own". Short form:
+
+- **Icons are generated from a committed script, not hand-drawn.** A binary `.ico` is a diff nobody
+  can read, in a repo whose charter opens by warning about drift. "Make it rounder" is now editing
+  the `$Geometry` table at the top of `make-icons.ps1` and re-running.
+- **Compiled in as a resource, not drawn at runtime and not loaded from disk.** Runtime
+  `CreateIconIndirect` hands us an icon we must `DestroyIcon` (this repo keeps `tests/leaks.rs`
+  because the prototype leaked), and it cannot give `capture.exe` its Explorer icon. A `.ico` beside
+  the exe would mean the exe alone is not the program.
+- **`LoadImageW` at `SM_CXSMICON`, not `LoadIconW`.** The latter always returns the 32-pixel image
+  and lets the shell shrink it — the usual cause of a soft tray icon.
+- **`LR_SHARED` rejected**; it is documented as unsafe for non-default sizes. `Icons.owned` records
+  whether handles came from our resources or the stock fallback, so teardown cannot guess wrong.
+- **`build.rs` uses `manifest_required()`** — a missing resource compiler fails the build loudly
+  rather than shipping an iconless binary. Invariant 17's reasoning. **This is why the C++ build
+  tools are step 1a of the README, not a footnote.**
+- **The lowest resource id is the running icon**, because Explorer shows the lowest-numbered icon as
+  the file's own. **Not yet visually confirmed — Windows caches file icons hard.**
+- **No third "recording" icon.** It needs a new message from the main loop into the tray and the
+  overlay already signals recording. Deferred, not rejected.
+- **The README names no endpoint, deployment or price** (invariant 7). It points at `--help` and
+  `--status` as the truth and sends a different Azure account to `stt/models.rs`. **The hotkey is
+  the one thing it states outright, once** — the charter's own evidence for invariant 7 is the
+  prototype's README disagreeing with its code about exactly that.
+- **Written for "same person, second machine, same Azure account."** Anyone else needs `models.rs`
+  edited first, which the guide says in its last section.
+
 ---
 
 ## Files touched this session
@@ -114,10 +159,25 @@ Full record: `DECISIONS.md`, 2026-08-10, "Capture becomes an application". Short
   `capture-app`. **Historical references to `dictate.rs` were left alone on purpose.**
 - `C:\GenAI\capture\.env.example` — now says `--set-key` is the supported route.
 
+**Fifteenth session (commit `5a27d53`):**
+- `C:\GenAI\capture\README.md` — **new.** The user-facing setup guide.
+- `C:\GenAI\capture\crates\capture-app\assets\` — **new.** `make-icons.ps1`, `capture.rc`,
+  `capture.ico`, `capture-paused.ico`. `preview.png` is generated and **gitignored**.
+- `C:\GenAI\capture\crates\capture-app\build.rs` — **new.** Compiles the `.rc`.
+- `C:\GenAI\capture\crates\capture-app\Cargo.toml` — `embed-resource` build dependency.
+- `C:\GenAI\capture\crates\capture-app\src\tray.rs` — `Icons`, `load_icons`, `load_small_icon`,
+  `destroy_icons`; `run_message_loop` takes `Icons`; one new test.
+- `C:\GenAI\capture\crates\capture-core\src\stt\azure.rs` — the missing-key test rewritten.
+- `C:\GenAI\capture\.gitignore` — ignores `crates/capture-app/assets/preview.png`.
+- `C:\GenAI\capture\.ai-workflow\DECISIONS.md` — second 2026-08-10 entry.
+
 ---
 
 ## Working commands
-- `cargo test --workspace` — **403 tests** is the baseline to protect.
+- `cargo test --workspace` — **405 tests** is the baseline to protect.
+- `powershell -ExecutionPolicy Bypass -File crates\capture-app\assets\make-icons.ps1` — redraws both
+  icons plus `preview.png` (a contact sheet: both icons, both taskbar colours, true 16-pixel size
+  and magnified). **Rebuild afterwards or the change does not reach the binary.**
 - `cargo clippy --workspace --all-targets` — six pre-existing warnings (`validate.rs` x3,
   `signals.rs` x3). **Anything beyond those six is new and is yours.**
 - `cargo build --release -p capture-app` → `target\release\capture.exe`.
@@ -161,6 +221,18 @@ Full record: `DECISIONS.md`, 2026-08-10, "Capture becomes an application". Short
   blind.
 - `Agent terminated early due to an API error: You've hit your session limit` → a rate limit, not a
   code fault. **Check `git status` before assuming a delegated step ran or did not run.**
+- `Unexpected token 'for' in expression or statement` from a `.ps1` this repo wrote → **an encoding
+  fault, not a syntax fault.** Windows PowerShell 5.1 reads a BOM-less UTF-8 script as ANSI, so an
+  em dash in a comment becomes three bytes that break the parser. **Keep `.ps1` files pure ASCII**;
+  `sed -i 's/\xe2\x80\x94/-/g' <file>` fixes an existing one.
+- `assertion failed: matches!(AzureTranscriber::from_env(), Err(SttError::MissingKey))` in
+  `stt::azure::tests::a_missing_key_is_reported_rather_than_sent_as_empty` → **not a regression; the
+  test was wrong.** It cleared `AZURE_KEY_ENV` and expected a missing key, which stopped being true
+  when the key moved to Credential Manager — so it failed on exactly the machines where Capture was
+  set up properly. Fixed to resolve a provider with no stored credential instead.
+- `target\release\capture.exe --install startup` → `unknown deployment 'startup'`. **A typo, not a
+  bug**: the flag is `--install-startup`, and a bare word falls through to the deployment-name slot
+  in `cli.rs`. Worth knowing because a mistyped flag reports as a model-name error.
 
 ---
 
@@ -192,6 +264,16 @@ Full record: `DECISIONS.md`, 2026-08-10, "Capture becomes an application". Short
 - **User preference (in memory): one test instruction per message, not batched.** Reconciled with
   "no back-and-forths" this session as **one message containing a numbered list they work through
   and report on once** — not ten messages, and not five commands mashed into a paragraph.
+- **`gh` 2.93.0 is installed and logged in as `senjoyee`** (scopes `gist, read:org, repo,
+  workflow`). **There is still no git remote.** A local commit does not make the code portable —
+  that was surfaced to the user and they chose a GitHub repo.
+- **Publish audit, run 2026-08-10 and clean:** `git ls-files crates/capture-core/tests/corpus/`
+  returned **nothing** (no dictation transcripts are tracked), and no key-shaped string appears in
+  any commit of `.env` / `.env.example` / `load-env.cmd`. **Re-run both before any first push** —
+  they are cheap and unfixable after the fact.
+- **What a push would still expose:** `AZURE_ENDPOINT` and `AZURE_FOUNDRY_ENDPOINT` in
+  `stt/models.rs`, repeated throughout `DECISIONS.md`, name the user's live Azure resource. Not
+  credentials; useless without the key. **This is why the repo must be private.**
 - **Work-laptop privacy, flagged to the user and unresolved.** Their git identity here is a
   `softwareone.com` address, every dictated word goes to an Azure endpoint, there is no local STT
   path (§5.6, unbuilt) and no per-app exclusion list (Phase 6). Raised as a policy question,
@@ -201,7 +283,13 @@ Full record: `DECISIONS.md`, 2026-08-10, "Capture becomes an application". Short
   `corpus_review.jsonl` (gitignored). Only the reviewed subset moves to
   `crates/capture-core/tests/corpus/prototype.jsonl`, which is **not** gitignored; putting it there
   must be an explicit act.
-- **The advisor tool works and has now earned its keep thirteen times.** This session it identified
+- **A passing unit test is not an accepted feature when the acceptance criterion is visual.** The
+  icon test proves two distinct handles load from the binary; it says nothing about what the shell
+  draws or what the user thinks of it. Same shape as the `TrackPopupMenu` gap above.
+- **The advisor tool works and has now earned its keep fourteen times.** This session it caught the
+  push audit that had not been run, insisted the repo be private rather than offered as a choice,
+  and spotted that the README told people to clone without ever installing git.
+- **Earlier advisor catches, fourteenth session:** it identified
   the correct build order before any code was written (binary → key → tray → autostart), and then
   caught the one real gap in verification: **the tray was a fatal-on-failure path with zero executed
   lines**, tested only through two pure string helpers. That produced
@@ -214,16 +302,21 @@ Full record: `DECISIONS.md`, 2026-08-10, "Capture becomes an application". Short
 
 ## Next action
 
-**FIRST: wait for the user's test report.** It is a single message covering nine steps. Read it
-whole before acting; several items may share one root cause.
+**Two open items, both waiting on the user. Neither is code. Do not start anything else first.**
 
-Known-likely follow-ups from that report, in the order they would matter:
-1. **Tray context menu defects** — the untested path. `show_menu` in `tray.rs`. The
-   `SetForegroundWindow`-before / `PostMessageW`-after pair around `TrackPopupMenu` is the
-   documented fix for a menu that will not dismiss; if the menu misbehaves, look there first.
-2. **Quit not exiting cleanly** — `Drop` posts `WM_TRAY_QUIT` then joins. The automated test covers
-   this, but not while a menu is open.
-3. **Hotkey feel / injection into their real apps** — behaviour that predates this session.
+1. **The icon verdict.** They were asked to run `target\release\capture.exe` and confirm a blue
+   microphone appears by the clock, then right-click → Pause and confirm it greys out. **If they
+   want it changed, that is the `$Geometry` table or the two `Color` lines at the top of
+   `make-icons.ps1`, then re-run the script and `cargo build --release`.** Do not redraw it in code.
+2. **The GitHub repo, awaiting an explicit yes.** Proposed verbatim, nothing else:
+   - `gh repo create capture --private --source=. --remote=origin`
+   - `git push -u origin main`
+   **Private is not negotiable while `models.rs` names their Azure resource.** If they decline,
+   remove the "or by cloning it" hedge from README step 2 instead.
+3. **Immediately after a successful push:** the README is out of step with the transport. Step 2
+   currently says copy the folder and hedges about cloning, and **git is not in step 1**. Add git to
+   the install step and replace step 2 with the real `git clone <url>` line. Someone following the
+   guide on a clean machine otherwise hits `git: command not found`.
 
 **THEN, in priority order:**
 
@@ -239,10 +332,11 @@ Known-likely follow-ups from that report, in the order they would matter:
 4. **Plan Step 14 (pre-transcription biasing)** — deliberately last, and the strongest candidate to
    split out of Phase 4 entirely. A `prompt` hint can leak into the transcript and nothing validates
    transcription output the way the gate validates refiner output.
-5. **Phase 6 polish that the app shell made obvious:** a real icon (it uses the stock application
-   icon), and vocabulary/snippets still come from `CAPTURE_VOCAB` / `CAPTURE_SNIPPETS` env vars —
-   which have exactly the same "invisible to a double-clicked exe" problem the API key just had.
-   **Nobody has raised this yet; it is a genuine hole.**
+5. **Phase 6 polish that the app shell made obvious:** vocabulary and snippets still come from
+   `CAPTURE_VOCAB` / `CAPTURE_SNIPPETS` environment variables — which have **exactly the same
+   "invisible to a double-clicked exe" problem the API key just had**, and the same fix shape.
+   **Nobody has raised this yet; it is a genuine hole.** (The stock-icon half of this item was
+   closed in `5a27d53`.)
 
 ---
 
