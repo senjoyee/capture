@@ -54,6 +54,14 @@ measurement is still open — the offline corpus run gave skip 82.7% / attempt 1
 3. **`capture-app/src/tray.rs`** — notification-area icon, own thread, Pause/Resume/Quit.
 4. **`capture-app/src/startup.rs` + `cli.rs`** — launch at login and the one-time setup commands.
 
+**Phase 4.7 (this session): `setup.ps1`. DONE, committed `8afd7c8`, pushed.** A guided installer:
+`winget` for the C++ build tools / Rust / Git, then build, `--set-key`, the microphone privacy
+page, `--install-startup`, `--status`. **`-CheckOnly` reports and changes nothing, needs no
+elevation, and was run green on this machine.** Full rationale in `DECISIONS.md` (2026-08-10,
+"`setup.ps1`: a guided installer, and what it refuses to do"). **`README.md` now leads with the
+script; the seven manual steps survive below as a fallback, deliberately demoted rather than
+duplicated.**
+
 **Phase 4.6 (unplanned, this session): icons and the setup guide. DONE, committed `5a27d53`.**
 1. **`crates/capture-app/assets/`** — `make-icons.ps1` draws a microphone with GDI+ and writes
    `capture.ico` (blue, running) and `capture-paused.ico` (grey), eight sizes each. `capture.rc` +
@@ -264,9 +272,19 @@ Full record: `DECISIONS.md`, 2026-08-10, "A microphone icon of its own". Short f
 - **User preference (in memory): one test instruction per message, not batched.** Reconciled with
   "no back-and-forths" this session as **one message containing a numbered list they work through
   and report on once** — not ten messages, and not five commands mashed into a paragraph.
-- **`gh` 2.93.0 is installed and logged in as `senjoyee`** (scopes `gist, read:org, repo,
-  workflow`). **There is still no git remote.** A local commit does not make the code portable —
-  that was surfaced to the user and they chose a GitHub repo.
+- **The repo is on GitHub, PRIVATE, at `https://github.com/senjoyee/capture`, remote `origin`,
+  `main` tracking.** Pushed 2026-08-10 after the audit below. **Visibility was confirmed by asking
+  the server (`gh repo view --json visibility`), not by trusting the `--private` flag** — a public
+  repo is indexed within minutes and cannot be un-indexed.
+- **The history is 94+ commits, not the "six" a `git log -3` suggests.** Check `git rev-list
+  --count HEAD` before telling the user what a push publishes.
+- **`gh` 2.93.0, logged in as `senjoyee`** (scopes `gist, read:org, repo, workflow`).
+- **`winget` ids verified 2026-08-10 and used in `setup.ps1`:**
+  `Microsoft.VisualStudio.2022.BuildTools` (needs `--override` with
+  `--add Microsoft.VisualStudio.Workload.VCTools`), `Rustlang.Rustup`, `Git.Git`.
+  **The C++ compiler check is `vswhere -requires
+  Microsoft.VisualStudio.Component.VC.Tools.x86.x64`** — checking for the *product* in Add/Remove
+  Programs is the check that passes while the workload is missing.
 - **Publish audit, run 2026-08-10 and clean:** `git ls-files crates/capture-core/tests/corpus/`
   returned **nothing** (no dictation transcripts are tracked), and no key-shaped string appears in
   any commit of `.env` / `.env.example` / `load-env.cmd`. **Re-run both before any first push** —
@@ -302,41 +320,25 @@ Full record: `DECISIONS.md`, 2026-08-10, "A microphone icon of its own". Short f
 
 ## Next action
 
-**THE LIVE PIECE OF WORK: `setup.ps1`, a guided installer. Decided, not yet started.**
+**THE LIVE FINDING: `--install-startup` does not stick on this machine.**
 
-The user asked whether a guided script could replace the README's manual steps, was shown three
-scopes, and **chose the fullest: it installs the prerequisites via `winget` as well as driving the
-rest.** Build it as a **checker that drives**, not an installer that assumes — test after every
-step and stop at the first thing that is wrong, with a plain-English message. Most fresh-machine
-pain is a step half-failing and surfacing three steps later.
+The user ran `--install-startup` on 08-10 and **both they and `--status` confirmed it on**. Roughly
+an hour later `HKCU\...\Run` had **no Capture value at all**. Nothing in this session removes it:
+`startup::tests::startup_round_trip` is `#[ignore]` and reported ignored in every run.
 
-What it must do, in order: install/verify the **C++ build tools** (the workload, not just the
-installer), **Rust**, **Git**; `cargo build --release`; call `capture.exe --set-key`; open the
-microphone privacy page; `--install-startup`; finish with `--status`.
+**Evidence, not conclusion.** The prototype's `Whispr` value **survived** in the same key, so this
+was not a blanket clear-out. The machine runs **Admin By Request** (`ABR Switchback` in the same
+Run key) and is corporate-managed. A freshly built unsigned exe under `C:\GenAI\` registering for
+login is a plausible target for endpoint security, and `CLAUDE.md`'s "Sensitivities" section
+predicted exactly this class of friction.
 
-**Constraints that are not negotiable:**
-- **`winget` package ids must be verified against `winget search`, not written from memory.** The
-  Visual Studio Build Tools id needs an `--override` argument to select the C++ workload, and
-  getting that wrong yields an install that looks fine and fails at link time. Charter rule:
-  verify before you write.
-- **Needs administrator.** Detect it and say so up front rather than failing midway.
-- **Rust's installer changes `PATH` for *new* shells only.** The script must refresh `PATH`
-  in-process or every later step fails on a machine where everything installed correctly.
-- **After installing the build tools, run one tiny test compile.** That is the whole point: the
-  C++ workload can be absent while the install reports success.
-- **The key stays a manual paste.** Never accept it as a parameter or environment variable — that
-  puts it in command history, which is exactly what the hidden prompt exists to prevent.
-- **Do not write the microphone privacy setting.** Open `ms-settings:privacy-microphone` and have
-  the user flip it.
-- **Pure ASCII in the `.ps1`.** See the em-dash encoding error above; it cost a cycle already.
-- **Chicken and egg, unsolved and to be stated honestly in the README:** the script lives in the
-  repo, the repo needs Git, and the repo is private so there is no simple raw-URL download. Git
-  and the clone stay manual.
-- **Drift is the real cost.** A script plus a README is two descriptions of one install. **The
-  README's steps 1-7 should become "run this script", with the manual steps kept below as a
-  fallback** — not left as an equal second copy. Charter opens by warning about exactly this.
-
-Then: a `DECISIONS.md` entry, and push.
+**The user was asked to re-run `--install-startup` and watch whether it survives a day or two.**
+Get that answer before doing anything else here. If it vanishes again:
+- **Do not work around it.** Signing the binary is the real fix and is a Phase 7 item.
+- **It becomes a product fact worth writing down** — launch-at-login is unreliable on managed
+  machines — and belongs in `README.md`'s troubleshooting table and in `DECISIONS.md`.
+- Consider whether `--status` should say "registered, but the entry is gone" rather than a bare
+  "off", since silent disappearance is the whole problem.
 
 ---
 
