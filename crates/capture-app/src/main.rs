@@ -1,16 +1,22 @@
-//! The end-to-end harness: hold a key, speak, and text appears in the window you were in.
+//! Capture: hold a key, speak, and text appears in the window you were already in.
 //!
-//! Phase 1's deliverable, which each phase since has extended. It demonstrated G2 (speech
-//! reaches the right window or does not land at all), then produced the measurement behind
-//! §2's latency revision of 2026-07-29, and now drives the Phase 3 overlay.
+//! This is the shipped binary. It began as `dictate.rs`, Phase 1's end-to-end harness, and
+//! each phase since has extended it: it demonstrated G2 (speech reaches the right window or
+//! does not land at all), produced the measurement behind §2's latency revision of
+//! 2026-07-29, drives the Phase 3 overlay, and runs the Phase 4 transform.
 //!
-//! ## Why this lives in `capture-overlay` and not in `capture-core`
+//! ## Why it moved here
 //!
-//! It was in `capture-core/examples` until Phase 3. Showing the overlay means depending on
-//! this crate, and `capture-core` depending on a UI crate is exactly what invariant 15
-//! forbids — so the harness moved to the consumer rather than the dependency being
-//! inverted. It was moved rather than copied: two harnesses would drift, and drift is the
-//! failure mode `CLAUDE.md` opens by warning about.
+//! It lived in `capture-core/examples` until Phase 3, then in `capture-overlay/examples`
+//! until the app shell landed. Both moves were moves, not copies — two harnesses drift, and
+//! drift is the failure mode `CLAUDE.md` opens by warning about.
+//!
+//! It became a binary rather than staying an example for one concrete reason: an example
+//! only runs under `cargo`, in a terminal, in a checkout. A tray utility has to survive a
+//! double-click and a login. The immediate casualty of that was the API key, which used to
+//! come from `AZURE_API_KEY` set by `load-env.cmd` — a script that sets a variable inside
+//! *one* command window and reaches nothing started from Explorer. See
+//! `capture_core::secret` for what replaced it.
 //!
 //! `capture-core` keeps its own smaller examples (`mic_check`, `stt_check`, `keyprobe`),
 //! which is what still demonstrates that the core is usable with no UI present.
@@ -22,15 +28,36 @@
 //! experience:
 //!
 //! ```text
-//! cargo run --release -p capture-overlay --example dictate
+//! cargo run --release -p capture-app
 //! ```
 //!
-//! An optional argument names an audio deployment from `capture_core::stt::models`, so the
-//! ones on the resource can be compared without a rebuild:
+//! Once built, `target\release\capture.exe` runs on its own with no terminal and no
+//! checkout. First run needs the key stored once:
 //!
 //! ```text
-//! cargo run --release -p capture-overlay --example dictate -- whisper
+//! capture.exe --set-key
+//! capture.exe --install-startup
 //! ```
+//!
+//! An optional bare argument names an audio deployment from `capture_core::stt::models`, so
+//! the ones on the resource can be compared without a rebuild:
+//!
+//! ```text
+//! cargo run --release -p capture-app -- whisper
+//! ```
+//!
+//! ## The console is deliberately kept
+//!
+//! There is no `#![windows_subsystem = "windows"]`. A tray utility normally suppresses its
+//! console, and this one will — but not before the per-stage latency summary and the
+//! transform diagnostics have somewhere to go. `PRODUCT.md` §2 sets p50 and p95 targets and
+//! `CLAUDE.md` requires them instrumented and visible from Phase 0; silently dropping that
+//! output to look tidier is the worse trade while Capture is still being measured. Phase 7's
+//! diagnostics pane is what earns the right to hide the window.
+
+mod cli;
+mod startup;
+mod tray;
 
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
@@ -39,7 +66,7 @@ use capture_core::audio::{AudioEngine, DEFAULT_PREROLL, DefaultInputDevice, Mono
 use capture_core::hotkey::{Binding, HotkeyHook};
 use capture_core::inject::{Injection, Method, inject};
 use capture_core::metrics::{Counters, Latencies, Stage, Timeline};
-use capture_core::ptt::Action;
+use capture_core::ptt::{Action, Event};
 use capture_core::stt::{AzureTranscriber, Transcriber};
 use capture_core::target::TargetIdentity;
 use capture_core::transform::{
@@ -55,18 +82,33 @@ use capture_overlay::{Overlay, OverlayEvent, OverlayState};
 /// ~33 Hz and wants fresh numbers at about that rate.
 const POLL: Duration = Duration::from_millis(25);
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("\nCapture could not start: {e}");
+        // A double-clicked exe gets its own console window, and that window closes the
+        // instant this process exits — taking the reason with it. The most likely first-run
+        // failure is exactly this path (no key stored yet), so the message has to survive
+        // long enough to be read. Waiting for Enter is crude and works everywhere.
+        eprintln!("\nPress Enter to close.");
+        let _ = std::io::stdin().read_line(&mut String::new());
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Before any window exists, including the hotkey hook's. DPI awareness is a
     // process-wide property fixed by the first thing that depends on it, so doing this
     // later would leave the overlay correctly scaled and everything else silently wrong.
     capture_overlay::set_process_dpi_aware();
 
-    // Flags first, deployment name second. Splitting them matters: the deployment lookup
-    // below exits the process on an unrecognised name, so parsing `--preview` as one would
-    // kill the harness at startup and look exactly like the flag being broken.
+    // Setup commands (`--set-key`, `--install-startup`, `--status`) run and exit here,
+    // before anything opens a microphone or hooks the keyboard. Parsing lives in `cli` so
+    // that flags and deployment names cannot be confused for one another — see its tests.
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let force_preview = args.iter().any(|a| a == "--preview");
-    let deployment = args.iter().find(|a| !a.starts_with("--")).cloned();
+    let (force_preview, deployment) = match cli::dispatch(&args) {
+        cli::Command::Exit(code) => std::process::exit(code),
+        cli::Command::Run { force_preview, deployment } => (force_preview, deployment),
+    };
 
     // An optional deployment name, so the two audio deployments on the resource can be
     // compared without a rebuild. The name is resolved against the config table rather
@@ -101,8 +143,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut engine = AudioEngine::start(Box::new(DefaultInputDevice::new()), DEFAULT_PREROLL)?;
     let format = engine.format();
-    let (_hook, actions) = HotkeyHook::install(binding)?;
+    let (hook, actions) = HotkeyHook::install(binding)?;
     let (overlay, overlay_events) = Overlay::spawn()?;
+
+    // The tray is the only always-visible part of Capture and the only way to quit it, so a
+    // failure to create it is fatal rather than degraded. Running on with a keyboard hook
+    // installed, no window, and no menu would leave Task Manager as the exit path.
+    let (tray, tray_commands) = tray::start().map_err(|e| format!("tray icon: {e}"))?;
 
     println!("Capture — Phase 4b harness");
     println!("  device      {} Hz, {} channels", format.sample_rate, format.channels);
@@ -119,7 +166,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         println!("  preview     terminals only ({}); --preview forces it", PREVIEW_BY_DEFAULT[0]);
     }
-    println!("  quit        Ctrl+C\n");
+    println!("  startup     {}", if startup::current().is_some() { "on" } else { "off — run --install-startup" });
+    println!("  tray        right-click the Capture icon to pause or quit");
+    println!("  quit        tray menu, or Ctrl+C here\n");
     println!("Click into the window you want text to land in, then hold the key and speak.");
 
     // Bound at hotkey-down and re-verified before injection. Holding it here, rather than
@@ -170,6 +219,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         &mut counters,
                         force_preview,
                     );
+                }
+
+                // The tray menu shares this tick for the same reason the overlay does:
+                // `std::sync::mpsc` has no select, and 25 ms is faster than anyone can
+                // notice between releasing a menu item and seeing it take effect.
+                let mut quitting = false;
+                while let Ok(command) = tray_commands.try_recv() {
+                    match command {
+                        tray::TrayCommand::Pause | tray::TrayCommand::Resume => {
+                            // The tray owns the paused state — it is what draws the menu
+                            // item and the tooltip — so this reads the command rather than
+                            // keeping a second copy here that could disagree with it.
+                            let paused = command == tray::TrayCommand::Pause;
+                            // Pause goes through the hook rather than through a flag checked
+                            // here. The state machine has to know: a pause while the key is
+                            // physically held must not leave it believing a recording is
+                            // still in progress, and `Resume` re-syncs to the physical key
+                            // so an auto-repeat is not read as a fresh press.
+                            if let Err(e) =
+                                hook.post(if paused { Event::Pause } else { Event::Resume })
+                            {
+                                eprintln!("could not {} the hook: {e}",
+                                    if paused { "pause" } else { "resume" });
+                            }
+                            tray.set_paused(paused);
+                            println!("{}", if paused {
+                                "⏸ paused — the hotkey is ignored until you resume"
+                            } else {
+                                "▶ resumed"
+                            });
+                        }
+                        tray::TrayCommand::Quit => {
+                            println!("quitting from the tray menu");
+                            quitting = true;
+                        }
+                    }
+                }
+                if quitting {
+                    break;
                 }
                 continue;
             }
@@ -623,6 +711,11 @@ const FOCUS_POLL: Duration = Duration::from_millis(10);
 /// Windows declines to move focus, `verify` finds a mismatch and refuses again, so the
 /// worst case is the feature not working rather than text landing in the wrong window
 /// (charter invariant 4).
+// Eight arguments, and they are all the loop's state rather than a struct waiting to be
+// extracted. Bundling them would mean a type whose only purpose is to be destructured here,
+// and whose fields would then need the same lifetime annotations they already have. Phase 6
+// replaces this caller wholesale when settings arrive; grouping them now would be churn.
+#[allow(clippy::too_many_arguments)]
 fn on_overlay_event(
     event: OverlayEvent,
     overlay: &Overlay,
@@ -822,13 +915,13 @@ fn polish(
 
     // Peek deterministically first so we can show `Refining` only when an attempt will run.
     // A second `run_with` repeats that work — cheap relative to the network call it gates.
-    if refiner.is_some() {
-        if let Some((overlay, since)) = refining_pill {
-            let peek = pipeline.run(raw);
-            let signals = detect(&peek.text, &ctx);
-            if should_refine(&signals, peek.report.snippet_expanded, &peek.text) {
-                overlay.show(OverlayState::Refining { since });
-            }
+    if refiner.is_some()
+        && let Some((overlay, since)) = refining_pill
+    {
+        let peek = pipeline.run(raw);
+        let signals = detect(&peek.text, &ctx);
+        if should_refine(&signals, peek.report.snippet_expanded, &peek.text) {
+            overlay.show(OverlayState::Refining { since });
         }
     }
 

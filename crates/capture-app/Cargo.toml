@@ -1,0 +1,38 @@
+[package]
+name = "capture-app"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+# The shipped binary. Named `capture` rather than `capture-app` because this is what the
+# user double-clicks and what appears in Task Manager; the crate name only matters to cargo.
+[[bin]]
+name = "capture"
+path = "src/main.rs"
+
+[dependencies]
+capture-core = { path = "../capture-core" }
+capture-overlay = { path = "../capture-overlay" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    # The tray icon, its hidden owner window, and its context menu.
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    # --set-key turns off console echo so the key does not land in scrollback.
+    "Win32_System_Console",
+    # Launch at login is a value under the registry's Run key.
+    "Win32_System_Registry",
+] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"

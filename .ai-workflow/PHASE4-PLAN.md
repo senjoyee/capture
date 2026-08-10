@@ -213,7 +213,8 @@ Two cheap-now cleanups taken here: the three per-stage functions are no longer r
 (`Pipeline::run` is the entry point), and a leading UTF-8 BOM is stripped in both parsers.
 
 ## Step 6 — Wire 4a into the harness at BOTH call sites
-**File:** `crates/capture-overlay/examples/dictate.rs`.
+**File:** `crates/capture-app/src/main.rs` (was `capture-overlay/examples/dictate.rs`
+until the app shell landed 2026-08-10).
 One `polish()` helper, called from **line 289 (first attempt) and line 639 (retry)**. Two copies of
 "where text becomes final" is where drift starts, and the retry path has been caught once already.
 
@@ -457,7 +458,7 @@ validation 28, metrics 14); overlay +7; biasing +8.
 harness or state walker is still running (CHECKPOINT.md:265). Not a code failure — close the
 example or use `--lib`.
 
-**End-to-end 4a:** `cargo run --release -p capture-overlay --example dictate`, say a sentence
+**End-to-end 4a:** `cargo run --release -p capture-app`, say a sentence
 containing "new line" → real line break in the target window, `transform` stage in the summary at
 0 ms. If `transform` is missing from the summary, the mark is in the wrong place.
 

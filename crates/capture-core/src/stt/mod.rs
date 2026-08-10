@@ -43,36 +43,45 @@ pub use models::{
 
 use crate::audio::DeviceFormat;
 
-/// Read an API key from the environment, tolerating how keys are usually stored.
+/// The Credential Manager target holding the key for `var`.
 ///
-/// Values copied out of a `.env` file are often still wrapped in quotes, because some
-/// shells strip them on load and others do not — the same file works under bash and sends
-/// `"sk-..."` under PowerShell. The provider then returns 401, which reads as a wrong key
-/// rather than a quoting problem and sends you looking in the wrong place.
-///
-/// Trailing whitespace is stripped for the same reason: it survives a copy-paste and is
-/// invisible.
-pub(crate) fn key_from_env(var: &str) -> Result<String, SttError> {
-    let raw = std::env::var(var).map_err(|_| SttError::MissingKey)?;
-    let trimmed = raw.trim();
-    let unquoted = trimmed
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .or_else(|| trimmed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
-        .unwrap_or(trimmed);
-
-    if unquoted.is_empty() {
-        return Err(SttError::MissingKey);
+/// One function rather than a constant per provider, because the caller already has the
+/// environment variable name in hand and threading a second identifier through every
+/// constructor buys nothing. Anything unrecognised gets a namespaced target rather than a
+/// panic: a new provider that forgets to register here still stores its key somewhere
+/// sensible instead of failing at runtime.
+pub(crate) fn key_target(var: &str) -> String {
+    match var {
+        models::AZURE_KEY_ENV => crate::secret::AZURE_KEY_TARGET.to_owned(),
+        models::OPENAI_KEY_ENV => "Capture/OpenAiApiKey".to_owned(),
+        other => format!("Capture/{other}"),
     }
-    Ok(unquoted.to_owned())
+}
+
+/// Resolve an API key: environment variable first, then the Windows Credential Manager.
+///
+/// The name is historical — it read only the environment until Capture became a
+/// double-clickable binary, at which point the environment stopped being a workable source
+/// (see [`crate::secret`] for why `load-env.cmd` cannot reach a process started from
+/// Explorer or at login). Both sources are cleaned the same way: values copied out of a
+/// `.env` file are often still wrapped in quotes, because some shells strip them on load
+/// and others do not, and the provider's resulting 401 reads as a wrong key rather than a
+/// quoting problem.
+pub(crate) fn key_from_env(var: &str) -> Result<String, SttError> {
+    crate::secret::resolve(var, &key_target(var)).ok_or(SttError::MissingKey)
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum SttError {
+    // The message names the *fix*, not the mechanism. This is the error a first run
+    // produces, and "run capture.exe --set-key" is something the user can act on, whereas
+    // the name of an environment variable sends them editing files. The credential store is
+    // the supported home for the key (charter invariant 11); the environment variable stays
+    // as a per-session override and is mentioned second.
     #[error(
-        "no API key. Set the {} environment variable; Capture never stores it \
-         (charter invariant 11)",
-        models::OPENAI_KEY_ENV
+        "no API key stored. Run `capture.exe --set-key` once to save it in Windows \
+         Credential Manager, or set {} for this session only",
+        models::AZURE_KEY_ENV
     )]
     MissingKey,
     #[error("audio is {bytes} bytes, over the provider's {limit}-byte limit")]
@@ -118,10 +127,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_missing_key_error_names_the_variable_without_revealing_anything() {
+    fn the_missing_key_error_names_the_fix_without_revealing_anything() {
         let msg = SttError::MissingKey.to_string();
-        assert!(msg.contains(models::OPENAI_KEY_ENV));
-        assert!(msg.contains("never stores it"));
+        // It must tell the user what to *do*. This is the first-run error, and the previous
+        // wording named an environment variable, which is no longer how a key is stored.
+        assert!(msg.contains("--set-key"));
+        assert!(msg.contains(models::AZURE_KEY_ENV));
+        // A key must never reach an error string; there is no field that could hold one.
+        assert!(!msg.contains("sk-"));
+    }
+
+    #[test]
+    fn each_provider_gets_its_own_credential_target() {
+        // A shared target would mean setting the Azure key silently overwrote the OpenAI
+        // one, and the symptom would be a 401 from a provider nobody had touched.
+        let azure = key_target(models::AZURE_KEY_ENV);
+        let openai = key_target(models::OPENAI_KEY_ENV);
+        assert_ne!(azure, openai);
+        // Namespaced, so the entries are identifiable in Credential Manager's UI.
+        assert!(azure.starts_with("Capture/"));
+        assert!(openai.starts_with("Capture/"));
+        assert!(key_target("SOMETHING_NEW").starts_with("Capture/"));
     }
 
     #[test]

@@ -2381,3 +2381,87 @@ Applies To:
 
 
 
+
+---
+
+### 2026-08-10 - Capture becomes an application: `capture-app`, Credential Manager, tray, autostart
+
+Decision:
+Ship the app shell before Phase 5. Four changes:
+
+1. **`crates/capture-app`**, producing `capture.exe`. `dictate.rs` was **moved** into it as
+   `main.rs` — moved, not copied, the same as when it left `capture-core` in Phase 3.
+2. **The API key moves to Windows Credential Manager** (`capture-core/src/secret.rs`, target
+   `Capture/AzureApiKey`, `CRED_TYPE_GENERIC`, `CRED_PERSIST_LOCAL_MACHINE`). `key_from_env`
+   now resolves environment-first, credential-store-second, so both Azure clients and every
+   existing test are unchanged. Invariant 11 is satisfied for the first time.
+3. **A notification-area icon** (`capture-app/src/tray.rs`) on its own thread, with
+   Pause/Resume/Quit. Pause is routed through `HotkeyHook::post`, not a flag in the main loop.
+4. **Launch at login** via `HKCU\...\Run` (`capture-app/src/startup.rs`), plus the one-time
+   setup commands `--set-key`, `--forget-key`, `--install-startup`, `--uninstall-startup`,
+   `--status` (`capture-app/src/cli.rs`).
+
+Reason:
+Phase 4b closed with the pipeline complete and the product unusable. Everything ran as
+`cargo run --release -p capture-overlay --example dictate`, from a terminal, in a checkout,
+with `load-env.cmd` first. That script sets `AZURE_API_KEY` **in the command window that runs
+it**; a process started from Explorer, the Start menu, or at login inherits nothing from it. So
+the environment was not merely the insecure option — it was structurally incapable of feeding a
+background tray utility. Fixing the packaging and fixing invariant 11 turned out to be the same
+change, which is why they land together.
+
+The stated goal (CHECKPOINT.md) has been "stop building and start using Capture" since
+2026-08-05. Nothing in Phase 5 moves that; the app shell is the whole of what stood in the way.
+
+Alternatives Considered:
+- **Phase 5 (durability) first**, as CHECKPOINT.md:170 recommends. Rejected on sequencing, not
+  on merit: the spool protects dictations from a crash, and there are no daily dictations to
+  protect until Capture can be launched like a program. Phase 5 becomes the next thing, and it
+  now has real usage to be measured against rather than synthetic failures.
+- **Keep the environment variable and ship a `.cmd` launcher** that loads `.env` and starts the
+  exe. Rejected. It leaves the key in plaintext (invariant 11), makes launch-at-login launch a
+  batch file, and puts a console window in the user's face at every login.
+- **DPAPI-encrypted file** instead of Credential Manager. Rejected: Credential Manager *is* the
+  Windows answer, and it gives the user a control-panel entry they can inspect and delete —
+  worth more here than one fewer moving part, for a product whose behaviour already resembles a
+  keylogger.
+- **Tray icon on the hotkey hook's existing message loop.** Rejected. `capture-core::hotkey` is
+  named in CLAUDE.md as *the audit surface*; adding menu handling makes the one module whose
+  readability is a security property harder to read, and it is in the wrong crate anyway
+  (invariant 15). A dedicated thread costs one thread and nothing else.
+- **A `HWND_MESSAGE` window for the tray.** Rejected: message-only windows do not receive
+  broadcasts, and `TaskbarCreated` is the broadcast that restores the icon when Explorer
+  restarts. An icon that vanishes until reboot reads as a crash.
+- **`#![windows_subsystem = "windows"]`** to suppress the console. Deliberately not done — see
+  below.
+- **A separate `capture-setup.exe`.** Rejected for now: one binary makes `--set-key` write to
+  the target the dictation path reads, and `--install-startup` register the path of the
+  executable that will actually launch, both by construction rather than by agreement.
+
+Tradeoff:
+**The console window stays.** A tray utility should not have one, and this one does, because
+the per-stage latency summary and transform diagnostics have nowhere else to go. `PRODUCT.md`
+§2 sets p50/p95 targets and CLAUDE.md requires them instrumented and visible from Phase 0;
+hiding the window to look tidier would silently delete the measurement while Capture is still
+being measured. Phase 7's diagnostics pane earns the right to hide it. Until then it is a known
+quirk, accepted deliberately.
+
+**Invariant 12 remains unmet.** There is still no spool: audio is held in memory, retry works
+within a session, and a crash or a restart loses the recording. This is Phase 5 and is not
+softened by anything here — it is called out because shipping an app that people use every day
+raises the cost of that gap rather than lowering it.
+
+**The environment variable still wins over the stored key.** A leftover `AZURE_API_KEY` in a
+shell profile will shadow Credential Manager. Kept because it preserves every existing test and
+gives a per-run override; an empty or whitespace-only value falls through rather than winning,
+which is the case that would otherwise be baffling.
+
+Stock application icon, no signed binary, no installer. All Phase 7.
+
+Applies To:
+- `crates/capture-app/` (new crate: `main.rs`, `tray.rs`, `startup.rs`, `cli.rs`)
+- `crates/capture-core/src/secret.rs` (new), `stt/mod.rs` (`key_from_env`, `key_target`,
+  `SttError::MissingKey` wording)
+- `crates/capture-overlay/examples/dictate.rs` (removed; now `capture-app/src/main.rs`)
+- Workspace `Cargo.toml` members
+- Invariants 11 (now met), 12 (still deferred), 15, 17

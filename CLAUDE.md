@@ -16,6 +16,21 @@ Phases 0 through 3 (overlay in progress). Phases are `PRODUCT.md` §10.
 
 ```
 Cargo.toml                      workspace; capture-settings joins at phase 6
+crates/capture-app/             the shipped binary — produces `capture.exe`
+  src/main.rs                   was capture-overlay/examples/dictate.rs. Moved, not copied,
+                                for the same reason it left capture-core at phase 3. An
+                                example only runs under cargo, in a checkout, in a terminal;
+                                a tray utility has to survive a double-click and a login.
+                                NOTE: keeps its console deliberately — the latency summary
+                                has nowhere else to go until phase 7. See module docs.
+  src/tray.rs                   notification-area icon, own thread + message loop. NOT on
+                                the hook's loop: that module is the audit surface, and this
+                                is UI. Window is hidden but not HWND_MESSAGE — message-only
+                                windows miss the TaskbarCreated broadcast.
+  src/startup.rs                launch at login, HKCU Run key. HKCU never HKLM; visible and
+                                switchable off in Task Manager's Startup tab, deliberately.
+  src/cli.rs                    --set-key, --install-startup, --status. Run and exit, before
+                                anything opens a mic or hooks the keyboard.
 crates/capture-core/            the headless core — invariant 15, no UI dependency
   src/time.rs                   Millis + Clock. The state machine takes Millis so property
                                 tests synthesise timelines without sleeping.
@@ -34,6 +49,10 @@ crates/capture-core/            the headless core — invariant 15, no UI depend
                                 Chunk-invariant: batch boundaries come from a sample-granular
                                 ring, so partial frames carry across calls.
   src/audio/wav.rs              16-bit PCM WAV for upload.
+  src/secret.rs                 the API key, in Windows Credential Manager (invariant 11).
+                                The only place that knows how a secret is persisted.
+                                Resolves env-first, store-second — see module docs for why
+                                that ordering is not a weakening.
   src/metrics.rs                per-stage Timeline + percentile Latencies. G1 is a
                                 distribution, so a mean would hide the tail p95 constrains.
   src/hotkey/                   WH_KEYBOARD_LL. The audit surface — read its module docs.

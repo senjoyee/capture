@@ -18,6 +18,7 @@
 //! - [`hotkey`] — the WH_KEYBOARD_LL hook. The audit surface; read its module docs.
 //! - [`inject`] — text injection, and the re-verification gate that guards it (G2).
 //! - [`target`] — window identity capture and re-verification (G2).
+//! - [`secret`] — the API key, in Windows Credential Manager (invariant 11).
 //!
 //! Still to come: `stt` (Phase 1–2), `inject` (Phase 1),
 //! `queue` (Phase 5), `store` (Phase 6), `metrics` (Phase 2).
@@ -27,6 +28,7 @@ pub mod hotkey;
 pub mod inject;
 pub mod metrics;
 pub mod ptt;
+pub mod secret;
 pub mod stt;
 pub mod target;
 pub mod time;

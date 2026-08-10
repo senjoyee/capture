@@ -1,9 +1,14 @@
 [workspace]
 resolver = "3"
-members = ["crates/capture-core", "crates/capture-overlay"]
+members = ["crates/capture-app", "crates/capture-core", "crates/capture-overlay"]
 
-# capture-overlay (Phase 3) and capture-settings (Phase 6) join this list when
-# they exist. capture-core must remain buildable and testable without either.
+# capture-settings (Phase 6) joins this list when it exists. capture-core must remain
+# buildable and testable without any of the others.
+#
+# capture-app is the shipped binary and produces `capture.exe`. It was `dictate.rs`, an
+# example inside capture-overlay, until the app shell landed — moved rather than copied, for
+# the same reason it moved out of capture-core in Phase 3: two harnesses drift, and drift is
+# the failure mode CLAUDE.md opens by warning about.
 
 [workspace.package]
 edition = "2024"
