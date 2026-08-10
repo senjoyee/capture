@@ -3,10 +3,6 @@
 Capture is a small program that sits in the corner of your screen. You hold a key, you talk,
 and what you said appears as text wherever you were already typing.
 
-This page is the whole set-up, start to finish. Follow it in order. Do not skip a step
-because it looks obvious. Step 1 is the one people miss, and nothing after it works without
-it.
-
 **Before you start you need three things:**
 
 1. A Windows 11 machine.
@@ -14,6 +10,59 @@ it.
 3. The Azure key. This is a long line of letters and numbers. It is a password: do not email
    it to yourself, do not paste it into a chat window. If you do not have it, you cannot
    finish this. Get it from whoever set up the Azure account.
+
+---
+
+# The quick way: run the setup script
+
+Three commands, then the script does the rest and tells you what it is doing.
+
+**1.** Install Git from <https://git-scm.com/download/win>. Click Next on every question.
+
+**2.** Open a new command window and fetch the code:
+
+```bash
+git clone https://github.com/senjoyee/capture.git C:\GenAI\capture
+```
+
+**3.** Now open PowerShell **as an administrator**. This matters: press the Windows key, type
+`powershell`, right-click **Windows PowerShell** and choose **Run as administrator**. Then:
+
+```bash
+cd C:\GenAI\capture
+```
+
+```bash
+powershell -ExecutionPolicy Bypass -File setup.ps1
+```
+
+From there it installs the build tools and Rust, builds Capture, asks you to paste your key,
+opens the microphone setting for you, and offers to start Capture when you log in. It checks
+every step before moving to the next, and if something is wrong it stops and tells you what to
+do about it in plain words.
+
+**It asks you for exactly two things:** your key, and one click in Windows Settings.
+
+Want to see what it would do without changing anything?
+
+```bash
+powershell -ExecutionPolicy Bypass -File setup.ps1 -CheckOnly
+```
+
+That inspects the machine, reports what is missing, and installs nothing. It does not need
+administrator rights.
+
+Once it finishes, skip to **[Using it](#using-it)** near the bottom of this page.
+
+---
+
+# Doing it by hand
+
+Everything below is the same set-up done manually. You do not need it if the script worked.
+It is here for when the script cannot run, or when you want to know what it is doing.
+
+Follow it in order. Do not skip a step because it looks obvious. Step 1 is the one people
+miss, and nothing after it works without it.
 
 ---
 

@@ -2542,3 +2542,68 @@ Applies To:
   one new test)
 - `README.md` (new)
 - Invariants 7, 17
+
+
+
+
+---
+
+### 2026-08-10 - `setup.ps1`: a guided installer, and what it refuses to do
+
+Decision:
+Add `setup.ps1` at the repo root. It installs the C++ build tools, Rust and Git through `winget`,
+builds, drives `--set-key`, opens the microphone privacy page, offers `--install-startup`, and
+finishes with `--status`. `-CheckOnly` reports without changing anything and needs no elevation.
+`README.md` is restructured: the script is the primary route, and the seven manual steps survive
+below it as "Doing it by hand" rather than as a peer.
+
+Reason:
+The user asked whether a guided script could replace the manual steps and chose the fullest of
+three offered scopes. The gain is not saved typing; it is that **every step verifies its own
+result before the next one starts**. The archetype failure is the Visual Studio installer
+reporting success with the C++ workload absent: nothing notices until `cargo build` dies at the
+link step minutes later with an error naming neither Visual Studio nor the workload. `winget`
+returning 0 is not treated as proof anywhere in this script.
+
+Alternatives considered:
+- **A checker that installs nothing** (recommended at the time, and declined). It would have
+  avoided elevation and the `winget` dependency entirely. The user wanted the installs.
+- **Checking Add/Remove Programs for "Visual Studio Build Tools"** to decide whether the compiler
+  is present. Rejected: that is exactly the check that passes while the C++ workload is missing.
+  `vswhere -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64` asks about the component
+  that actually carries the linker.
+- **A tiny throwaway `cargo new` + build** as the compiler proof. Rejected in favour of `vswhere`:
+  same information, seconds instead of a minute, and a far more specific failure message.
+- **Writing the microphone privacy setting.** Rejected on principle. A setup script silently
+  granting microphone access to a program that installs a low-level keyboard hook is precisely
+  the act that should require a human. It opens `ms-settings:privacy-microphone` and waits.
+- **Accepting the API key as a parameter** so the run is unattended. Rejected: that writes the key
+  into PowerShell history, which is what `--set-key`'s echo suppression exists to prevent. The
+  script shells out to `--set-key` and never sees the value.
+- **Installing Git and cloning from within the script.** Impossible by construction - the script
+  lives in the repository. Those two steps stay manual and the README says so.
+- **Keeping the README's manual steps as an equal second route.** Rejected: two descriptions of
+  one install is the drift this charter opens by warning about. Demoted to a fallback.
+
+Tradeoff:
+**A second description of the install now exists.** The fallback steps can drift from the script.
+Mitigated by demoting rather than duplicating them, and by both ending at the same `--status`
+check, but it is a real cost accepted knowingly.
+
+**Elevation and a `winget` dependency.** The script refuses to run without administrator rights
+rather than failing halfway, and stops with instructions if `winget` is absent. `-CheckOnly`
+exists partly so there is a useful thing to run when neither is available.
+
+**`Update-PathInThisProcess` is load-bearing.** Installers write `PATH` to the registry for *new*
+processes. Without re-reading it, `cargo` is installed and unfindable for the rest of the run,
+which looks identical to a failed install.
+
+**Verified, not recalled:** all three `winget` ids were confirmed with `winget search --exact`
+before being written (`Microsoft.VisualStudio.2022.BuildTools`, `Rustlang.Rustup`, `Git.Git`).
+The file is pure ASCII: Windows PowerShell 5.1 reads a BOM-less UTF-8 script as ANSI, and one
+typographic dash in a comment is a parser error - which cost a cycle earlier the same day.
+
+Applies To:
+- `C:\GenAI\capture\setup.ps1` (new)
+- `README.md` (restructured: script first, manual steps demoted)
+- Invariant 11 (the key still never reaches a script argument or a file)
