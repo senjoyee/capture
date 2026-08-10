@@ -61,11 +61,12 @@ pub fn start() -> Result<(Tray, Receiver<TrayCommand>), String> {
 }
 
 impl Tray {
-    /// Update the icon's tooltip to reflect paused or running.
+    /// Switch the icon and its tooltip between running and paused.
     ///
-    /// The tooltip is the only status Capture shows when the overlay is hidden, so "is it
-    /// paused?" has to be answerable by hovering rather than by dictating and seeing whether
-    /// anything happens.
+    /// With the overlay hidden this is the only status Capture shows, so "is it paused?" has
+    /// to be answerable by looking rather than by dictating and seeing whether anything
+    /// happens. The icon greys out; the tooltip says so in words for anyone who cannot rely
+    /// on the colour.
     pub fn set_paused(&self, paused: bool) {
         imp::set_paused(self, paused);
     }
@@ -82,19 +83,20 @@ mod imp {
     use super::{Tray, TrayCommand};
     use std::cell::RefCell;
     use std::sync::mpsc::Sender;
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Shell::{
         NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
         Shell_NotifyIconW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-        DispatchMessageW, GetCursorPos, GetMessageW, HICON, IDI_APPLICATION, LoadIconW, MF_SEPARATOR,
+        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
+        DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, HICON,
+        IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LoadIconW, LoadImageW, MF_SEPARATOR,
         MF_STRING, MSG, PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassExW,
-        RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_RETURNCMD,
-        TPM_RIGHTALIGN, TrackPopupMenu, TranslateMessage, WM_APP, WM_DESTROY, WM_QUIT,
-        WM_RBUTTONUP, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+        RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SetForegroundWindow, TPM_BOTTOMALIGN,
+        TPM_RETURNCMD, TPM_RIGHTALIGN, TrackPopupMenu, TranslateMessage, WM_APP, WM_DESTROY,
+        WM_QUIT, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
     };
     use windows::core::{PCWSTR, w};
 
@@ -111,6 +113,89 @@ mod imp {
 
     /// One icon per process, so a fixed id is fine.
     const ICON_ID: u32 = 1;
+
+    /// Resource ids from `assets/capture.rc`. Changing either means changing both files.
+    const IDI_CAPTURE: u16 = 1;
+    const IDI_CAPTURE_PAUSED: u16 = 2;
+
+    /// The two microphone icons, and whether they are ours to destroy.
+    ///
+    /// The distinction is not cosmetic. An icon loaded from this module's own resources
+    /// belongs to this process and leaks if it is not destroyed; the stock system icon used
+    /// as a fallback is shared and destroying it is a bug. Rather than remember which is
+    /// which at teardown, the flag records it at load time.
+    #[derive(Clone, Copy)]
+    pub(super) struct Icons {
+        pub(super) running: HICON,
+        pub(super) paused: HICON,
+        pub(super) owned: bool,
+    }
+
+    impl Icons {
+        fn for_state(&self, paused: bool) -> HICON {
+            if paused { self.paused } else { self.running }
+        }
+    }
+
+    /// Load one icon at the size the notification area actually draws.
+    ///
+    /// `LoadIconW` would be shorter and is what this module used before it had icons of its
+    /// own. It always yields the large (32-pixel) image and leaves the shell to shrink it,
+    /// which is the usual cause of a soft, muddy tray icon. Asking `LoadImageW` for the
+    /// small-icon metric picks the 16- or 20-pixel image out of the .ico directly.
+    fn load_small_icon(instance: HINSTANCE, id: u16) -> Option<HICON> {
+        // SAFETY: two documented system metrics, no arguments to get wrong.
+        let cx = unsafe { GetSystemMetrics(SM_CXSMICON) };
+        // SAFETY: as above.
+        let cy = unsafe { GetSystemMetrics(SM_CYSMICON) };
+
+        // SAFETY: `instance` is this module's own handle, and a resource id is passed in the
+        // name pointer as a small integer — the MAKEINTRESOURCE convention the API defines.
+        let handle = unsafe {
+            LoadImageW(
+                Some(instance),
+                PCWSTR(id as usize as *const u16),
+                IMAGE_ICON,
+                cx,
+                cy,
+                LR_DEFAULTCOLOR,
+            )
+        }
+        .ok()?;
+        Some(HICON(handle.0))
+    }
+
+    /// Both icons, falling back to the stock application icon if the resources are missing.
+    ///
+    /// A null `HICON` with `NIF_ICON` set produces a blank gap in the notification area that
+    /// is very hard to find with a mouse — and the menu behind it is the only way to quit
+    /// Capture. So a missing resource degrades to an ugly icon, never to no icon. The build
+    /// script makes a missing resource a build failure, so this path should be unreachable.
+    pub(super) fn load_icons(instance: HINSTANCE) -> Icons {
+        if let (Some(running), Some(paused)) = (
+            load_small_icon(instance, IDI_CAPTURE),
+            load_small_icon(instance, IDI_CAPTURE_PAUSED),
+        ) {
+            return Icons { running, paused, owned: true };
+        }
+
+        // SAFETY: a null instance with a system icon id loads a shared icon needing no
+        // cleanup — which is exactly what `owned: false` records.
+        let stock = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default();
+        Icons { running: stock, paused: stock, owned: false }
+    }
+
+    pub(super) fn destroy_icons(icons: Icons) {
+        if !icons.owned {
+            return;
+        }
+        // SAFETY: both handles came from LoadImageW without LR_SHARED, so they are this
+        // process's to destroy, and nothing uses them after this point.
+        unsafe {
+            let _ = DestroyIcon(icons.running);
+            let _ = DestroyIcon(icons.paused);
+        }
+    }
 
     /// Per-thread state for the tray window. Thread-local rather than a static because
     /// exactly one thread ever touches it, which makes the `RefCell` sound without a lock —
@@ -232,13 +317,7 @@ mod imp {
             }
         };
 
-        // The stock application icon. Capture has no icon resource yet, and invariant 17's
-        // spirit applies: a missing icon should look like a missing icon, not like a missing
-        // tray entry. A null HICON with NIF_ICON set produces a blank gap in the tray that
-        // is very hard to find with a mouse.
-        // SAFETY: a null instance with a system icon id loads a shared icon needing no
-        // cleanup.
-        let icon = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default();
+        let icons = load_icons(instance.into());
 
         let taskbar_created = {
             let name = wide("TaskbarCreated");
@@ -246,11 +325,12 @@ mod imp {
             unsafe { RegisterWindowMessageW(PCWSTR(name.as_ptr())) }
         };
 
-        let data = icon_data(hwnd, icon, tooltip_for(false));
+        let data = icon_data(hwnd, icons.for_state(false), tooltip_for(false));
         // SAFETY: `data` is fully initialised and `hwnd` is a window on this thread.
         if !unsafe { Shell_NotifyIconW(NIM_ADD, &data) }.as_bool() {
             // SAFETY: destroying a window this thread created and will not use again.
             let _ = unsafe { DestroyWindow(hwnd) };
+            destroy_icons(icons);
             let _ = ready.send(Err("Shell_NotifyIcon refused to add the icon".into()));
             return;
         }
@@ -263,7 +343,7 @@ mod imp {
         let thread_id = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
         let _ = ready.send(Ok(thread_id));
 
-        run_message_loop(icon);
+        run_message_loop(icons);
 
         // Remove the icon before the window goes away. Skipping this leaves a ghost icon in
         // the notification area until the user waves the mouse over it.
@@ -278,9 +358,11 @@ mod imp {
         STATE.with(|s| *s.borrow_mut() = None);
         // SAFETY: destroying a window this thread created and will not use again.
         let _ = unsafe { DestroyWindow(hwnd) };
+        // After the window, because the shell may still be drawing the icon until it is gone.
+        destroy_icons(icons);
     }
 
-    fn run_message_loop(icon: HICON) {
+    fn run_message_loop(icons: Icons) {
         let mut msg = MSG::default();
         loop {
             // SAFETY: `msg` is a valid writable MSG. A null HWND collects thread messages
@@ -297,7 +379,8 @@ mod imp {
                     STATE.with(|s| {
                         if let Some(state) = s.borrow_mut().as_mut() {
                             state.paused = paused;
-                            let data = icon_data(state.hwnd, icon, tooltip_for(paused));
+                            let data =
+                                icon_data(state.hwnd, icons.for_state(paused), tooltip_for(paused));
                             // SAFETY: `data` identifies the icon added at startup.
                             let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
                         }
@@ -316,7 +399,7 @@ mod imp {
                     if let Some(hwnd) = readd {
                         let paused =
                             STATE.with(|s| s.borrow().as_ref().is_some_and(|st| st.paused));
-                        let data = icon_data(hwnd, icon, tooltip_for(paused));
+                        let data = icon_data(hwnd, icons.for_state(paused), tooltip_for(paused));
                         // SAFETY: `data` is fully initialised for a window on this thread.
                         let _ = unsafe { Shell_NotifyIconW(NIM_ADD, &data) };
                         continue;
@@ -523,6 +606,29 @@ mod tests {
         tray.set_paused(true);
         tray.set_paused(false);
         drop(tray); // Must return. A hang here is the regression this test exists to catch.
+    }
+
+    /// The icons really are compiled into this binary, and are two different icons.
+    ///
+    /// Without this, a broken `assets/capture.rc`, a renamed .ico or a resource id that
+    /// drifted out of step with the `.rc` file would all fall through to the stock
+    /// application icon and show up only as "the tray icon looks wrong" during a manual
+    /// session — the exact silent-degradation class the charter's invariant 17 is about.
+    #[cfg(windows)]
+    #[test]
+    fn the_microphone_icons_are_embedded_in_the_binary() {
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+
+        // SAFETY: retrieving this module's own instance handle.
+        let instance = unsafe { GetModuleHandleW(None) }.expect("this module has a handle");
+        let icons = super::imp::load_icons(instance.into());
+
+        assert!(icons.owned, "fell back to the stock icon — the .rc resources did not load");
+        assert_ne!(
+            icons.running.0, icons.paused.0,
+            "running and paused must be distinct icons"
+        );
+        super::imp::destroy_icons(icons);
     }
 
     #[cfg(windows)]

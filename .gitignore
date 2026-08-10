@@ -9,6 +9,11 @@
 # Never commit credentials.
 .env
 
+# The icon script's contact sheet. Regenerated in one command, and it is there to be looked
+# at once while adjusting the shape, not to be reviewed in a diff. The .ico files it writes
+# alongside ARE tracked — those are what the binary is built from.
+crates/capture-app/assets/preview.png
+
 # Extracted dictation history awaiting the user's review (Phase 4, Step 0).
 # `.ai-workflow/extract_corpus.py` writes this next to itself, and it holds real
 # transcripts of the user's speech. Invariant 13: a dictation log is an unusually

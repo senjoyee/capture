@@ -2465,3 +2465,80 @@ Applies To:
 - `crates/capture-overlay/examples/dictate.rs` (removed; now `capture-app/src/main.rs`)
 - Workspace `Cargo.toml` members
 - Invariants 11 (now met), 12 (still deferred), 15, 17
+
+
+
+
+---
+
+### 2026-08-10 - A microphone icon of its own, and a setup guide for a second machine
+
+Decision:
+Two changes, both about Capture being something a person installs rather than something a
+developer runs.
+
+1. **Real icons, generated from a committed script.** `crates/capture-app/assets/make-icons.ps1`
+   draws a microphone with GDI+ and writes `capture.ico` and `capture-paused.ico`, each holding
+   eight sizes (16/20/24/32/48/64/128/256) as PNG-compressed entries. `assets/capture.rc` and a
+   new `build.rs` compile them into the binary via `embed-resource` 3.0.11. `tray.rs` loads them
+   with `LoadImageW` at `SM_CXSMICON`, and swaps to the grey one on pause — the plumbing for
+   which already existed, because `WM_TRAY_PAUSED` rebuilt the icon entry to change the tooltip.
+2. **`README.md`**, written for someone setting up a machine that has never had a compiler on
+   it: the C++ build tools first, then Rust, build, `--set-key`, the microphone privacy toggle,
+   `--install-startup`.
+
+Reason:
+The stock application icon was left as a Phase 7 item and is the single most visible thing about
+a program whose entire user interface is one 16-pixel square. It is also the only way to tell
+running from paused at a glance, and pausing before typing a password is a behaviour the product
+actively asks for. The grey icon makes that state visible without hovering.
+
+The guide exists because "portable to another machine" was not true: the key lives in Credential
+Manager, which is per-user and per-machine and deliberately does not travel, and the startup
+entry records an absolute path. Both are correct and both mean a second machine needs steps that
+nothing in the repo described.
+
+Alternatives considered:
+- **Draw the icon at runtime** with `CreateIconIndirect` and no build step. Rejected. It buys
+  nothing — the shapes are static — and it hands us an icon we must `DestroyIcon`, in a repo
+  that keeps a dedicated `tests/leaks.rs` because the prototype leaked. Resources are also what
+  gives `capture.exe` its Explorer icon; runtime drawing cannot.
+- **`LoadIconW`**, as before. Rejected: it always yields the 32-pixel image and lets the shell
+  downscale it, which is the usual cause of a soft tray icon. `LoadImageW` at the small-icon
+  metric picks the right size out of the .ico.
+- **`LR_SHARED`**, which would avoid the cleanup entirely. Rejected: it is documented as unsafe
+  for non-default sizes, and explicit ownership is cheap here. `Icons.owned` records whether the
+  handles came from our resources or from the stock fallback, so teardown cannot guess wrong.
+- **Ship the `.ico` next to the exe and load it from disk.** Rejected: `capture.exe` alone would
+  stop being the program, and a copy without its icon file shows a blank gap in the tray — where
+  the only way to quit Capture lives.
+- **Hand-author the `.ico` in an image editor.** Rejected: a binary asset nobody can diff, in a
+  repo whose charter opens by warning about drift. A script makes "rounder" a one-line change.
+- **Put the setup steps in `PRODUCT.md` or `CLAUDE.md`.** Rejected: both are written for whoever
+  builds Capture. This one is written for whoever uses it, and mixing the audiences is how the
+  prototype's README came to disagree with its own code.
+- **A third icon for recording.** Deferred, not rejected. It needs a new message from the main
+  loop into the tray, and the overlay already signals recording prominently.
+
+Tradeoff:
+**A build dependency and a build script where there were none.** `embed-resource` pulls in eight
+crates and makes the resource compiler a build requirement. `build.rs` uses `manifest_required()`,
+so a machine without it fails the build loudly rather than producing an iconless binary — the
+same reasoning as invariant 17, and the reason the C++ build tools are step 1a of the README
+rather than a footnote.
+
+**Invariant 7 constrains the README.** It names no endpoint, no deployment and no price; it
+points at `--help` and `--status` instead, and sends a different Azure account to
+`stt/models.rs`. The charter's own evidence for that rule is the prototype's README disagreeing
+with its code about the hotkey — the hotkey is the one thing this guide does state outright, and
+it states it once.
+
+**Only the two states.** Recording is not shown in the tray.
+
+Applies To:
+- `crates/capture-app/assets/` (new: `make-icons.ps1`, `capture.rc`, both `.ico` files)
+- `crates/capture-app/build.rs` (new), `Cargo.toml` (`embed-resource` build dependency)
+- `crates/capture-app/src/tray.rs` (`Icons`, `load_icons`, `load_small_icon`, `destroy_icons`;
+  one new test)
+- `README.md` (new)
+- Invariants 7, 17

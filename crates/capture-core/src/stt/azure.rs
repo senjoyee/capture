@@ -180,8 +180,18 @@ mod tests {
 
     #[test]
     fn a_missing_key_is_reported_rather_than_sent_as_empty() {
-        // SAFETY: no other test reads or writes this variable.
-        unsafe { std::env::remove_var(AZURE_KEY_ENV) };
-        assert!(matches!(AzureTranscriber::from_env(), Err(SttError::MissingKey)));
+        // Deliberately not `AzureTranscriber::from_env()`. That version passed only while the
+        // key lived in the environment: since the key moved to Credential Manager, clearing
+        // `AZURE_KEY_ENV` no longer makes the key missing, and the test failed on exactly the
+        // machines where Capture had been set up properly. It tested the environment, not the
+        // behaviour it is named for.
+        //
+        // The behaviour is: when neither source holds a key, say so, rather than sending an
+        // empty `api-key` header and reporting the provider's 401 as a wrong key. Asking for
+        // a provider that has no stored credential exercises that on any machine.
+        const ABSENT: &str = "CAPTURE_TEST_AZURE_KEY_ABSENT";
+        // SAFETY: a name used by no other test and by nothing outside this one.
+        unsafe { std::env::remove_var(ABSENT) };
+        assert!(matches!(crate::stt::key_from_env(ABSENT), Err(SttError::MissingKey)));
     }
 }

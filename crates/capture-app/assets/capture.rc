@@ -1,0 +1,13 @@
+// Icon resources compiled into capture.exe.
+//
+// The numeric ids are the contract between this file and `tray.rs`; keep them in step.
+//
+// IDI_CAPTURE is deliberately the LOWEST id in the binary. Windows Explorer shows the
+// lowest-numbered icon resource as the file's own icon, so this one line is also what stops
+// capture.exe looking like a generic executable in a folder listing.
+
+#define IDI_CAPTURE         1
+#define IDI_CAPTURE_PAUSED  2
+
+IDI_CAPTURE         ICON    "capture.ico"
+IDI_CAPTURE_PAUSED  ICON    "capture-paused.ico"
