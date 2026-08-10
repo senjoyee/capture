@@ -1,10 +1,10 @@
-# Capture — setting it up on a new Windows machine
+# Capture: setting it up on a new Windows machine
 
 Capture is a small program that sits in the corner of your screen. You hold a key, you talk,
 and what you said appears as text wherever you were already typing.
 
 This page is the whole set-up, start to finish. Follow it in order. Do not skip a step
-because it looks obvious — step 1 is the one people miss, and nothing after it works without
+because it looks obvious. Step 1 is the one people miss, and nothing after it works without
 it.
 
 **Before you start you need three things:**
@@ -13,14 +13,14 @@ it.
 2. About twenty minutes, most of which is waiting for downloads.
 3. The Azure key. This is a long line of letters and numbers. It is a password: do not email
    it to yourself, do not paste it into a chat window. If you do not have it, you cannot
-   finish this — get it from whoever set up the Azure account.
+   finish this. Get it from whoever set up the Azure account.
 
 ---
 
-## Step 1 — Install the tools that build the program
+## Step 1: Install the tools that build the program
 
 Capture is not a download. You build it on the machine you are going to use it on. That needs
-two things installed, and they must both be there.
+three things installed, and all three have to be there.
 
 ### 1a. The C++ build tools
 
@@ -45,7 +45,7 @@ Rust exists until you open a new one.
 ### 1c. Git
 
 This is how you fetch the code in step 2. Go to <https://git-scm.com/download/win>, download
-it, and run it. It asks a long series of questions — click Next on every one. The defaults are
+it, and run it. It asks a long series of questions. Click Next on every one. The defaults are
 fine.
 
 ### 1d. Check they worked
@@ -62,12 +62,12 @@ git --version
 ```
 
 Each should print a version number. If either says the command is not recognised, that one did
-not install — go back and do it again. **Use a command window you opened *after* installing**,
+not install, so go back and do it again. **Use a command window you opened *after* installing**,
 or it will not know they exist.
 
 ---
 
-## Step 2 — Get the code onto this machine
+## Step 2: Get the code onto this machine
 
 The code lives in a **private** repository. Only your own GitHub account can see it, so the
 first command will ask you to sign in. Follow whatever it puts on screen.
@@ -81,14 +81,14 @@ you put it somewhere else, use that path instead.
 
 > **Do not copy the old machine's folder across by hand instead.** Two things there are traps.
 > A folder called `target` is several gigabytes of rebuilt-anyway output. And a file called
-> `.env`, if one exists, may hold the key as plain text — step 4 stores it properly instead.
+> `.env`, if one exists, may hold the key as plain text. Step 4 stores it properly instead.
 > Cloning gets you neither, which is the point.
 
 ---
 
-## Step 3 — Build it
+## Step 3: Build it
 
-In your command window, go to the folder you just copied and build:
+In your command window, go into the folder you just cloned and build:
 
 ```bash
 cd C:\GenAI\capture
@@ -99,21 +99,21 @@ cargo build --release
 ```
 
 The first build takes a few minutes and prints a great deal of text. That is normal. You want
-the last line to say **`Finished`**. If it says `error`, stop here — the message will name
+the last line to say **`Finished`**. If it says `error`, stop here. The message will name
 what is missing, and it is almost always step 1a.
 
 When it finishes there is a new file: `target\release\capture.exe`. That is the program.
 
 ---
 
-## Step 4 — Give it the key
+## Step 4: Give it the key
 
 ```bash
 target\release\capture.exe --set-key
 ```
 
 It asks you to paste the key. Paste it and press Enter. **Nothing appears on screen while you
-paste.** That is deliberate, not a fault — it stops the key being left behind in the window's
+paste.** That is deliberate, not a fault. It stops the key being left behind in the window's
 history where anyone scrolling up could read it.
 
 The key is then stored by Windows itself, in the same place Windows keeps saved passwords. You
@@ -125,7 +125,7 @@ always needs this step.
 
 ---
 
-## Step 5 — Let it hear you
+## Step 5: Let it hear you
 
 Windows blocks the microphone for programs like this by default, and when it is blocked
 Capture looks broken rather than blocked.
@@ -136,20 +136,20 @@ Capture looks broken rather than blocked.
 
 ---
 
-## Step 6 — Check it is set up
+## Step 6: Check it is set up
 
 ```bash
 target\release\capture.exe --status
 ```
 
 Two lines come back. The first should say the key is stored, and give a number of characters.
-The second will say startup is off — that is expected, it is the next step.
+The second will say startup is off, which is expected. It is the next step.
 
 If the first line says NOT SET, the paste in step 4 did not take. Do step 4 again.
 
 ---
 
-## Step 7 — Make it start when you log in
+## Step 7: Make it start when you log in
 
 ```bash
 target\release\capture.exe --install-startup
@@ -172,7 +172,7 @@ You can turn this off at any time in Task Manager → Startup apps, or by runnin
 Run `target\release\capture.exe`, or just log out and back in if you did step 7.
 
 A blue microphone appears in the notification area, in the bottom-right corner of the screen
-next to the clock. That icon *is* the program — there is no window.
+next to the clock. That icon *is* the program. There is no window.
 
 1. Click into whatever you want the text to land in. A document, a browser box, anything.
 2. Hold **Ctrl+Shift+W** and speak.
