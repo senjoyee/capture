@@ -42,30 +42,47 @@ It opens a black window and asks a question. Press **1** and Enter to accept the
 Wait for it to finish, then **close every command window you have open.** They will not know
 Rust exists until you open a new one.
 
-### 1c. Check both worked
+### 1c. Git
 
-Open a new command window: press the Windows key, type `cmd`, press Enter. Then type:
+This is how you fetch the code in step 2. Go to <https://git-scm.com/download/win>, download
+it, and run it. It asks a long series of questions — click Next on every one. The defaults are
+fine.
+
+### 1d. Check they worked
+
+Open a new command window: press the Windows key, type `cmd`, press Enter. Then type these two
+lines, one at a time:
 
 ```bash
 cargo --version
 ```
 
-You should get a line with a version number in it. If instead it says the command is not
-recognised, Rust is not installed properly — go back to 1b.
+```bash
+git --version
+```
+
+Each should print a version number. If either says the command is not recognised, that one did
+not install — go back and do it again. **Use a command window you opened *after* installing**,
+or it will not know they exist.
 
 ---
 
 ## Step 2 — Get the code onto this machine
 
-Copy the whole `capture` folder across, however you like — a USB stick, OneDrive, or by
-cloning it if it is on GitHub.
+The code lives in a **private** repository. Only your own GitHub account can see it, so the
+first command will ask you to sign in. Follow whatever it puts on screen.
 
-**One thing to know:** there is a folder inside called `target`. It is huge, it is entirely
-rebuilt by step 3, and you do not need to copy it. Leaving it out will save you several
-gigabytes.
+```bash
+git clone https://github.com/senjoyee/capture.git C:\GenAI\capture
+```
 
-There is also a file called `.env` on the old machine, if you made one. **Do not copy it.**
-It may hold the key in plain text, and step 4 stores the key properly instead.
+That creates the folder and fills it. Everything from here on assumes `C:\GenAI\capture`; if
+you put it somewhere else, use that path instead.
+
+> **Do not copy the old machine's folder across by hand instead.** Two things there are traps.
+> A folder called `target` is several gigabytes of rebuilt-anyway output. And a file called
+> `.env`, if one exists, may hold the key as plain text — step 4 stores it properly instead.
+> Cloning gets you neither, which is the point.
 
 ---
 
