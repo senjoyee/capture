@@ -302,7 +302,45 @@ Full record: `DECISIONS.md`, 2026-08-10, "A microphone icon of its own". Short f
 
 ## Next action
 
-**Two open items, both waiting on the user. Neither is code. Do not start anything else first.**
+**THE LIVE PIECE OF WORK: `setup.ps1`, a guided installer. Decided, not yet started.**
+
+The user asked whether a guided script could replace the README's manual steps, was shown three
+scopes, and **chose the fullest: it installs the prerequisites via `winget` as well as driving the
+rest.** Build it as a **checker that drives**, not an installer that assumes — test after every
+step and stop at the first thing that is wrong, with a plain-English message. Most fresh-machine
+pain is a step half-failing and surfacing three steps later.
+
+What it must do, in order: install/verify the **C++ build tools** (the workload, not just the
+installer), **Rust**, **Git**; `cargo build --release`; call `capture.exe --set-key`; open the
+microphone privacy page; `--install-startup`; finish with `--status`.
+
+**Constraints that are not negotiable:**
+- **`winget` package ids must be verified against `winget search`, not written from memory.** The
+  Visual Studio Build Tools id needs an `--override` argument to select the C++ workload, and
+  getting that wrong yields an install that looks fine and fails at link time. Charter rule:
+  verify before you write.
+- **Needs administrator.** Detect it and say so up front rather than failing midway.
+- **Rust's installer changes `PATH` for *new* shells only.** The script must refresh `PATH`
+  in-process or every later step fails on a machine where everything installed correctly.
+- **After installing the build tools, run one tiny test compile.** That is the whole point: the
+  C++ workload can be absent while the install reports success.
+- **The key stays a manual paste.** Never accept it as a parameter or environment variable — that
+  puts it in command history, which is exactly what the hidden prompt exists to prevent.
+- **Do not write the microphone privacy setting.** Open `ms-settings:privacy-microphone` and have
+  the user flip it.
+- **Pure ASCII in the `.ps1`.** See the em-dash encoding error above; it cost a cycle already.
+- **Chicken and egg, unsolved and to be stated honestly in the README:** the script lives in the
+  repo, the repo needs Git, and the repo is private so there is no simple raw-URL download. Git
+  and the clone stay manual.
+- **Drift is the real cost.** A script plus a README is two descriptions of one install. **The
+  README's steps 1-7 should become "run this script", with the manual steps kept below as a
+  fallback** — not left as an equal second copy. Charter opens by warning about exactly this.
+
+Then: a `DECISIONS.md` entry, and push.
+
+---
+
+**Two smaller items still waiting on the user. Neither is code.**
 
 1. **The icon verdict.** They were asked to run `target\release\capture.exe` and confirm a blue
    microphone appears by the clock, then right-click → Pause and confirm it greys out. **If they
