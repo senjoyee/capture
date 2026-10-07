@@ -2749,3 +2749,33 @@ Applies To:
 - `crates/capture-app/src/session.rs` (`plan_retry`, `start_retranscribe`, Retry and Recover arms)
 - `crates/capture-overlay/src/state.rs`, `crates/capture-overlay/src/lib.rs` (wording)
 - Not changed here: Esc deleting saved audio, and the silent drop of stale-generation results.
+
+### 2026-10-07 - Clipboard save classifies each format before touching its handle
+
+Decision:
+`save_all` in `crates/capture-core/src/inject/clipboard.rs` calls `kind(format)` before
+`GetClipboardData`. GDI and private-handle formats (2, 3, 9, 0x80, 0x82, 0x83, 0x8E, and
+0x200..=0x2FF) are skipped and never reach `GlobalSize`/`GlobalLock`. `CF_ENHMETAFILE` (14) is
+copied with `CopyEnhMetaFileW` and restored with `SetClipboardData`; the copy is deleted on drop
+if it was never restored. All other formats, including `CF_DIB` and `CF_DIBV5`, use the
+global-memory path as before.
+
+Reason:
+With an image on the clipboard (a Win+Shift+S snip), Accept crashed the app with heap corruption
+(0xc0000374). `CF_BITMAP` and friends are GDI handles, not global memory, so `GlobalSize` on them
+is invalid. It was intermittent because it depends on the handle value. A crash dump stack showed
+`GlobalSize` called from `inject_cancellable`. Reproduced with an ignored test: 1 failure in 3
+runs before the fix, 0 in 6 after.
+
+Alternatives considered:
+- Catch the crash. Heap corruption is not catchable.
+- Skip everything not in a small allow-list. Would silently drop file lists and custom formats.
+- Skip `CF_ENHMETAFILE` too. Simpler, but loses vector images; the copy API was straightforward.
+
+Tradeoff:
+Skipped GDI formats are not restored. Windows rebuilds `CF_BITMAP` from the saved `CF_DIB` on
+demand, so images survive. A format that exists only as `CF_METAFILEPICT` or `CF_PALETTE` is lost.
+
+Applies To:
+- `crates/capture-core/src/inject/clipboard.rs` (`kind`, `save_all`, `restore`)
+- `crates/capture-core/Cargo.toml` (adds the `Win32_Graphics_Gdi` feature)

@@ -31,10 +31,20 @@
 //! Formats rendered on demand by their owning application present as unreadable handles
 //! and cannot be copied. Those are lost, which is stated rather than hidden. The common
 //! cases — text, images, file lists — are preserved.
+//!
+//! Some formats are not global memory at all. `CF_BITMAP`, `CF_METAFILEPICT`, `CF_PALETTE`,
+//! the `CF_DSP*` display formats and the private handle range `0x200..=0x2FF` carry GDI
+//! handles. Calling `GlobalSize` on one corrupts the heap (0xc0000374), and it did: a
+//! screenshot on the clipboard killed the app on Accept. [`kind`] classifies each format
+//! *before* its handle is touched, and those formats are skipped. For images that loses
+//! nothing: Windows synthesises `CF_BITMAP` from `CF_DIB`/`CF_DIBV5`, which are global
+//! memory and are saved and restored. `CF_ENHMETAFILE` is also a GDI handle, so it is
+//! copied with `CopyEnhMetaFileW` and restored with `SetClipboardData`.
 
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HANDLE, HGLOBAL};
+use windows::Win32::Graphics::Gdi::{CopyEnhMetaFileW, DeleteEnhMetaFile, HENHMETAFILE};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, CountClipboardFormats, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
     OpenClipboard, SetClipboardData,
@@ -92,10 +102,52 @@ const PASTE_SETTLE: Duration = Duration::from_millis(60);
 /// How often to retry opening the clipboard when another process holds it.
 const POLL: Duration = Duration::from_millis(5);
 
+/// `CF_ENHMETAFILE`.
+const CF_ENHMETAFILE: u32 = 14;
+
+/// How a clipboard format's handle must be treated.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum Kind {
+    /// Global memory: read with `GlobalSize`/`GlobalLock`.
+    Memory,
+    /// An enhanced metafile handle: copy with `CopyEnhMetaFileW`.
+    EnhMetafile,
+    /// A GDI or private handle. Never pass it to a `Global*` function.
+    Skip,
+}
+
+/// Classify a clipboard format. Must be consulted before the handle is used.
+fn kind(format: u32) -> Kind {
+    match format {
+        CF_ENHMETAFILE => Kind::EnhMetafile,
+        // CF_BITMAP, CF_METAFILEPICT, CF_PALETTE, CF_DSPTEXT, CF_DSPBITMAP,
+        // CF_DSPMETAFILEPICT, CF_DSPENHMETAFILE, and CF_PRIVATEFIRST..=CF_PRIVATELAST.
+        2 | 3 | 9 | 0x80 | 0x82 | 0x83 | 0x8E | 0x200..=0x2FF => Kind::Skip,
+        _ => Kind::Memory,
+    }
+}
+
+/// An owned enhanced metafile copy. Deleted on drop unless handed to the clipboard.
+struct EnhMeta(Option<HENHMETAFILE>);
+
+impl Drop for EnhMeta {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            // SAFETY: `h` is a metafile this struct created and still owns.
+            let _ = unsafe { DeleteEnhMetaFile(Some(h)) };
+        }
+    }
+}
+
+enum Payload {
+    Bytes(Vec<u8>),
+    Meta(EnhMeta),
+}
+
 /// One saved clipboard entry.
 struct SavedFormat {
     format: u32,
-    bytes: Vec<u8>,
+    payload: Payload,
 }
 
 /// Put `text` on the clipboard, send Ctrl+V, wait for it to land, and restore whatever was
@@ -104,7 +156,7 @@ pub(super) fn paste(
     text: &str,
     before_send: &dyn Fn() -> Result<(), InjectError>,
 ) -> Result<(), InjectError> {
-    let saved = with_clipboard(save_all)?;
+    let mut saved = with_clipboard(save_all)?;
 
     with_clipboard(|| {
         // SAFETY: the clipboard is open and owned by this thread.
@@ -122,7 +174,7 @@ pub(super) fn paste(
     let restored = with_clipboard(|| {
         // SAFETY: the clipboard is open and owned by this thread.
         unsafe { EmptyClipboard() }.map_err(err)?;
-        for entry in &saved {
+        for entry in &mut saved {
             restore(entry)?;
         }
         Ok(())
@@ -169,6 +221,10 @@ fn save_all() -> Result<Vec<SavedFormat>, InjectError> {
         if format == 0 {
             break;
         }
+        let class = kind(format);
+        if class == Kind::Skip {
+            continue; // a GDI handle, not global memory; GlobalSize on it corrupts the heap
+        }
         // SAFETY: `format` came from the enumeration, so it is present.
         let Ok(handle) = (unsafe { GetClipboardData(format) }) else {
             continue; // rendered on demand; cannot be copied
@@ -176,8 +232,29 @@ fn save_all() -> Result<Vec<SavedFormat>, InjectError> {
         if handle.is_invalid() {
             continue;
         }
-        if let Some(bytes) = read_global(handle) {
-            saved.push(SavedFormat { format, bytes });
+        match class {
+            Kind::Memory => {
+                if let Some(bytes) = read_global(handle) {
+                    saved.push(SavedFormat {
+                        format,
+                        payload: Payload::Bytes(bytes),
+                    });
+                }
+            }
+            Kind::EnhMetafile => {
+                // SAFETY: for CF_ENHMETAFILE the handle is an HENHMETAFILE. A null file
+                // name makes an in-memory copy that this process owns.
+                let copy = unsafe {
+                    CopyEnhMetaFileW(HENHMETAFILE(handle.0), windows::core::PCWSTR::null())
+                };
+                if !copy.is_invalid() {
+                    saved.push(SavedFormat {
+                        format,
+                        payload: Payload::Meta(EnhMeta(Some(copy))),
+                    });
+                }
+            }
+            Kind::Skip => {}
         }
     }
     Ok(saved)
@@ -235,8 +312,24 @@ fn set_text(text: &str) -> Result<(), InjectError> {
     put_global(CF_UNICODETEXT, bytes)
 }
 
-fn restore(entry: &SavedFormat) -> Result<(), InjectError> {
-    put_global(entry.format, &entry.bytes)
+fn restore(entry: &mut SavedFormat) -> Result<(), InjectError> {
+    match &mut entry.payload {
+        Payload::Bytes(bytes) => put_global(entry.format, bytes),
+        Payload::Meta(meta) => {
+            let Some(h) = meta.0.take() else {
+                return Ok(());
+            };
+            // SAFETY: the clipboard is open. On success ownership of `h` passes to the
+            // system, so it is not kept; on failure it is put back so Drop frees it.
+            match unsafe { SetClipboardData(entry.format, Some(HANDLE(h.0))) } {
+                Ok(_) => Ok(()),
+                Err(e) => {
+                    meta.0 = Some(h);
+                    Err(err(e))
+                }
+            }
+        }
+    }
 }
 
 /// Send Ctrl+V, first releasing any modifier the user may still be holding.
@@ -281,4 +374,47 @@ fn key(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
 
 fn err(e: windows::core::Error) -> InjectError {
     InjectError::Failed(e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kind_table_separates_memory_from_gdi_handles() {
+        for f in [1, 13, 8, 17, 15, 0x300] {
+            assert_eq!(kind(f), Kind::Memory, "format {f}");
+        }
+        for f in [2, 3, 9, 0x80, 0x82, 0x83, 0x8E, 0x200, 0x2FF] {
+            assert_eq!(kind(f), Kind::Skip, "format {f}");
+        }
+        assert_eq!(kind(14), Kind::EnhMetafile);
+    }
+
+    #[test]
+    #[ignore = "overwrites the real clipboard"]
+    fn an_image_on_the_clipboard_survives_save_all() {
+        use windows::Win32::Graphics::Gdi::CreateBitmap;
+
+        let bits = [0x80u8; 4 * 4 * 4];
+        // SAFETY: 4x4, 1 plane, 32 bpp, and `bits` holds exactly that many bytes.
+        let bmp = unsafe { CreateBitmap(4, 4, 1, 32, Some(bits.as_ptr() as *const _)) };
+        assert!(!bmp.is_invalid());
+        with_clipboard(|| {
+            // SAFETY: the clipboard is open.
+            unsafe { EmptyClipboard() }.map_err(err)?;
+            // SAFETY: ownership of the bitmap passes to the clipboard on success.
+            unsafe { SetClipboardData(2, Some(HANDLE(bmp.0))) }.map_err(err)?;
+            Ok(())
+        })
+        .unwrap();
+
+        for _ in 0..32 {
+            let saved = with_clipboard(save_all).unwrap();
+            assert!(
+                saved.iter().any(|s| s.format == 8 || s.format == 17),
+                "a DIB format should have been saved"
+            );
+        }
+    }
 }

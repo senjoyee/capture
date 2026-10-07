@@ -26,6 +26,8 @@ ureq = { version = "3", optional = true }
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Win32_Foundation",
+    # CopyEnhMetaFileW and CreateBitmap: CF_ENHMETAFILE is a GDI handle, see inject/clipboard.rs.
+    "Win32_Graphics_Gdi",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_System_Threading",
