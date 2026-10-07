@@ -13,11 +13,13 @@ default = ["cloud-stt"]
 # The network path is a feature so a fully local build can exclude it entirely — G4 asks
 # for a local mode enforced by architecture, and "the HTTP client is not compiled in" is
 # the strongest form of that.
-cloud-stt = ["dep:ureq", "dep:serde_json"]
+cloud-stt = ["dep:ureq"]
 
 [dependencies]
 cpal = "0.18"
-serde_json = { version = "1", optional = true }
+rusqlite = { version = "0.38", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 thiserror.workspace = true
 ureq = { version = "3", optional = true }
 
@@ -31,6 +33,7 @@ windows = { version = "0.62", features = [
     "Win32_System_Memory",
     # The API key lives in Credential Manager, not a file (invariant 11) — see secret.rs.
     "Win32_Security_Credentials",
+    "Win32_Security_Cryptography",
 ] }
 
 # The leak test (§4.4) counts this process's threads via the OS, so it needs the

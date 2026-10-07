@@ -23,10 +23,17 @@ windows = { version = "0.62", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_LibraryLoader",
+    # CreateMutexW: one Capture per logged-in user. See `single.rs`.
     "Win32_System_Threading",
-    # --set-key turns off console echo so the key does not land in scrollback.
+    "Win32_Security",
+    # --set-key turns off console echo so the key does not land in scrollback, and this is
+    # now also a GUI-subsystem binary that has to acquire a console before it can print.
     "Win32_System_Console",
-    # Launch at login is a value under the registry's Run key.
+    # Opening CONOUT$/CONIN$ to bind the standard handles to that console.
+    "Win32_Storage_FileSystem",
+    # Launch at login is a shortcut in the Startup folder: IShellLinkW + IPersistFile.
+    "Win32_System_Com",
+    # Only to delete the pre-Startup-folder registry entry, if a machine still has one.
     "Win32_System_Registry",
 ] }
 

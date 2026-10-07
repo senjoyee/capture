@@ -49,6 +49,8 @@ use crate::target::{TargetError, TargetIdentity};
 
 #[derive(Debug, thiserror::Error)]
 pub enum InjectError {
+    #[error("delivery cancelled before text was sent")]
+    Cancelled,
     #[error("could not verify the target window: {0}")]
     Verify(#[from] TargetError),
     #[error("injection failed: {0}")]
@@ -93,6 +95,17 @@ pub fn inject(
     target: &TargetIdentity,
     method: Method,
 ) -> Result<Injection, InjectError> {
+    inject_cancellable(text, target, method, &|| false)
+}
+
+/// Cancellation is checked again at the synthesis boundary, after clipboard preparation.
+/// Target verification is also repeated there because opening the clipboard can wait.
+pub fn inject_cancellable(
+    text: &str,
+    target: &TargetIdentity,
+    method: Method,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Injection, InjectError> {
     // G2's enforcement point. Nothing above this line may be reordered below it.
     match target.verify()? {
         crate::target::Verification::Mismatch { current } => {
@@ -101,6 +114,9 @@ pub fn inject(
         crate::target::Verification::Match => {}
     }
 
+    if cancelled() {
+        return Err(InjectError::Cancelled);
+    }
     if text.is_empty() {
         return Ok(Injection::Inserted { method, chars: 0 });
     }
@@ -110,7 +126,10 @@ pub fn inject(
             #[cfg(windows)]
             {
                 sendinput::send_unicode(text)?;
-                Ok(Injection::Inserted { method, chars: text.chars().count() })
+                Ok(Injection::Inserted {
+                    method,
+                    chars: text.chars().count(),
+                })
             }
             // Charter invariant 17: fail loudly. A non-Windows stub that returned success
             // would report text delivered that was never synthesised.
@@ -122,8 +141,24 @@ pub fn inject(
         Method::Clipboard => {
             #[cfg(windows)]
             {
-                clipboard::paste(text)?;
-                Ok(Injection::Inserted { method, chars: text.chars().count() })
+                clipboard::paste(text, &|| {
+                    if cancelled() {
+                        return Err(InjectError::Cancelled);
+                    }
+                    if !target.verify()?.is_match() {
+                        return Err(InjectError::Failed(
+                            "target changed while preparing paste".into(),
+                        ));
+                    }
+                    if cancelled() {
+                        return Err(InjectError::Cancelled);
+                    }
+                    Ok(())
+                })?;
+                Ok(Injection::Inserted {
+                    method,
+                    chars: text.chars().count(),
+                })
             }
             #[cfg(not(windows))]
             {

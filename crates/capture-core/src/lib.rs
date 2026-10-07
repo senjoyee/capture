@@ -28,13 +28,14 @@ pub mod hotkey;
 pub mod inject;
 pub mod metrics;
 pub mod ptt;
+pub mod queue;
 pub mod secret;
 pub mod stt;
 pub mod target;
 pub mod time;
 pub mod transform;
 
-pub use ptt::{Action, Event, Ptt, State};
 pub use inject::{Injection, inject};
+pub use ptt::{Action, Event, Ptt, State};
 pub use target::{TargetIdentity, Verification};
 pub use time::{Clock, Millis};

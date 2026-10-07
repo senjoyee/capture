@@ -2607,3 +2607,116 @@ Applies To:
 - `C:\GenAI\capture\setup.ps1` (new)
 - `README.md` (restructured: script first, manual steps demoted)
 - Invariant 11 (the key still never reaches a script argument or a file)
+
+---
+
+### 2026-08-15 - Silent at login: a GUI subsystem, a Startup-folder shortcut, and one copy
+
+Decision:
+Three changes, driven by one complaint. The user rebooted, met a console window announcing that
+they could hold a key and speak, and asked for what Meeting Scribe does: an icon in the tray and
+nothing else.
+
+1. **`capture.exe` becomes a GUI-subsystem binary.** `#![windows_subsystem = "windows"]` is on,
+   and a new `capture-app/src/console.rs` acquires a console for the runs that need one: attach
+   to the parent's when a terminal launched us, allocate our own when text is needed and there is
+   no parent, allocate our own *even when there is a parent* for `--set-key`. `--console` forces
+   one onto the dictation run. `cli::dispatch` splits into `cli::parse` + `cli::execute`, because
+   what a run needs from a terminal has to be known before anything prints.
+2. **Launch at login moves from the registry's `Run` key to a Startup-folder shortcut.**
+   `startup.rs` is rewritten around `IShellLinkW` + `IPersistFile`; the registry code survives for
+   *removal only*. `current()` returns a `Registration` rather than an `Option<String>`.
+3. **One Capture per logon session**, via a named mutex in `capture-app/src/single.rs`. A second
+   copy prints one line and exits 0.
+
+Reason:
+**(1)** The console was a recorded, deliberate choice: `PRODUCT.md` §2 sets a latency budget and
+this charter requires it instrumented and visible from Phase 0, so the summary needed somewhere to
+go. That reasoning was sound while Capture was started by hand from a checkout. Launch-at-login
+changed the terms - the window now appears over whatever the user is doing, every morning, and a
+tray utility that does that gets switched off. The instrumentation is not dropped: started from a
+terminal Capture still attaches to it and prints exactly as before, so `cargo run --release -p
+capture-app` is unchanged and every development run still measures. Only the login path is silent,
+and that is decided by circumstance - no parent console to attach to - rather than by a flag.
+
+**(2)** Evidence, not preference. The `Capture` value disappeared from `HKCU\...\Run` twice, days
+after being written, having launched Capture successfully in between. Nothing in Capture removes
+it; `StartupApproved` carried no entry, so it was not a Task Manager toggle. Meanwhile another
+application's Startup-folder shortcut on the same machine survived untouched - **and so did
+another application's `Run` value**, which rules out the obvious "unsigned exe under `C:\GenAI`
+gets swept" theory the fifteenth session had proposed. The honest position is that we do not know
+what removes it, and the folder demonstrably survives where the value did not. The original
+rejection of the folder ("a `.lnk`, which means COM and `IShellLink` for no gain") priced the cost
+correctly and the gain at zero; the gain turned out to be the feature working.
+
+**(3)** This became necessary the moment (2) started working. Two copies means two keyboard hooks
+and every dictation injected twice - a G2-shaped failure produced by process bookkeeping.
+
+Alternatives considered:
+- **Keeping the console subsystem and hiding the window at startup** (`ShowWindow(SW_HIDE)` behind
+  a `--background` flag on the Run command). Smallest diff, and rejected: the console is created by
+  the loader *before* `main` runs, so a window still flashes at every login. The complaint was
+  about a window appearing.
+- **`AttachConsole(ATTACH_PARENT_PROCESS)` for `--set-key` as well**, for consistency. Rejected on
+  a race: a GUI-subsystem process hands the shell its prompt back immediately, so the shell is
+  reading the keyboard at the same moment we are. Two readers on one console while an API key is
+  pasted is a coin toss that ends with the key in PowerShell history - the exact outcome echo
+  suppression exists to prevent. `--set-key` gets a console nobody else holds.
+- **A second binary** (`capture-tray.exe` GUI, `capture.exe` console). Rejected: it re-opens the
+  drift the one-binary decision of 2026-08-10 closed, where `--set-key` writes the target the
+  dictation path reads and `--install-startup` registers the path that will actually launch.
+- **A scheduled task with a logon trigger.** Reconsidered and rejected again. It permits a delayed
+  or elevated start, neither of which Capture wants, and it does **not** appear in Task Manager's
+  Startup tab - which would lose the visibility property that motivated `HKCU\Run` originally and
+  that the Startup folder keeps.
+- **Registering both the shortcut and the `Run` value**, for belt and braces. Rejected: that is
+  two launches at one login, which is precisely what (3) exists to prevent. `install` removes the
+  legacy value, and only after the shortcut has been written and read back.
+- **A lock file, or `FindWindow` on the tray's hidden window**, for single-instance. Rejected: a
+  lock file survives a crash and needs a staleness policy; the window search races two copies
+  started together. A named mutex is created atomically and released by the kernel, including on
+  a kill from Task Manager - which is how someone ends a tray app they cannot find.
+
+Tradeoff:
+**A setup command's output can now land after the shell prompt has returned.** That is inherent to
+a GUI-subsystem process attaching to its parent's console, and is the accepted cost of silence at
+login. `setup.ps1` sidesteps it entirely with `Start-Process -Wait -RedirectStandardOutput`, which
+it must now use for every `capture.exe` call: `& capture.exe --status` neither waits nor captures,
+so every check reading that output would have silently seen an empty string.
+
+**`--set-key` typed by hand now opens a second window.** Documented in `README.md` and announced by
+`setup.ps1` before it happens, because an unexplained black window during a password prompt is
+alarming rather than merely odd.
+
+**Two startup mechanisms exist in the code**, one of them write-disabled. `--status` reports a
+leftover `Run` value as a warning rather than cleaning it silently, so a machine mid-migration says
+so. That code can be deleted once no machine has one.
+
+**Nothing here is signed.** If the disappearance was endpoint security, this may buy time rather
+than a fix. Signing remains a Phase 7 item, and `README.md`'s troubleshooting table now tells the
+user what to do if it happens again instead of leaving them to notice.
+
+**Verified, not recalled:** every Win32 and COM signature used was read out of `windows-0.62.2`'s
+vendored source before being written - `AttachConsole` / `AllocConsole` / `SetStdHandle` /
+`CreateFileW`, `SHGetKnownFolderPath` + `FOLDERID_Startup`, `ShellLink` + `IShellLinkW` +
+`IPersistFile`, `CreateMutexW`, `MessageBoxW`. `GetLastError` is `unsafe` in this version.
+`IShellLinkW::GetPath` needs the `Win32_Storage_FileSystem` feature, and `cast` needs
+`windows::core::Interface` in scope. The Startup folder is asked of Windows via
+`SHGetKnownFolderPath` rather than assembled from `%APPDATA%`, because folder redirection is
+common on exactly the managed machines this entry is about.
+
+**Verified on hardware:** launched through the real Startup shortcut, `capture.exe` runs, stays
+alive, has no main window and spawns no `conhost.exe` child. A second launch exits and leaves one
+process. `setup.ps1 -CheckOnly` runs green and reads the new `--status` output correctly. Tests
+405 -> 414, clippy back to the six pre-existing warnings.
+
+Applies To:
+- `crates/capture-app/src/console.rs` (new)
+- `crates/capture-app/src/single.rs` (new)
+- `crates/capture-app/src/startup.rs` (rewritten around the Startup folder)
+- `crates/capture-app/src/cli.rs` (`parse`/`execute` split, three-state startup status)
+- `crates/capture-app/src/main.rs` (subsystem attribute, console lifecycle, dialog on fatal)
+- `crates/capture-app/Cargo.toml` (Com, Storage_FileSystem, Security features)
+- `setup.ps1`, `README.md`
+- The 2026-08-10 "Capture becomes an application" entry: its console and `HKCU\Run` decisions are
+  superseded here, not deleted. Read them for why they were right at the time.

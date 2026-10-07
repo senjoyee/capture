@@ -4,6 +4,8 @@
 //! and the list is short.
 
 use std::cell::RefCell;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::thread::JoinHandle;
 
@@ -43,6 +45,32 @@ pub enum HookError {
     ThreadGone,
 }
 
+/// Application processing cancellation is separate from the pure PTT machine.
+/// A generation survives completion races and new recordings; no stale job may paste.
+#[derive(Debug, Default)]
+pub struct ProcessingGate {
+    generation: AtomicU64,
+    active: AtomicBool,
+}
+impl ProcessingGate {
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+    pub fn is_current(&self, generation: u64) -> bool {
+        self.generation() == generation
+    }
+    pub fn finish(&self) {
+        self.active.store(false, Ordering::SeqCst);
+    }
+    pub fn cancel(&self) {
+        self.active.store(false, Ordering::SeqCst);
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+    pub fn begin(&self) {
+        self.active.store(true, Ordering::SeqCst);
+    }
+}
+
 thread_local! {
     /// The hook callback has no user-data parameter, so its state is thread-local. Only
     /// the hook thread ever touches this.
@@ -50,10 +78,12 @@ thread_local! {
 }
 
 struct HookState {
+    processing: Arc<ProcessingGate>,
     ptt: Ptt,
     binding: Binding,
     clock: Clock,
     actions: Sender<Action>,
+    tagged: Option<Sender<(Action, u64)>>,
     /// Whether the dictate key is physically down, so auto-repeat can be told from a
     /// fresh press.
     key_down: bool,
@@ -86,6 +116,15 @@ impl HookState {
     fn dispatch(&mut self, event: Event) {
         let now = self.clock.now();
         for action in self.ptt.handle(event, now) {
+            if matches!(
+                action,
+                Action::StartCapture | Action::Discard | Action::CloseAudioStream
+            ) {
+                self.processing.cancel();
+            }
+            if action == Action::StopAndProcess {
+                self.processing.begin();
+            }
             match action {
                 // The tap timer belongs to this thread's message loop, so it is performed
                 // here rather than forwarded. Spawning a thread per tap would put §4.4's
@@ -98,6 +137,9 @@ impl HookState {
                     // callback, which Windows will silently remove if it exceeds
                     // LowLevelHooksTimeout. The application thread does it on receipt; a
                     // channel hop costs well under a millisecond.
+                    if let Some(tx) = &self.tagged {
+                        let _ = tx.send((other, self.processing.generation()));
+                    }
                     let _ = self.actions.send(other);
                 }
             }
@@ -109,7 +151,12 @@ impl HookState {
         // SAFETY: a thread timer (null HWND) with no callback, so WM_TIMER is delivered to
         // this thread's message queue. Killed in kill_timer and on loop exit.
         let id = unsafe {
-            SetTimer(Some(HWND::default()), 0, DOUBLE_TAP_WINDOW.as_millis() as u32, None)
+            SetTimer(
+                Some(HWND::default()),
+                0,
+                DOUBLE_TAP_WINDOW.as_millis() as u32,
+                None,
+            )
         };
         if id != 0 {
             self.timer = Some((id, generation));
@@ -163,6 +210,14 @@ impl HookState {
         // intercepted only while the dictate key is physically held. While locked the
         // user's hands are free and they are working in the target application, where Esc
         // dismisses dialogs, closes menus and leaves vim insert mode.
+        if vk == Key::ESCAPE.0 && pressed && self.processing.active.load(Ordering::SeqCst) {
+            self.processing.cancel();
+            if let Some(tx) = &self.tagged {
+                let _ = tx.send((Action::Discard, self.processing.generation()));
+            }
+            let _ = self.actions.send(Action::Discard);
+            return true;
+        }
         if vk == Key::ESCAPE.0 && pressed && self.ptt.consumes_escape() {
             self.dispatch(Event::Cancel);
             return true;
@@ -230,7 +285,9 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     }
 
     let swallow = STATE.with(|s| {
-        s.borrow_mut().as_mut().is_some_and(|state| state.on_key(info.vkCode, pressed))
+        s.borrow_mut()
+            .as_mut()
+            .is_some_and(|state| state.on_key(info.vkCode, pressed))
     });
 
     if swallow {
@@ -245,6 +302,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
 /// An installed keyboard hook and the thread running its message loop.
 #[derive(Debug)]
 pub struct HotkeyHook {
+    processing: Arc<ProcessingGate>,
     thread: Option<JoinHandle<()>>,
     thread_id: u32,
 }
@@ -257,22 +315,48 @@ impl HotkeyHook {
     pub fn install(
         binding: Binding,
     ) -> Result<(Self, std::sync::mpsc::Receiver<Action>), HookError> {
+        Self::install_inner(binding, None)
+    }
+    pub fn install_tagged(
+        binding: Binding,
+    ) -> Result<(Self, std::sync::mpsc::Receiver<(Action, u64)>), HookError> {
+        let (tx, rx) = channel();
+        let (hook, _) = Self::install_inner(binding, Some(tx))?;
+        Ok((hook, rx))
+    }
+    fn install_inner(
+        binding: Binding,
+        tagged: Option<Sender<(Action, u64)>>,
+    ) -> Result<(Self, std::sync::mpsc::Receiver<Action>), HookError> {
         let (actions, rx) = channel();
         let (ready, ready_rx) = channel();
+        let processing = Arc::new(ProcessingGate::default());
+        let thread_processing = processing.clone();
 
         let thread = std::thread::Builder::new()
             .name("capture-hotkey-hook".into())
-            .spawn(move || hook_thread(binding, actions, ready))
+            .spawn(move || hook_thread(binding, actions, ready, thread_processing, tagged))
             .map_err(|e| HookError::Install(e.to_string()))?;
 
         match ready_rx.recv() {
-            Ok(Ok(thread_id)) => Ok((Self { thread: Some(thread), thread_id }, rx)),
+            Ok(Ok(thread_id)) => Ok((
+                Self {
+                    thread: Some(thread),
+                    thread_id,
+                    processing,
+                },
+                rx,
+            )),
             Ok(Err(e)) => {
                 let _ = thread.join();
                 Err(e)
             }
             Err(_) => Err(HookError::ThreadGone),
         }
+    }
+
+    pub fn processing_gate(&self) -> Arc<ProcessingGate> {
+        self.processing.clone()
     }
 
     /// Feed an event in from outside the hook: pause and resume from the tray, or a
@@ -313,6 +397,8 @@ fn hook_thread(
     binding: Binding,
     actions: Sender<Action>,
     ready: Sender<Result<u32, HookError>>,
+    processing: Arc<ProcessingGate>,
+    tagged: Option<Sender<(Action, u64)>>,
 ) {
     // SAFETY: WH_KEYBOARD_LL takes a null module handle and a zero thread id to hook the
     // whole session. The hook is uninstalled before this function returns.
@@ -326,6 +412,8 @@ fn hook_thread(
 
     STATE.with(|s| {
         *s.borrow_mut() = Some(HookState {
+            processing,
+            tagged,
             ptt: Ptt::new(),
             binding,
             clock: Clock::new(),
@@ -437,6 +525,8 @@ mod tests_support {
     ) -> (HookState, Receiver<Action>) {
         let (actions, rx) = channel();
         let state = HookState {
+            processing: Arc::new(ProcessingGate::default()),
+            tagged: None,
             ptt: Ptt::new(),
             binding,
             clock: Clock::new(),
@@ -482,6 +572,37 @@ mod tests {
     use crate::ptt::State;
     use std::sync::mpsc::Receiver;
 
+    #[test]
+    fn processing_escape_invalidates_the_job_before_discard_is_received() {
+        let (mut s, rx) = default_state();
+        s.processing.begin();
+        let token = s.processing.generation();
+        assert!(s.on_key(Key::ESCAPE.0, true));
+        assert!(!s.processing.is_current(token));
+        assert_eq!(rx.try_recv(), Ok(Action::Discard));
+        assert!(
+            !s.on_key(Key::ESCAPE.0, true),
+            "idle Esc must pass through again"
+        );
+        assert!(!s.on_key(Key::ESCAPE.0, false));
+    }
+
+    #[test]
+    fn queued_actions_carry_their_own_generation_instead_of_the_latest_job_token() {
+        let (mut s, _) = default_state();
+        let (tx, rx) = channel();
+        s.tagged = Some(tx);
+        s.dispatch(Event::KeyDown);
+        let (action, first) = rx.recv().unwrap();
+        assert_eq!(action, Action::StartCapture);
+        s.processing.begin();
+        assert!(s.on_key(Key::ESCAPE.0, true));
+        let (action, cancelled) = rx.recv().unwrap();
+        assert_eq!(action, Action::Discard);
+        assert_ne!(first, cancelled);
+        assert!(!s.processing.is_current(first));
+    }
+
     /// The tests that matter here are about what the hook swallows. Timer arming is a
     /// `SetTimer` call, which needs the message loop; these drive `on_key` directly and
     /// assert on decisions and on emitted actions.
@@ -499,7 +620,10 @@ mod tests {
     #[test]
     fn the_dictate_binding_is_swallowed_on_both_edges_and_starts_a_capture() {
         let (mut s, rx) = default_state();
-        assert!(s.on_key(Key::SPACE.0, true), "the binding must not reach the focused app");
+        assert!(
+            s.on_key(Key::SPACE.0, true),
+            "the binding must not reach the focused app"
+        );
         assert_eq!(rx.try_recv(), Ok(Action::StartCapture));
         assert_eq!(s.ptt.state(), State::Holding);
 
@@ -557,7 +681,10 @@ mod tests {
         while rx.try_recv().is_ok() {}
         assert_eq!(s.ptt.state(), State::Locked);
 
-        assert!(!s.on_key(Key::ESCAPE.0, true), "Esc must reach the focused application");
+        assert!(
+            !s.on_key(Key::ESCAPE.0, true),
+            "Esc must reach the focused application"
+        );
         assert!(rx.try_recv().is_err(), "and must not cancel the dictation");
         assert_eq!(s.ptt.state(), State::Locked);
     }
@@ -577,8 +704,15 @@ mod tests {
         // Hold-RightCtrl is the comfortable ergonomic §7.8 wants, but RightCtrl is still
         // a modifier for everything else the user does. Swallowing it would break Ctrl+C.
         let (mut s, rx) = state_with(Binding::new(Key::RIGHT_CONTROL, Modifiers::NONE), true);
-        assert!(!s.on_key(Key::RIGHT_CONTROL.0, true), "must reach the focused app");
-        assert_eq!(rx.try_recv(), Ok(Action::StartCapture), "but still starts a capture");
+        assert!(
+            !s.on_key(Key::RIGHT_CONTROL.0, true),
+            "must reach the focused app"
+        );
+        assert_eq!(
+            rx.try_recv(),
+            Ok(Action::StartCapture),
+            "but still starts a capture"
+        );
     }
 
     #[test]
@@ -653,7 +787,10 @@ mod resume_tests {
         assert_eq!(s.ptt.state(), State::Idle);
 
         for _ in 0..10 {
-            assert!(s.on_key(Key::SPACE.0, true), "still swallowed, so it cannot leak");
+            assert!(
+                s.on_key(Key::SPACE.0, true),
+                "still swallowed, so it cannot leak"
+            );
         }
         assert!(rx.try_recv().is_err(), "but must not start a recording");
         assert_eq!(s.ptt.state(), State::Idle);
@@ -668,7 +805,10 @@ mod resume_tests {
         assert!(s.on_key(Key::SPACE.0, true));
         assert!(rx.try_recv().is_err(), "the held-over press drives nothing");
 
-        assert!(s.on_key(Key::SPACE.0, false), "the release clears the suppression");
+        assert!(
+            s.on_key(Key::SPACE.0, false),
+            "the release clears the suppression"
+        );
         assert!(rx.try_recv().is_err(), "and is not a logical KeyUp either");
 
         assert!(s.on_key(Key::SPACE.0, true), "a genuine fresh press");

@@ -11,8 +11,10 @@
 //! no async runtime. **There is no retry.** Deterministic text is already valid; a second
 //! attempt would double the worst case that G1 is budgeting against.
 //!
-//! Cost, stated: `Esc` cannot abort mid-refine. Same limitation `Transcribing` already
-//! documents on the overlay.
+//! The application runs this blocking operation on its processing worker. Esc invalidates
+//! its generation immediately, preventing delivery; the in-flight HTTP request finishes
+//! within its existing timeout; cancellation stops later work rather than terminating
+//! a synchronous HTTP call inside the provider client.
 
 use std::time::Duration;
 
@@ -77,9 +79,7 @@ pub struct RefineRequest<'a> {
 /// Why a refine call did not produce usable text.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RefineError {
-    #[error(
-        "no API key. Set AZURE_API_KEY; Capture never stores it (charter invariant 11)"
-    )]
+    #[error("no API key. Set AZURE_API_KEY; Capture never stores it (charter invariant 11)")]
     MissingKey,
     #[error("network error: {0}")]
     Network(String),
@@ -124,12 +124,18 @@ pub struct ScriptedRefiner {
 impl ScriptedRefiner {
     #[must_use]
     pub fn returns(text: impl Into<String>) -> Self {
-        Self { label: "scripted", reply: Ok(text.into()) }
+        Self {
+            label: "scripted",
+            reply: Ok(text.into()),
+        }
     }
 
     #[must_use]
     pub fn fails(err: RefineError) -> Self {
-        Self { label: "scripted", reply: Err(err) }
+        Self {
+            label: "scripted",
+            reply: Err(err),
+        }
     }
 }
 
@@ -256,7 +262,13 @@ mod tests {
     #[test]
     fn empty_signals_report_as_none() {
         assert!(!RefineSignals::default().any());
-        assert!(RefineSignals { filler: true, ..RefineSignals::default() }.any());
+        assert!(
+            RefineSignals {
+                filler: true,
+                ..RefineSignals::default()
+            }
+            .any()
+        );
     }
 
     #[test]

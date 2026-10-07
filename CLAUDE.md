@@ -21,16 +21,29 @@ crates/capture-app/             the shipped binary — produces `capture.exe`
                                 for the same reason it left capture-core at phase 3. An
                                 example only runs under cargo, in a checkout, in a terminal;
                                 a tray utility has to survive a double-click and a login.
-                                NOTE: keeps its console deliberately — the latency summary
-                                has nowhere else to go until phase 7. See module docs.
+                                GUI subsystem since 2026-08-15 — no console at login. See
+                                console.rs; the reversal is recorded in DECISIONS.md.
+  src/console.rs                whether this run has a terminal, and getting one when it
+                                needs one. Attach the parent's, or allocate; --set-key
+                                always allocates its own, because a shell reading the same
+                                keyboard while a key is pasted is a race, not a tidiness
+                                question. Fatal errors reach a dialog when there is no
+                                console — at a login there is nowhere else to say it.
   src/tray.rs                   notification-area icon, own thread + message loop. NOT on
                                 the hook's loop: that module is the audit surface, and this
                                 is UI. Window is hidden but not HWND_MESSAGE — message-only
                                 windows miss the TaskbarCreated broadcast.
-  src/startup.rs                launch at login, HKCU Run key. HKCU never HKLM; visible and
-                                switchable off in Task Manager's Startup tab, deliberately.
-  src/cli.rs                    --set-key, --install-startup, --status. Run and exit, before
-                                anything opens a mic or hooks the keyboard.
+  src/startup.rs                launch at login, a Startup-folder shortcut (IShellLinkW).
+                                Was the HKCU Run key until the value twice vanished on a
+                                managed machine while another app's shortcut survived; read
+                                the module docs before "simplifying" it back. The registry
+                                code is kept for REMOVAL only — two registrations means two
+                                copies at one login.
+  src/single.rs                 one Capture per logon session, a named mutex. Two copies
+                                means two keyboard hooks and every dictation injected twice.
+  src/cli.rs                    --set-key, --install-startup, --status. parse() decides what
+                                the run needs from a terminal; execute() does the work. Run
+                                and exit, before anything opens a mic or hooks the keyboard.
 crates/capture-core/            the headless core — invariant 15, no UI dependency
   src/time.rs                   Millis + Clock. The state machine takes Millis so property
                                 tests synthesise timelines without sleeping.

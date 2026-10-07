@@ -863,7 +863,10 @@ mod tests {
         let cx = (((paste.left + paste.right) / 2.0) * 1.25) as i32;
         let cy = (((paste.top + paste.bottom) / 2.0) * 1.25) as i32;
         assert_eq!(state.hit_test(cx, cy, 120), Some(Hit::PasteAnyway), "fresh at 125%");
-        assert_eq!(state.hit_test(cx, cy, 96), None, "stale at 125% misses at the centre");
+        // With a worded Discard button the stale coordinate can now hit the
+        // neighboring control instead of empty space. Both are incorrect; fresh DPI
+        // must be used to identify the control the user actually clicked.
+        assert_ne!(state.hit_test(cx, cy, 96), Some(Hit::PasteAnyway), "stale at 125% targets the wrong place");
     }
 
     /// The anchor choice, pinned without a window, a monitor or a scaling change — which is

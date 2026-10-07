@@ -146,6 +146,43 @@ function Update-PathInThisProcess {
     }
 }
 
+# Run capture.exe and come back with its exit code and what it printed.
+#
+# This is not ceremony. Capture is a GUI-subsystem program - it has no console window unless
+# it asks for one, which is what keeps a black window off the screen at every login. The
+# consequence here is that `& capture.exe --status` does NOT work: PowerShell neither waits
+# for a GUI program nor captures what it writes, so the call returns instantly with nothing,
+# and every check in this script that reads the output would silently see an empty string.
+# Start-Process with an explicit redirection waits and captures, so it is used for all of it.
+#
+# -Interactive is for --set-key. It deliberately does not redirect: the program needs a
+# console of its own to read the key from, and a redirected stdin would take that away.
+function Invoke-Capture {
+    param(
+        [string[]] $CaptureArgs,
+        [switch] $Interactive
+    )
+
+    $outFile = Join-Path $env:TEMP ("capture-setup-" + [guid]::NewGuid().ToString('N') + ".txt")
+    try {
+        if ($Interactive) {
+            $proc = Start-Process -FilePath $script:exePath -ArgumentList $CaptureArgs -Wait -PassThru
+            $text = @()
+        } else {
+            $proc = Start-Process -FilePath $script:exePath -ArgumentList $CaptureArgs `
+                -NoNewWindow -Wait -PassThru -RedirectStandardOutput $outFile
+            if (Test-Path $outFile) {
+                $text = @(Get-Content -Path $outFile -Encoding UTF8)
+            } else {
+                $text = @()
+            }
+        }
+        return [pscustomobject]@{ ExitCode = $proc.ExitCode; Output = $text }
+    } finally {
+        if (Test-Path $outFile) { Remove-Item $outFile -Force -ErrorAction SilentlyContinue }
+    }
+}
+
 function Test-Administrator {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $principal = New-Object Security.Principal.WindowsPrincipal($identity)
@@ -395,7 +432,7 @@ if (-not (Test-Path $exePath)) {
 Write-Step "Your Azure key"
 
 # --status is read-only and prints no part of the key. It is the right probe.
-$status = & $exePath --status 2>&1
+$status = (Invoke-Capture -CaptureArgs @('--status')).Output
 $keyLine = $status | Where-Object { $_ -match '^\s*key\s' }
 # A null $keyLine must not read as "stored": -notmatch against nothing returns true, which
 # would skip the key step on a machine that has no key at all.
@@ -410,12 +447,16 @@ if ($keyStored) {
     Write-Info "Capture needs your Azure key. It is a long line of letters and numbers."
     Write-Info "Have it on your clipboard, ready to paste."
     Write-Info ""
-    Write-Info "Nothing will appear on screen while you paste. That is deliberate: it keeps"
-    Write-Info "the key out of this window's history. Paste it and press Enter."
+    Write-Info "A small black window is about to open. Paste the key in THAT window and"
+    Write-Info "press Enter. Nothing will appear on screen as you paste; that is deliberate,"
+    Write-Info "and it is what keeps the key out of any window's history."
+    Write-Info ""
+    Write-Info "It opens a window of its own rather than using this one so that nothing else"
+    Write-Info "is reading the keyboard while a password is being typed into it."
     Write-Host ""
 
-    & $exePath --set-key
-    if ($LASTEXITCODE -ne 0) {
+    $setKey = Invoke-Capture -CaptureArgs @('--set-key') -Interactive
+    if ($setKey.ExitCode -ne 0) {
         Stop-With -Problem "The key was not stored." -WhatToDo @(
             "Make sure you copied the whole key, with no spaces at either end.",
             "Run this script again to try once more.",
@@ -462,13 +503,16 @@ if ($NoStartup) {
     Write-Host ""
 
     if (Ask-YesNo -Question "Start Capture when you log in?") {
-        & $exePath --install-startup
-        if ($LASTEXITCODE -ne 0) {
+        $install = Invoke-Capture -CaptureArgs @('--install-startup')
+        if ($install.ExitCode -ne 0) {
             Write-Action "That did not work. You can do it later with: capture.exe --install-startup"
+            foreach ($line in $install.Output) { Write-Info ([string]$line) }
         } else {
             Write-Ok "Capture will start when you log in"
+            foreach ($line in $install.Output) { Write-Info ([string]$line) }
             Write-Info "Note: this remembers where capture.exe is right now. If you move or"
-            Write-Info "delete the target folder, it stops starting, silently."
+            Write-Info "delete the target folder, Capture stops starting. Running --status"
+            Write-Info "afterwards says BROKEN rather than off, so the cause is findable."
         }
     } else {
         Write-Info "Skipped. Run capture.exe --install-startup whenever you change your mind."
@@ -481,7 +525,7 @@ Write-Host ""
 Write-Host ("=" * 70) -ForegroundColor DarkGray
 Write-Host "Where things stand" -ForegroundColor White
 Write-Host ""
-& $exePath --status
+foreach ($line in (Invoke-Capture -CaptureArgs @('--status')).Output) { Write-Host ([string]$line) }
 Write-Host ""
 
 if ($CheckOnly) {
@@ -495,11 +539,15 @@ Write-Host "Done. To use Capture:" -ForegroundColor Green
 Write-Host ""
 Write-Host "  1. Start it:  " -NoNewline; Write-Host $exePath -ForegroundColor White
 Write-Host "  2. Look for a blue microphone next to the clock. That icon is the program."
+Write-Host "     Nothing else appears: no window, no terminal. That is correct."
 Write-Host "  3. Click into anything you can type in."
 Write-Host "  4. Hold Ctrl+Shift+W, speak, and let go. Your words appear."
 Write-Host ""
 Write-Host "  Right-click the microphone icon to pause it or quit."
 Write-Host "  Pause it before typing a password. It turns grey while paused."
+Write-Host ""
+Write-Host "  Only one copy runs at a time. Starting it again when it is already running"
+Write-Host "  does nothing, on purpose."
 Write-Host ""
 Write-Host "  README.md has the rest, including what to do when something is wrong."
 Write-Host ""

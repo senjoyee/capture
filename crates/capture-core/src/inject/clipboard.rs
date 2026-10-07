@@ -36,8 +36,8 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HANDLE, HGLOBAL};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, CountClipboardFormats, EmptyClipboard, EnumClipboardFormats,
-    GetClipboardData, OpenClipboard, SetClipboardData,
+    CloseClipboard, CountClipboardFormats, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
+    OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
     GLOBAL_ALLOC_FLAGS, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
@@ -100,7 +100,10 @@ struct SavedFormat {
 
 /// Put `text` on the clipboard, send Ctrl+V, wait for it to land, and restore whatever was
 /// on the clipboard before.
-pub(super) fn paste(text: &str) -> Result<(), InjectError> {
+pub(super) fn paste(
+    text: &str,
+    before_send: &dyn Fn() -> Result<(), InjectError>,
+) -> Result<(), InjectError> {
     let saved = with_clipboard(save_all)?;
 
     with_clipboard(|| {
@@ -109,12 +112,14 @@ pub(super) fn paste(text: &str) -> Result<(), InjectError> {
         set_text(text)
     })?;
 
-    send_paste_keystroke()?;
-    std::thread::sleep(PASTE_SETTLE);
+    let sent = before_send().and_then(|()| send_paste_keystroke());
+    if sent.is_ok() {
+        std::thread::sleep(PASTE_SETTLE);
+    }
 
     // Restore even if the paste appeared not to land. Leaving the user's clipboard
     // replaced by their dictation is a worse failure than a missed paste.
-    let _ = with_clipboard(|| {
+    let restored = with_clipboard(|| {
         // SAFETY: the clipboard is open and owned by this thread.
         unsafe { EmptyClipboard() }.map_err(err)?;
         for entry in &saved {
@@ -123,6 +128,8 @@ pub(super) fn paste(text: &str) -> Result<(), InjectError> {
         Ok(())
     });
 
+    sent?;
+    restored?;
     Ok(())
 }
 
@@ -203,7 +210,9 @@ fn put_global(format: u32, bytes: &[u8]) -> Result<(), InjectError> {
     // SAFETY: freshly allocated handle; unlocked below.
     let ptr = unsafe { GlobalLock(hglobal) };
     if ptr.is_null() {
-        return Err(InjectError::Failed("could not lock clipboard memory".into()));
+        return Err(InjectError::Failed(
+            "could not lock clipboard memory".into(),
+        ));
     }
     // SAFETY: `ptr` is valid for the allocated length, which is `bytes.len()`.
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len()) };
@@ -259,7 +268,13 @@ fn key(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
-            ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 },
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
         },
     }
 }

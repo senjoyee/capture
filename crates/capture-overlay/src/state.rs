@@ -402,7 +402,7 @@ const PASTE_WIDTH_DIP: f32 = 108.0;
 /// a glyph: a circular-arrow icon beside a `✕` reads as a pair of decorations, and this is
 /// the one control in the product that stands between the user and speaking again.
 const RETRY_WIDTH_DIP: f32 = 76.0;
-const DISMISS_WIDTH_DIP: f32 = 34.0;
+const DISMISS_WIDTH_DIP: f32 = 72.0;
 /// `Preview`'s two controls are both labelled words rather than a word and a glyph, because
 /// the choice they present is symmetrical: neither accepting nor discarding is the obvious
 /// default, and a bare `✕` next to `Accept` would imply one.
@@ -500,7 +500,7 @@ impl OverlayState {
     /// where the dismiss is the only worded thing in reach. See `render`'s `draw_controls`.
     #[must_use]
     pub fn dismiss_is_a_choice(&self) -> bool {
-        matches!(self, OverlayState::Preview { .. })
+        matches!(self, OverlayState::Preview { .. } | OverlayState::Blocked { .. } | OverlayState::Failed { retryable: true, .. })
     }
 
     /// The area the transcript is drawn into, for [`OverlayState::Preview`].
@@ -903,14 +903,13 @@ mod tests {
     }
 
     #[test]
-    fn failure_dismisses_rather_than_discards() {
-        // The label test. `Preview` asks the user to choose between two actions, so its
-        // dismiss is worded; `Failed` reports something that already went wrong, and
-        // "Discard" on it would name a decision nobody made.
+    fn saved_work_labels_its_destructive_control_as_discard() {
+        // Pending audio or text is durable now. Deletion is explicit and worded;
+        // a status-only error with nothing saved still uses the close affordance.
         assert!(preview().dismiss_is_a_choice());
-        assert!(!failed(true).dismiss_is_a_choice());
+        assert!(failed(true).dismiss_is_a_choice());
         assert!(!failed(false).dismiss_is_a_choice());
-        assert!(!blocked(false).dismiss_is_a_choice());
+        assert!(blocked(false).dismiss_is_a_choice());
     }
 
     #[test]

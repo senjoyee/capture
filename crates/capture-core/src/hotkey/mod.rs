@@ -53,4 +53,4 @@ mod binding;
 pub use binding::{Binding, Key, Modifiers};
 
 #[cfg(windows)]
-pub use hook::{HotkeyHook, HookError};
+pub use hook::{HookError, HotkeyHook, ProcessingGate};

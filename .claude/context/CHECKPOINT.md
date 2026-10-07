@@ -1,4 +1,37 @@
 # Session checkpoint
+_Updated: 2026-08-15 (sixteenth session — silent at login) — main_
+
+_**THE SIXTEENTH SESSION IS THE CURRENT TRUTH. Read this block before anything below it.**_
+
+_The user rebooted, met Capture's console window, and asked for a tray icon and nothing else —
+"just like Meeting Scribe silently". Three things shipped, all verified on hardware:_
+1. _**`capture.exe` is now a GUI-subsystem binary.** No console at login. `console.rs` acquires
+   one for setup commands, for `--set-key` (its own window — a shell reading the same keyboard is
+   a race), and for `--console`. Started from a terminal it still attaches and prints everything,
+   so `cargo run` and the latency summary are unchanged._
+2. _**Launch at login is a Startup-folder shortcut, not the `Run` key.** The `Run` value had
+   vanished **again** by 08-15. Decisive new evidence: **Whispr's `Run` value survived**, which
+   kills the fifteenth session's "unsigned exe under `C:\GenAI` gets swept" theory. Meeting
+   Scribe's Startup-folder `.lnk` also survived. Registry code kept for removal only._
+3. _**One Capture per logon session** (named mutex, `single.rs`). Necessary the moment (2)
+   started working: two copies inject every dictation twice._
+
+_**Tests 405 → 414, all green. Clippy back to the six pre-existing warnings.** Full rationale in
+`DECISIONS.md`, 2026-08-15. `CLAUDE.md`'s structure map is updated. `README.md` and `setup.ps1`
+both updated — `setup.ps1` **must** call the exe through `Start-Process -Wait
+-RedirectStandardOutput`, because `& capture.exe --status` on a GUI-subsystem binary neither waits
+nor captures and silently returns nothing._
+
+_**The one thing not verified from here:** whether a setup command's output is *visible* when
+typed by hand in an interactive terminal. Redirected capture is proven; the attach-to-parent case
+writes to the console buffer, which the tool harness cannot see. Ask the user to run
+`target\release\capture.exe --status` in a PowerShell window and say whether they see two lines._
+
+---
+
+_Everything below is the fifteenth session and earlier. Where it disagrees with the block above,
+the block above wins._
+
 _Updated: 2026-08-10 (fifteenth session — icons, README, first push) — main_
 
 _**Capture is now a real program, and the manual test passed.** `capture.exe` stores its key in
@@ -151,7 +184,34 @@ Full record: `DECISIONS.md`, 2026-08-10, "A microphone icon of its own". Short f
 
 ---
 
-## Files touched this session
+## Files touched — SIXTEENTH session (2026-08-15, silent at login). UNCOMMITTED.
+- `crates\capture-app\src\console.rs` — **new.** `Need` (Incidental/Output/Secret) + `Console`.
+  Attach parent console, or allocate; binds CONOUT$/CONIN$ by hand for streams that had no
+  handle at start; `fatal()` falls back to a `MessageBoxW` when there is no console at all.
+- `crates\capture-app\src\single.rs` — **new.** Named mutex `Local\Capture-<guid>`. Public
+  `acquire()`; private `acquire_named()` exists **only** so tests do not fight the real running
+  tray copy for the real name.
+- `crates\capture-app\src\startup.rs` — **rewritten** around `IShellLinkW`/`IPersistFile` +
+  `SHGetKnownFolderPath(FOLDERID_Startup)`. `current()` now returns `Registration`
+  (`shortcut: Option<Shortcut>`, `legacy_run: Option<String>`) with `will_start()`. Registry
+  submodule kept with `get`/`remove` and **no `set`**.
+- `crates\capture-app\src\cli.rs` — `dispatch` split into `parse` (pure) + `execute`.
+  `Command::Run{..,console}` and `Command::Setup(Setup)`. `console_need()` maps command → console.
+  `--console` added to help. `status()` reports on/BROKEN/off plus a legacy-`Run` warning.
+- `crates\capture-app\src\main.rs` — `#![cfg_attr(windows, windows_subsystem = "windows")]`;
+  `main` parses → inits console → runs setup and exits, or takes the single-instance lock and
+  calls `run(force_preview, deployment)`.
+- `crates\capture-app\Cargo.toml` — added `Win32_System_Com`, `Win32_Storage_FileSystem`,
+  `Win32_Security`.
+- `setup.ps1` — new `Invoke-Capture` helper wrapping `Start-Process -Wait`; all four `& $exePath`
+  call sites converted. Still pure ASCII (checked byte-by-byte).
+- `README.md` — "The whole thing on one screen" table at the top; step 4 documents the separate
+  key window; step 7 rewritten for the shortcut; "Seeing what it is doing" section; three new
+  troubleshooting rows and a note about the setting disappearing on managed machines.
+- `CLAUDE.md` — structure map updated (`console.rs`, `single.rs`, revised `main.rs`/`startup.rs`).
+- `.ai-workflow\DECISIONS.md` — new entry, 2026-08-15.
+
+## Files touched — fifteenth session and earlier
 - `C:\GenAI\capture\crates\capture-app\` — **new crate.** `Cargo.toml`, `src/main.rs` (moved from
   `capture-overlay/examples/dictate.rs`), `src/tray.rs`, `src/startup.rs`, `src/cli.rs`.
 - `C:\GenAI\capture\crates\capture-core\src\secret.rs` — **new.** The only place that knows how a
@@ -182,7 +242,14 @@ Full record: `DECISIONS.md`, 2026-08-10, "A microphone icon of its own". Short f
 ---
 
 ## Working commands
-- `cargo test --workspace` — **405 tests** is the baseline to protect.
+- `cargo test --workspace` — **414 tests** is the baseline to protect (405 before 2026-08-15).
+- `target\release\capture.exe --console` — run with a terminal, for the latency summary. Quit the
+  tray copy first, or the new one exits as a duplicate.
+- `cargo test -p capture-app -- --ignored startup_round_trip` — real Startup-folder round trip.
+- **Calling the exe from PowerShell**: `& capture.exe --status` returns nothing now. Use
+  `Start-Process -NoNewWindow -Wait -PassThru -RedirectStandardOutput <file>`.
+- **Stop the running copy before `cargo build --release`**, or the link fails with `Access is
+  denied (os error 5)` on `capture.exe`. `Stop-Process -Name capture -Force`.
 - `powershell -ExecutionPolicy Bypass -File crates\capture-app\assets\make-icons.ps1` — redraws both
   icons plus `preview.png` (a contact sheet: both icons, both taskbar colours, true 16-pixel size
   and magnified). **Rebuild afterwards or the change does not reach the binary.**
@@ -204,6 +271,31 @@ Full record: `DECISIONS.md`, 2026-08-10, "A microphone icon of its own". Short f
 ---
 
 ## Errors and resolutions
+
+**Sixteenth session:**
+- `error: failed to remove file 'target\release\capture.exe' ... Access is denied. (os error 5)`
+  → the tray copy is running and holds its own exe. `Stop-Process -Name capture -Force` first.
+  **This now happens on every release build**, because Capture starts at login.
+- `no method named 'cast' found for struct 'IShellLinkW'` → not a missing API. `cast` comes from
+  `windows::core::Interface`, which must be in scope.
+- `assertion failed: first.is_some()` in `single::tests` → **the test was wrong, not the code.**
+  It took the real mutex name, which the actually-running tray copy already held, so it failed on
+  exactly the machines where the feature works. Fixed with a test-only name, same shape as
+  `startup`'s `CaptureTestOnly`.
+- `call to 'std::mem::drop' with a value that does not implement 'Drop'` (clippy) → `Instance`
+  has no `Drop` on purpose; the kernel frees the mutex at process exit. Deleted the `drop()` calls
+  and said so in a comment.
+- **`& capture.exe --status` from PowerShell returns nothing and `$out.Count` is 0.** Not a bug:
+  PowerShell neither waits for nor captures a GUI-subsystem process. Use `Start-Process
+  -NoNewWindow -Wait -PassThru -RedirectStandardOutput <file>`. **This silently breaks any script
+  that parses the output**, which is why `setup.ps1` grew `Invoke-Capture`.
+- `Get-Content` showing `â€”` for an em dash → PowerShell reading UTF-8 as ANSI. Pass
+  `-Encoding UTF8`. Not a program fault.
+- A bash heredoc (`cat >> file <<'EOF'`) with a long markdown body failed with
+  `unexpected EOF while looking for matching '`. Wrote the body with the `Write` tool to the
+  scratchpad and `cat`-appended it instead. **Prefer that for long appends.**
+
+**Earlier sessions:**
 - `error: linking with link.exe failed: exit code: 1104` → the app or an example was still running
   and holding its own .exe. Use `--lib`, or close it. **Not a code failure.**
 - `warning: unsafe block missing a safety comment` (clippy `undocumented_unsafe_blocks`) → the
@@ -245,6 +337,26 @@ Full record: `DECISIONS.md`, 2026-08-10, "A microphone icon of its own". Short f
 ---
 
 ## Constraints and gotchas
+
+**Sixteenth session:**
+- **`capture.exe` has no console unless it asks for one.** Any new `println!` on the dictation
+  path reaches nobody at a login. That is fine for progress chatter and wrong for anything the
+  user must act on — those go through `Console::fatal` (dialog) or the overlay.
+- **Rust's std treats a write to an absent stdout as a successful write of zero bytes**, so a
+  GUI-subsystem binary does not panic on `println!`. Confirmed by the process staying alive when
+  launched from the Startup shortcut. Do not "fix" this with `windows_subsystem` removal.
+- **`GetLastError` is `unsafe` in `windows` 0.62.2.**
+- **`--set-key` opens its own console window** when stdin is not a pipe. Deliberate: a
+  GUI-subsystem process returns the shell its prompt immediately, so attaching to the parent
+  would leave two readers on one keyboard while an API key is pasted. Piped form is unchanged.
+- **UNVERIFIED, and it is the open question for the user:** whether setup-command output is
+  *visible* when typed by hand in an interactive terminal. Redirected capture is proven; the
+  attach-to-parent case writes to the console screen buffer, which the tool harness cannot read.
+  If the user reports seeing nothing, the fix is to make `Need::Output` always allocate its own
+  console and pause.
+- **The working tree is UNCOMMITTED.** The user was asked and has not yet said yes.
+
+**All sessions:**
 - **Repo follows a strict invariant list in `CLAUDE.md`.** Read it before touching audio, injection
   or model-config code. Violations are the highest-severity bugs available.
 - **Invariant 7:** no model ID, endpoint URL or price outside `stt/models.rs`.
@@ -320,7 +432,29 @@ Full record: `DECISIONS.md`, 2026-08-10, "A microphone icon of its own". Short f
 
 ## Next action
 
-**THE LIVE FINDING: `--install-startup` does not stick on this machine.**
+**THE SINGLE NEXT STEP: wait for the user's answer to one question, then commit.**
+
+They were asked to run `target\release\capture.exe --status` in a PowerShell window and say
+whether the status lines appear on screen.
+- **If yes** — nothing more to do there. Commit the sixteenth session's work (see "Files touched
+  — SIXTEENTH session"; `console.rs` and `single.rs` are untracked). Nothing has been pushed.
+- **If no** — the output is going somewhere nobody reads. Change `console::imp::init`'s
+  `Need::Output` arm to allocate its own console instead of attaching to the parent, which makes
+  every setup command open a small window that pauses on exit. `setup.ps1` is unaffected either
+  way, because it redirects explicitly.
+
+They may also want a second reboot as final proof: log out and back in, and confirm a tray icon
+with no window. The Startup shortcut is installed and points at the current build.
+
+---
+
+**RESOLVED IN THE SIXTEENTH SESSION — see the block at the top of this file.** The finding below
+was correct about the symptom and wrong about the cause: Whispr's `Run` value survived the same
+period, so it was not a sweep of unsigned exes under `C:\GenAI`. Launch at login is now a
+Startup-folder shortcut. Keep the text below as the evidence trail; do not act on its
+instructions.
+
+**THE (HISTORICAL) LIVE FINDING: `--install-startup` does not stick on this machine.**
 
 The user ran `--install-startup` on 08-10 and **both they and `--status` confirmed it on**. Roughly
 an hour later `HKCU\...\Run` had **no Capture value at all**. Nothing in this session removes it:

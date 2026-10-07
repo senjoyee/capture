@@ -42,6 +42,8 @@ pub enum TrayCommand {
     Resume,
     /// Shut down: uninstall the hook, close the microphone, exit.
     Quit,
+    /// Select a saved recording; the next hotkey binds its fresh destination.
+    Recover,
 }
 
 /// A live tray icon. Dropping it removes the icon and stops its thread.
@@ -110,6 +112,7 @@ mod imp {
     /// Menu command ids. Any non-zero value works; these are just distinct.
     const ID_PAUSE: usize = 1;
     const ID_QUIT: usize = 2;
+    const ID_RECOVER: usize = 3;
 
     /// One icon per process, so a fixed id is fine.
     const ICON_ID: u32 = 1;
@@ -176,13 +179,21 @@ mod imp {
             load_small_icon(instance, IDI_CAPTURE),
             load_small_icon(instance, IDI_CAPTURE_PAUSED),
         ) {
-            return Icons { running, paused, owned: true };
+            return Icons {
+                running,
+                paused,
+                owned: true,
+            };
         }
 
         // SAFETY: a null instance with a system icon id loads a shared icon needing no
         // cleanup — which is exactly what `owned: false` records.
         let stock = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default();
-        Icons { running: stock, paused: stock, owned: false }
+        Icons {
+            running: stock,
+            paused: stock,
+            owned: false,
+        }
     }
 
     pub(super) fn destroy_icons(icons: Icons) {
@@ -259,7 +270,10 @@ mod imp {
             .map_err(|e| e.to_string())?;
 
         match ready_rx.recv() {
-            Ok(Ok(thread_id)) => Ok(Tray { thread_id, thread: Some(thread) }),
+            Ok(Ok(thread_id)) => Ok(Tray {
+                thread_id,
+                thread: Some(thread),
+            }),
             Ok(Err(e)) => {
                 let _ = thread.join();
                 Err(e)
@@ -336,7 +350,12 @@ mod imp {
         }
 
         STATE.with(|s| {
-            *s.borrow_mut() = Some(TrayState { hwnd, commands, paused: false, taskbar_created });
+            *s.borrow_mut() = Some(TrayState {
+                hwnd,
+                commands,
+                paused: false,
+                taskbar_created,
+            });
         });
 
         // SAFETY: reading this thread's own id.
@@ -451,15 +470,23 @@ mod imp {
         }
 
         // SAFETY: creates an empty popup menu, destroyed below on every path.
-        let Ok(menu) = (unsafe { CreatePopupMenu() }) else { return };
+        let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
+            return;
+        };
 
-        let toggle = wide(if paused { "Resume dictation" } else { "Pause dictation" });
+        let toggle = wide(if paused {
+            "Resume dictation"
+        } else {
+            "Pause dictation"
+        });
         let quit = wide("Quit Capture");
+        let recover = wide("Recover next saved recording?");
 
         // SAFETY: `menu` is a live menu and the strings outlive the AppendMenuW calls —
         // AppendMenuW copies the text.
         unsafe {
             let _ = AppendMenuW(menu, MF_STRING, ID_PAUSE, PCWSTR(toggle.as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, ID_RECOVER, PCWSTR(recover.as_ptr()));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, ID_QUIT, PCWSTR(quit.as_ptr()));
         }
@@ -503,6 +530,7 @@ mod imp {
             ID_PAUSE if paused => TrayCommand::Resume,
             ID_PAUSE => TrayCommand::Pause,
             ID_QUIT => TrayCommand::Quit,
+            ID_RECOVER => TrayCommand::Recover,
             _ => return, // Dismissed without choosing.
         };
 
@@ -531,9 +559,8 @@ mod imp {
     pub fn stop(tray: &mut Tray) {
         if let Some(thread) = tray.thread.take() {
             // SAFETY: posting to a thread that is still running its message loop.
-            let _ = unsafe {
-                PostThreadMessageW(tray.thread_id, WM_TRAY_QUIT, WPARAM(0), LPARAM(0))
-            };
+            let _ =
+                unsafe { PostThreadMessageW(tray.thread_id, WM_TRAY_QUIT, WPARAM(0), LPARAM(0)) };
             let _ = thread.join();
         }
     }
@@ -623,7 +650,10 @@ mod tests {
         let instance = unsafe { GetModuleHandleW(None) }.expect("this module has a handle");
         let icons = super::imp::load_icons(instance.into());
 
-        assert!(icons.owned, "fell back to the stock icon — the .rc resources did not load");
+        assert!(
+            icons.owned,
+            "fell back to the stock icon — the .rc resources did not load"
+        );
         assert_ne!(
             icons.running.0, icons.paused.0,
             "running and paused must be distinct icons"
