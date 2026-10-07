@@ -2720,3 +2720,32 @@ Applies To:
 - `setup.ps1`, `README.md`
 - The 2026-08-10 "Capture becomes an application" entry: its console and `HKCU\Run` decisions are
   superseded here, not deleted. Read them for why they were right at the time.
+
+### 2026-10-07 - Overlay Retry re-runs the failed step against the target captured at record start
+
+Decision:
+Retry in the same session reuses the `TargetIdentity` captured when recording started. Saved text
+plus a target goes back to the preview (Redeliver). Saved audio without text is re-transcribed
+(Retranscribe), and the result always previews. Only an item with no target (tray recovery, or a
+failure before a target was bound) needs the hotkey to bind one, and its bubble has no Retry
+button. The choice is a pure function, `plan_retry`, in `crates/capture-app/src/session.rs`.
+
+Reason:
+Retry only re-drew the same "press the hotkey" bubble with another Retry button, so nothing was
+ever re-transcribed or injected. A user who dictated offline lost the flow. The target was already
+saved with the failure and was being ignored.
+
+Alternatives considered:
+- Only reword the bubble. Honest, but the button would still do nothing.
+- Capture a fresh target at click time. The foreground window at that moment is the overlay's own
+  neighbour, or anything, so text could land somewhere the user never meant.
+
+Tradeoff:
+The target may be gone or changed by the time Retry is pressed. That is safe: Accept goes through
+`land`, which re-verifies the target (invariant 4) and holds the text if it no longer matches.
+Retry always previews, so it costs one extra click.
+
+Applies To:
+- `crates/capture-app/src/session.rs` (`plan_retry`, `start_retranscribe`, Retry and Recover arms)
+- `crates/capture-overlay/src/state.rs`, `crates/capture-overlay/src/lib.rs` (wording)
+- Not changed here: Esc deleting saved audio, and the silent drop of stale-generation results.

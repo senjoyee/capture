@@ -42,11 +42,12 @@
 //! - **Preview's `edit`** — §5.4 asks for accept/discard/**edit**, and only the first two
 //!   exist. Editing needs this window to take keyboard input, which it never has, and a
 //!   caret and selection with it. See [`state::OverlayState::Preview`].
-//! - **`Failed`'s retry is in-session only.** The audio it re-submits is in memory, so it
-//!   survives a failed request but not a restart — and G3 asks for the restart. Phase 5's
-//!   spool is what closes that, and closing it changes nothing on screen. Stated here
-//!   rather than left to be discovered, because a retry button is exactly the kind of thing
-//!   a reader assumes is durable. See [`state::OverlayState::Failed`].
+//! - **`Failed`'s retry is in-session only.** It re-runs the failed step against the window
+//!   captured when recording started, and always previews. After a restart that window is
+//!   gone, so a saved item is recovered from the tray and bound with the dictate hotkey
+//!   instead. Stated here rather than left to be discovered, because a retry button is
+//!   exactly the kind of thing a reader assumes is durable. See
+//!   [`state::OverlayState::Failed`].
 
 #![cfg(windows)]
 

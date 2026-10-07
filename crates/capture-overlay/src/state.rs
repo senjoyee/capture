@@ -199,11 +199,13 @@ pub enum OverlayState {
     /// ## What the retry actually promises, and what it does not
     ///
     /// G3 is a durability guarantee: a failed dictation is retryable *including after a
-    /// restart*, without the user speaking again. That needs Phase 5's spool, which does
-    /// not exist. What exists is weaker and is stated here rather than implied: the
-    /// captured audio is still in memory in the running process, so a transcription that
-    /// failed can be run again **within the session**. Quit, crash, or start a new
-    /// dictation and it is gone.
+    /// restart*, without the user speaking again. The audio is spooled to disk, so it
+    /// survives. What the button does is narrower and is stated here rather than implied:
+    /// within the running session it re-runs the failed transcription against the window
+    /// captured when recording started, and the result always previews. The target is
+    /// re-verified when the text lands. A saved item with no target (found through tray
+    /// recovery) has nothing to run against, so it offers no button and waits for the
+    /// dictate hotkey to bind a window.
     ///
     /// That is worth building now anyway. Before this variant, every failure path hid the
     /// overlay and the audio was discarded on the spot — so the case G3 exists to prevent

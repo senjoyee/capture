@@ -328,36 +328,17 @@ pub fn run(
                 }
                 Action::StopAndProcess => {
                     if let Some(id) = recovery_armed.take() {
-                        let item = match queue.recover_audio(&id) {
-                            Ok(item) => item,
-                            Err(error) => { fail(&overlay, &format!("Cannot recover this recording: {error}. Discard or select next."), true);
-                                held = Some(Held { generation: gate.generation(), accepts: false, id, text: None, target: None, blocked: false }); gate.finish(); continue; }
-                        };
-                        let mut mono = Vec::new();
-                        Resampler::new(item.format).process(&item.audio, &mut mono);
-                        let generation = action_generation;
-                        pending = Some(Pending {
-                            id: id.clone(),
-                            target: target.take(),
-                            preview: true,
-                            generation,
-                        });
-                        if let Err(e) = worker.send(Job {
-                            id: id.clone(),
-                            samples: mono,
-                            generation,
-                            timeline: None,
-                        }) {
-                            queue.state(&id, Status::Failed, None, Some(&e))?;
-                            pending = None;
-                            gate.finish();
-                            fail(&overlay, &e, true);
-                            held = Some(Held { generation: gate.generation(), accepts: false,
-                                id,
-                                text: None,
-                                target: None,
-                                blocked: false,
-                            });
+                        match start_retranscribe(&queue, &worker, &gate, id, target.take(), action_generation)? {
+                            Ok(p) => pending = Some(p),
+                            Err((id, reason)) => {
+                                fail(&overlay, &reason, true);
+                                held = Some(Held { generation: gate.generation(), accepts: false,
+                                    id,
+                                    text: None,
+                                    target: None,
+                                    blocked: false,
+                                });
+                            }
                         }
                     } else {
                         gate.finish();
@@ -427,7 +408,7 @@ pub fn run(
                                 ""
                             }
                         ),
-                        true,
+                        false,
                     );
                 }
             }
@@ -443,13 +424,43 @@ pub fn run(
                     overlay.hide();
                 }
                 OverlayEvent::Retry => {
-                    if let Some(h) = held.as_ref() {
-                        selected = Some(h.id.clone());
-                        fail(
-                            &overlay,
-                            "Focus the destination window and press the dictate hotkey to retry. Recovery always previews.",
-                            true,
-                        );
+                    if engine.is_recording() || pending.is_some() {
+                        continue;
+                    }
+                    let Some(h) = held.take() else { continue };
+                    match plan_retry(&h) {
+                        RetryPlan::Retranscribe { id, target } => {
+                            gate.begin();
+                            match start_retranscribe(&queue, &worker, &gate, id, Some(target), gate.generation())? {
+                                Ok(p) => {
+                                    pending = Some(p);
+                                    overlay.show(OverlayState::Transcribing { since: Instant::now() });
+                                }
+                                Err((id, reason)) => {
+                                    fail(&overlay, &reason, true);
+                                    held = Some(Held { generation: gate.generation(), accepts: false,
+                                        id,
+                                        text: None,
+                                        target: h.target,
+                                        blocked: false,
+                                    });
+                                }
+                            }
+                        }
+                        RetryPlan::Redeliver { id, text, target } => {
+                            // Always previews, so Accept goes through land(), which re-verifies.
+                            held = Some(h);
+                            present(&queue, &id, text, target, true, &overlay, &mut held, None, Some((&gate, gate.generation())))?;
+                        }
+                        RetryPlan::NeedsBinding { id } => {
+                            selected = Some(id);
+                            held = Some(h);
+                            fail(
+                                &overlay,
+                                "Saved recording. Click into the destination window and press the dictate hotkey. Press the X to delete it.",
+                                false,
+                            );
+                        }
                     }
                 }
                 OverlayEvent::Accept | OverlayEvent::PasteAnyway => {
@@ -580,6 +591,54 @@ pub fn run(
     }
 }
 
+/// What the overlay's Retry button should do with a held item. Pure, so it can be tested.
+enum RetryPlan {
+    Retranscribe { id: String, target: TargetIdentity },
+    Redeliver { id: String, text: String, target: TargetIdentity },
+    NeedsBinding { id: String },
+}
+fn plan_retry(h: &Held) -> RetryPlan {
+    match (&h.text, &h.target) {
+        (None, Some(target)) => RetryPlan::Retranscribe { id: h.id.clone(), target: target.clone() },
+        (Some(text), Some(target)) => RetryPlan::Redeliver {
+            id: h.id.clone(),
+            text: text.clone(),
+            target: target.clone(),
+        },
+        (_, None) => RetryPlan::NeedsBinding { id: h.id.clone() },
+    }
+}
+/// Reads the saved audio and queues a transcription job. Never touches the overlay.
+/// Inner Err is (id, reason); the audio stays in the queue either way.
+fn start_retranscribe(
+    queue: &Queue,
+    worker: &Worker,
+    gate: &ProcessingGate,
+    id: String,
+    target: Option<TargetIdentity>,
+    generation: u64,
+) -> Result<Result<Pending, (String, String)>, capture_core::queue::QueueError> {
+    let item = match queue.recover_audio(&id) {
+        Ok(item) => item,
+        Err(error) => {
+            gate.finish();
+            return Ok(Err((id, format!("Cannot recover this recording: {error}. Discard or select next."))));
+        }
+    };
+    let mut mono = Vec::new();
+    Resampler::new(item.format).process(&item.audio, &mut mono);
+    if let Err(e) = worker.send(Job {
+        id: id.clone(),
+        samples: mono,
+        generation,
+        timeline: None,
+    }) {
+        queue.state(&id, Status::Failed, None, Some(&e))?;
+        gate.finish();
+        return Ok(Err((id, e)));
+    }
+    Ok(Ok(Pending { id, target, preview: true, generation }))
+}
 fn fail(overlay: &Overlay, reason: &str, retryable: bool) {
     eprintln!("{reason}");
     overlay.show(OverlayState::Failed {
@@ -1015,6 +1074,59 @@ mod tests {
         worker.send(stale).unwrap();
         assert!(result(&worker).result.is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+    fn fake_target() -> TargetIdentity {
+        TargetIdentity { hwnd: 1, pid: 2, exe: "notepad.exe".into(), title: "x".into() }
+    }
+    fn held_with(text: Option<&str>, target: Option<TargetIdentity>) -> Held {
+        Held { generation: 0, accepts: false, id: "item".into(), text: text.map(Into::into), target, blocked: false }
+    }
+    #[test]
+    fn retry_plan_without_text_retranscribes_for_the_same_target() {
+        match plan_retry(&held_with(None, Some(fake_target()))) {
+            RetryPlan::Retranscribe { id, target } => {
+                assert_eq!(id, "item");
+                assert_eq!(target, fake_target());
+            }
+            _ => panic!("expected Retranscribe"),
+        }
+    }
+    #[test]
+    fn retry_plan_with_text_redelivers_and_without_target_needs_binding() {
+        match plan_retry(&held_with(Some("hi"), Some(fake_target()))) {
+            RetryPlan::Redeliver { id, text, target } => {
+                assert_eq!((id.as_str(), text.as_str()), ("item", "hi"));
+                assert_eq!(target, fake_target());
+            }
+            _ => panic!("expected Redeliver"),
+        }
+        assert!(matches!(plan_retry(&held_with(None, None)), RetryPlan::NeedsBinding { .. }));
+        assert!(matches!(plan_retry(&held_with(Some("hi"), None)), RetryPlan::NeedsBinding { .. }));
+    }
+    #[test]
+    fn retry_after_network_failure_sends_a_job_bound_to_the_original_target() {
+        let t = TempQueue::new();
+        t.queue.state(&t.id, Status::Failed, None, Some("offline")).unwrap();
+        let gate = Arc::new(ProcessingGate::default());
+        gate.begin();
+        let worker = Worker::start(
+            Box::new(FixedTranscriber("hello world".into())),
+            Pipeline::default(),
+            None,
+            gate.clone(),
+        );
+        let p = start_retranscribe(&t.queue, &worker, &gate, t.id.clone(), Some(fake_target()), gate.generation())
+            .unwrap()
+            .unwrap_or_else(|(_, reason)| panic!("retry failed: {reason}"));
+        assert_eq!(p.target, Some(fake_target()));
+        assert!(p.preview);
+        assert_eq!(p.id, t.id);
+        let r = result(&worker);
+        assert_eq!(r.id, t.id);
+        assert!(gate.is_current(r.generation));
+        assert!(!r.result.unwrap().text.is_empty());
+        // Audio survives until delivery (invariant 12).
+        assert!(t.queue.read(&t.id).is_ok());
     }
     #[test]
     fn fake_transcription_returns_polished_text_without_any_delivery_capability() {
