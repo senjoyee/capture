@@ -2779,3 +2779,39 @@ demand, so images survive. A format that exists only as `CF_METAFILEPICT` or `CF
 Applies To:
 - `crates/capture-core/src/inject/clipboard.rs` (`kind`, `save_all`, `restore`)
 - `crates/capture-core/Cargo.toml` (adds the `Win32_Graphics_Gdi` feature)
+
+### 2026-10-08 - Esc after release cancels but keeps the recording
+
+Decision:
+Esc pressed after the dictation key is released stops delivery and marks the queue item
+`Cancelled`. The audio and any text stay on disk. The overlay says "Cancelled. Recording kept."
+with Retry and Discard (or "Cancelled. Recording kept — tray › Recover." when there is no window
+to retry into). Only the Discard button or the tray Recover ✕ deletes. Esc during recording still
+deletes that recording's own file. The same rule applies to every cancellation route: a late
+result, a preview on screen, a cancel just before paste, Pause, and being replaced by a new
+recording. Functions in `crates/capture-app/src/session.rs`: `keep_cancelled`, `show_kept`,
+`cancel_processing`, `release_stale`, `present`, `attempt_delivery`, `land`.
+
+Reason:
+Invariant 12 says delete only on success or explicit discard. The old code deleted on Esc, which
+contradicted its own comment. The same delete-on-cancel sat in four more places. A cancelled job
+whose result arrived late also left the pending slot stuck, so `release_stale` now frees it.
+
+Alternatives considered:
+- A new hook action. Touches `hotkey/hook.rs`, the audit surface.
+- A new `OverlayState::Cancelled`. Bigger change for the same message.
+- A new tray Discard item. Recover already picks the item and its ✕ deletes.
+- Fixing only `cancel_processing`. A late Esc would still delete.
+
+Tradeoff:
+Cancelled recordings pile up until deleted, because 30-day retention (invariant 13) is not built
+yet. Someone who presses Esc over something private has an encrypted (DPAPI) copy on disk until
+they press Discard. The pill reuses the Failed style (red dot).
+
+Applies To:
+- `crates/capture-app/src/session.rs` (functions above, Recover and StartCapture arms, tests)
+- Not changed: `hotkey/hook.rs`, `queue.rs`, `capture-overlay`.
+- Resolves CHECKPOINT items 5(a) and 5(b).
+- Open follow-up, NOT fixed here: the hook swallows Esc in all apps while a Preview or Blocked
+  pill shows, because the work-in-progress flag is never cleared there (`hook.rs` 209-212,
+  overlay `state.rs` 142-145).

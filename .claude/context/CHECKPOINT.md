@@ -1,7 +1,197 @@
 # Session checkpoint
-_Updated: 2026-08-15 (sixteenth session — silent at login) — main_
+_Updated: 2026-10-07 (seventeenth session — bearings, commit, rebuild) — main_
 
-_**THE SIXTEENTH SESSION IS THE CURRENT TRUTH. Read this block before anything below it.**_
+_**THE "2026-10-09 REBUILT, LIVE CHECKS STARTING" BLOCK IS THE NEWEST TRUTH, then "2026-10-08 ESC-KEEPS-AUDIO",
+then "EVENING 2026-10-07", then "LATER ON 2026-10-07", then the seventeenth session block. Where any
+disagrees with anything further down, the newer one wins.**_
+
+_**2026-10-09 UPDATE: ALL 7 LIVE CHECKS PASSED (user confirmed each). Esc-after-release keeps the recording,
+Retry delivers it, Discard deletes it, it survives quit+restart ("(cancelled earlier)" shown in Recover), Esc
+during recording saves nothing. Committing now. NEXT: open item (a), Esc swallowed while Preview/Blocked pill
+shows (ask the user for a small decision first). Items 2-5 below are historical.**_
+
+_**2026-10-09 — ESC-KEEPS-AUDIO BUILD DONE; LIVE CHECKS STARTING.**_
+1. _**User quit Capture and said go. `cargo build --release -p capture-app` succeeded (21.8 s). No
+   Capture process was running afterwards. Nothing else changed this session: still UNCOMMITTED are
+   `session.rs`, `DECISIONS.md`, `CHECKPOINT.md`; `status-out.txt` stays untracked; nothing pushed.**_
+2. _**Step 1 of 7 was just given to the user, awaiting their reply:** start Capture with `Start-Process
+   C:\GenAI\capture\target\release\capture.exe`, wait for the tray icon, then run
+   `(Get-ChildItem "$env:LOCALAPPDATA\Capture\queue\*.cap").Count` and report the number (call it N).**_
+3. _**NEXT ACTION: when they report N, give live checks 2-7 from the 2026-10-08 block (item 5), ONE PER
+   MESSAGE. After all pass, commit `session.rs`, `DECISIONS.md`, `CHECKPOINT.md` with the
+   Co-Authored-By line from the harness. Then fix open item (a): Esc swallowed while a Preview/Blocked
+   pill shows (needs a small decision from the user first). Build errors seen: PowerShell shows cargo
+   progress lines as red NativeCommandError text; harmless when "Finished" appears.**_
+
+---
+
+_**2026-10-08 — ESC KEEPS AUDIO: BUILT, TESTED, UNCOMMITTED, NOT YET LIVE-TESTED, NOT YET IN THE EXE.**_
+1. _**Retry live test PASSED (user confirmed). Clipboard fix PASSED live. Both committed
+   (`8c24ae1`, `78da43c`), nothing pushed.**_
+2. _**Decision (user said "go", then "approve"):** Esc pressed AFTER releasing the key cancels
+   processing but KEEPS the saved recording (invariant 12). Only the overlay Discard button or the
+   tray Recover ✕ deletes. Esc DURING recording is unchanged (still discards that recording's own
+   file). Plan by tier-opus, built by tier-sonnet, verified by main session.**_
+3. _**Built in `crates/capture-app/src/session.rs` only (+ `.ai-workflow/DECISIONS.md` entry
+   "2026-10-08 - Esc after release cancels but keeps the recording"):** `KEPT_*` constants,
+   `keep_cancelled`, `show_kept`, `release_stale`; `cancel_processing` now returns `Option<Held>` and
+   marks `Status::Cancelled` instead of `queue.remove`; same fix in late-result, `present()`,
+   `attempt_delivery` (x2), `land()`, StartCapture "replaced" path, and stale-result release (also
+   fixes `pending` left set after Pause/Dismiss/mid-Retry cancel = old item 5(b)). Overlay shows
+   "Cancelled. Recording kept." with Retry + Discard (reuses Failed style, red dot). `hook.rs`,
+   `queue.rs`, `capture-overlay` untouched. Remaining `queue.remove(` in session.rs: Dismiss arm
+   (~431) and `remove(id, true)` (~825) only.**_
+4. _**Verified by main session:** `cargo test --workspace` = 446 pass, 0 fail (441 + 5 new, incl.
+   `esc_mid_transcription_keeps_the_recording_on_disk` which reopens the queue to simulate restart).
+   Clippy: nothing in session.rs. Release build into the normal folder FAILED "Access is denied" on
+   `target\release\capture.exe` because Capture (PID 12336 at the time) is running and locks it; the
+   code compiled fine in a separate target dir.**_
+5. _**NEXT ACTION: user must Quit Capture from the tray and say so; then run
+   `cargo build --release -p capture-app` in `C:\GenAI\capture`. Then give the user the live checks ONE
+   PER MESSAGE (memory rule): (1) count queue files: `(Get-ChildItem
+   "$env:LOCALAPPDATA\Capture\queue\*.cap").Count` = N; (2) in Notepad dictate ~20 s, release, press Esc
+   at once during "Transcribing": nothing typed, pill says "Cancelled. Recording kept." with Retry and
+   Discard; (3) count = N+1; (4) Retry -> Preview -> Accept, text appears, count back to N; (5) repeat
+   Esc then Discard, count stays N; (6) Esc then quit from tray, restart, tray Recover shows
+   "(cancelled earlier)" and "✕ deletes it"; (7) hold key and press Esc while still holding: pill
+   vanishes, count unchanged. If Esc is too quick to catch, use `--preview` and Esc on the Preview
+   pill. Then commit (session.rs, DECISIONS.md, CHECKPOINT.md; leave `status-out.txt` alone).**_
+6. _**Readiness answer given to user ("not 100%"). Open list, in suggested order:** (a) Esc is swallowed
+   in ALL apps while a Preview/Blocked pill shows (work-in-progress flag never cleared there; contradicts
+   docs at `hotkey/hook.rs` ~209-212 and `capture-overlay/src/state.rs` ~142-145) — needs its own small
+   decision, fix next; (b) no log file (`fail()` reasons only go to `eprintln!`); (c) auto-restart after
+   crash unbuilt (user chose option A); (d) no retention, cancelled recordings pile up, queue file ~22 MB
+   per dictation; (e) vocab/snippets still env vars, invisible to double-clicked exe; (f) Step 12 latency
+   measurement never done; (g) exe unsigned on a managed machine; (h) nothing pushed, GitHub push needs
+   explicit yes (private repo only); (i) no settings window (phase 6); (j) old mojibake in startup
+   `println!` strings ("â€”", "â†’") in session.rs, harmless, untouched.**_
+
+---
+
+_**Evening 2026-10-07 — Retry fix and clipboard-crash fix both COMMITTED and rebuilt. Live test in progress.**_
+1. _**Commits (nothing pushed):** `8c24ae1` Retry fix (overlay Retry re-transcribes the saved
+   recording); `78da43c` clipboard fix. Items 2 and 4 of the "LATER ON" block below are therefore
+   DONE; item 3's planned fix is implemented exactly as planned.**_
+2. _**Clipboard fix (tier-sonnet, reviewed by main session):** `inject/clipboard.rs` now has
+   `Kind {Memory, EnhMetafile, Skip}` + `kind()`; `save_all` classifies BEFORE `GetClipboardData`.
+   Skip = 2,3,9,0x80,0x82,0x83,0x8E,0x200..=0x2FF. Format 14 is copied with `CopyEnhMetaFileW`
+   (chose copy, not skip). CF_DIB/CF_DIBV5 still saved, so images restore. `Cargo.toml` gained
+   `Win32_Graphics_Gdi`. `DECISIONS.md` 2026-10-07 entry added. Known gap: a format that exists only as
+   CF_METAFILEPICT or CF_PALETTE is lost on restore (recorded in DECISIONS.md)._
+3. _**Verification:** pre-fix repro of ignored test crashed 1 in 3 runs (`0xc0000374`); post-fix 6 of 6
+   passed. `cargo test --workspace` 441 pass, 0 fail. Clippy: nothing in clipboard.rs. Release build
+   OK. Repro command: `cargo test -p capture-core --lib an_image_on_the_clipboard -- --ignored
+   --test-threads=1` (overwrites the real clipboard)._
+4. _**LIVE TEST, IN PROGRESS (user is at step 3 of 4):** Capture was started from
+   `C:\GenAI\capture\target\release\capture.exe`; the user took a Win+Shift+S snip. Step 3: click into
+   Notepad, HOLD Ctrl+Shift+W, speak one short sentence, release, press Accept in the preview; report
+   "text appeared" or "Capture closed". Step 4: press Ctrl+V in Notepad and confirm the snip pastes back.
+   Then finish the Retry test (offline dictation -> Retry -> preview -> Accept)._
+5. _**Still open from the "LATER ON" block, user not yet asked:** (a) Esc deletes saved audio,
+   contradicts invariant 12; (b) stale-generation result leaves item Ready/orphaned; (c) no log file;
+   (d) auto-restart after a crash undecided (user chose option A, not B); (e) 22 MB queue file for one
+   dictation; (f) possible auto-repeat restart after hands-free stop, unverified. Also uncommitted:
+   `.claude/context/CHECKPOINT.md` itself, and untracked `status-out.txt` (leave alone)._
+
+_**LIVE CLIPBOARD TEST PASSED (user confirmed): dictated with a snip on the clipboard, text appeared,
+Capture did not crash, and Ctrl+V in Paint pasted the snip back. Bug 2 is closed.**_
+
+_**NEXT ACTION: ask the user what is next. Candidates, in order: (1) finish the Retry live test
+(offline dictation -> Retry -> preview -> Accept); (2) commit the checkpoint file; (3) the open items
+in point 5 above, especially (a) Esc deleting saved audio, which contradicts invariant 12 and needs
+its own decision; (4) Phase 5 durability follow-ups and Step 12 latency measurement.**_
+
+---
+
+_**Later on 2026-10-07 — manual tests, Retry fix, and a crash. Waiting on the user's choice.**_
+1. _**Manual tests passed:** basic dictation, long hands-free dictation, Esc cancel, wrong-window block
+   ("notepad.exe is no longer focused"), blocked text recoverable, clipboard (`APPLE`) restored, second
+   launch types once, offline dictation saved with "will retry". User's hotkey is **Ctrl+Shift+W**
+   (confirmed: pressing it with Capture dead closes Notepad)._
+2. _**Bug 1, FIXED but UNCOMMITTED: overlay Retry never retried.** `session.rs` `OverlayEvent::Retry`
+   arm only showed "focus the destination window..." with another Retry button, so it looped. Fix
+   (tier-sonnet, verified by test run): `RetryPlan` + `plan_retry`, `start_retranscribe` helper
+   (shared with tray recovery), Retry arm re-transcribes bound to the ORIGINAL saved target and always
+   previews; tray Recover bubble no longer shows Retry. Docs: `overlay/state.rs`, `overlay/lib.rs`,
+   `DECISIONS.md` 2026-10-07. **Tests 440 pass, 0 failed** (437 + 3 new). Clippy: only the six old
+   warnings. Worked live: failed -> Retry -> Transcribing -> Preview._
+3. _**Bug 2, NOT FIXED, HIGHEST SEVERITY: Capture crashes on Accept when the clipboard holds an
+   image.** Windows event log 19:42 APPCRASH, `0xc0000374`, dump at
+   `C:\Users\joyee.sen\AppData\Local\CrashDumps\capture.exe.17064.dmp`. Root cause (opus agent, from
+   the dump's stored failure record: type 9 invalid argument, bad value `0xFFFFFFFFFB0533E1`, a GDI
+   bitmap handle, stack `GlobalSize` <- `inject_cancellable`): `crates/capture-core/src/inject/
+   clipboard.rs` `save_all` (lines ~160-184) calls `read_global` -> `GlobalSize`/`GlobalLock` on EVERY
+   clipboard format, including CF_BITMAP (2), CF_PALETTE (9), 0x82/0x83/0x8E and private
+   0x200-0x2FF, which are GDI handles not memory. Present since commit 599b27e (2026-07-29);
+   intermittent because it depends on the handle value. NOT caused by Retry. Crash happens before the
+   clipboard is emptied or Ctrl+V sent, so nothing was pasted and the clipboard was untouched._
+4. _**Planned fix (agent plan, awaiting user go-ahead):** in `clipboard.rs` add `enum Kind {Memory,
+   EnhMetafile, Skip}` + `fn kind(format)`; Skip = 2,3,9,0x80,0x82,0x83,0x8E,0x200..=0x2FF;
+   EnhMetafile = 14 (copy with `CopyEnhMetaFileW`, restore with `SetClipboardData`, `Drop` deletes
+   unused handle; needs `Win32_Graphics_Gdi` feature in `capture-core/Cargo.toml`; if it stalls, Skip
+   14 and record the gap); everything else Memory. Tests: a pure `kind()` table test, plus an
+   `#[ignore]` test that puts a real 4x4 bitmap on the clipboard 32 times and runs `save_all`
+   (overwrites the real clipboard, so ignored by default). Add a `DECISIONS.md` entry and update the
+   "What cannot be restored" comment at `clipboard.rs:29-33`. Reproduce before fixing:
+   `cargo test -p capture-core an_image_on_the_clipboard -- --ignored --test-threads=1`. Commit the
+   Retry fix and the clipboard fix SEPARATELY._
+5. _**Other findings, not fixed, user not yet asked:** (a) **Esc deletes saved audio**:
+   `cancel_processing` calls `queue.remove` (`session.rs` ~590-597) and the hook treats any Esc as
+   cancel while processing is active (`hotkey/hook.rs` ~213-219), contradicting invariant 12 and the
+   comment at `session.rs:256-257`. Needs its own decision. (b) A result dropped as stale-generation
+   (`session.rs` ~507-509) leaves the item `Ready` and unreachable except tray Recover; the Retry arm
+   can leave `pending` set if `gate.cancel()` runs mid-flight. (c) No log file exists; `fail()` reasons
+   go to `eprintln!` only, lost under the GUI subsystem. (d) Auto-restart after a crash is undecided.
+   (e) Queue file `...-42a8-0.cap` is 22 MB for one dictation; worth a look. (f) Possible auto-repeat
+   restart after hands-free stop (`ptt.rs:296-299`, `hook.rs:187-193`), UNVERIFIED._
+6. _**State right now:** `capture.exe` is NOT running (crashed 19:42). One queue item
+   `...-42a8-0` is `Delivering` but was never pasted, safe to deliver via tray Recover. An older
+   item from 19:17 (`...-a678-9`) is `Ready` and orphaned. The user was offered: (1) fix the clipboard
+   crash now (recommended), (2) fix it plus add auto-restart, (3) something else. **Do not start
+   either until they answer.** Nothing from this block is committed or pushed._
+
+_**NEXT ACTION: get the user's choice on the clipboard crash fix. On a go-ahead, brief tier-sonnet
+with plan item 4 (it must run the reproduce command first), then rebuild (quit nothing, Capture is
+already dead; `cargo build --release`), restart `target\release\capture.exe`, and ask the user, one
+step at a time, to: snip an image with Win+Shift+S, dictate into Notepad, then Ctrl+V to confirm the
+snip pastes back. Then finish the Retry test (offline dictation -> Retry -> preview -> Accept).**_
+
+---
+
+_**THE SEVENTEENTH SESSION BLOCK BELOW IS STILL VALID EXCEPT WHERE THE ABOVE OVERRIDES IT.**_
+
+_**Seventeenth session (2026-10-07). User goal: "a working dictation app as soon as possible,
+without too much of a fuss." Keep scope tight; skip the long pending list.**_
+1. _**Phase 5 durability was built between sessions and this checkpoint did not know.** New
+   `crates/capture-core/src/queue.rs` (890 lines: encrypted DPAPI append log, SQLite index of IDs
+   and states only, `CAPQUE02` magic, crash recovery marks incomplete, never uploads on open) and
+   `crates/capture-app/src/session.rs` (1037 lines: the new responsive main loop; only it owns
+   delivery; queue ID kept through every outcome; recovery re-binds a fresh target via the dictate
+   hotkey and shows a preview). `main.rs` shrank ~950 lines because logic moved to `session.rs`.
+   Also changed: `hotkey/hook.rs`, `inject/mod.rs`, `inject/clipboard.rs`, `transform/refine.rs`,
+   overlay `state.rs`/`window.rs`. **No DECISIONS.md entry for queue/session was verified — check
+   whether one exists before relying on it.**_
+2. _**`cargo test --workspace`: 437 tests, 0 failed** (32 app + 320 core + 19 + 4 + 3 + 17 + 42
+   overlay; 3 ignored). Baseline is now **437**, not 414._
+3. _**Committed locally as `0a50bfd`** ("Silent login, one-instance lock, and the durable
+   recording queue"). **NOT pushed** — `main` is one commit ahead of `origin/main`. 99 commits
+   before it. `status-out.txt` is untracked scratch, deliberately left out._
+4. _**Release build done and launched** (`target\release\capture.exe`, process was running at last
+   check). `--status`: key stored, startup on via Startup-folder shortcut. **It warns an old
+   registry `Run` entry is still present; `capture.exe --install-startup` removes it. Not yet
+   done** — leaving it risks two copies at login (the mutex should stop the second, but clean it)._
+5. _**Hotkey per README is Ctrl+Shift+W** (hold to talk, double-tap for hands-free, Esc cancels).
+   **Not verified against the code** — if Notepad test does nothing, check `hotkey/binding.rs`._
+
+_**NEXT ACTION: the user tests dictation in Notepad (hold Ctrl+Shift+W, speak, release) and reports
+the result.** Then: (a) if it works, run `--install-startup` to clear the legacy Run entry and ask
+whether to push; (b) if not, ask what they saw and debug from `session.rs`/`hook.rs`. Still open
+from the sixteenth session: does `capture.exe --status` print visibly in an interactive
+PowerShell window? Ask them in one message, one instruction at a time (memory preference)._
+
+---
+
+_**THE SIXTEENTH SESSION BLOCK BELOW IS STILL VALID EXCEPT WHERE THE ABOVE OVERRIDES IT.**_
 
 _The user rebooted, met Capture's console window, and asked for a tray icon and nothing else —
 "just like Meeting Scribe silently". Three things shipped, all verified on hardware:_

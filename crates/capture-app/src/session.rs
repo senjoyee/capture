@@ -164,7 +164,7 @@ pub fn run(
     let (tray, commands) = tray::start().map_err(|e| format!("tray icon: {e}"))?;
     println!("Capture â€” durable dictation; hold {binding} to speak");
     println!(
-        "Microphone open for pre-roll. Pause in the tray to close it. Esc cancels processing."
+        "Microphone open for pre-roll. Pause in the tray to close it. Esc cancels processing; the recording is kept."
     );
     println!(
         "Tray â†’ Recover next saved recording, then focus the destination and press the dictate hotkey. Recovery always previews."
@@ -199,7 +199,11 @@ pub fn run(
         if let Ok((action, action_generation)) = actions.recv_timeout(Duration::from_millis(25)) {
             match action {
                 Action::StartCapture => {
-                    pending = None;
+                    if let Some(p) = pending.take()
+                        && let Err(e) = queue.state(&p.id, Status::Cancelled, None, Some("Replaced by a new recording. Recording kept."))
+                    {
+                        eprintln!("Cannot mark recording as cancelled: {e}");
+                    }
                     held = None; // queue remains authoritative, so replacement loses nothing
                     target = TargetIdentity::capture().ok();
                     if let Some(id) = selected.take() {
@@ -253,8 +257,9 @@ pub fn run(
                     locked: true,
                 }),
                 Action::Discard => {
-                    // Processing cancellation preserves retryable audio. During recording
-                    // this is an explicit discard and removes its spool.
+                    // Esc after release cancels but keeps the recording (invariant 12). Only the
+                    // Discard button or the tray ✕ deletes. Esc during recording discards that
+                    // recording's own file.
                     if engine.is_recording() {
                         let done = engine.end(Outcome::Discard)?;
                         for error in done.errors {
@@ -264,14 +269,17 @@ pub fn run(
                         audio = None;
                         target = None;
                     }
-                    cancel_processing(
+                    match cancel_processing(
                         &queue,
                         &mut pending,
                         &mut held,
                         &mut selected,
                         &mut recovery_armed,
-                    )?;
-                    overlay.hide();
+                        gate.generation(),
+                    ) {
+                        Some(k) => held = show_kept(&overlay, k),
+                        None => overlay.hide(),
+                    }
                 }
                 Action::StopAndProcess if engine.is_recording() => {
                     let mut timeline = Timeline::start();
@@ -396,7 +404,7 @@ pub fn run(
                     fail(
                         &overlay,
                         &format!(
-                            "Saved {} of {} for {}{}. Focus destination; press dictate hotkey. Dismiss discards.",
+                            "Saved {} of {} for {}{}. Focus destination; press dictate hotkey. ✕ deletes it.",
                             (recovery_cursor - 1) % items.len() + 1,
                             items.len(),
                             item.app,
@@ -404,6 +412,8 @@ pub fn run(
                                 " ? may already have been inserted; check destination first"
                             } else if item.incomplete {
                                 " (incomplete audio)"
+                            } else if item.status == Status::Cancelled {
+                                " (cancelled earlier)"
                             } else {
                                 ""
                             }
@@ -516,6 +526,9 @@ pub fn run(
             // Cancellation is terminal for delivery, not for durability. A stale worker
             // cannot change the selected/held dictation or resurrect a cancelled paste.
             if !gate.is_current(result.generation) {
+                if let Some(k) = release_stale(&queue, &mut pending, &result.id, result.generation, gate.generation()) {
+                    held = show_kept(&overlay, k);
+                }
                 continue;
             }
             if !expected_result(&pending, &result.id, result.generation, &gate) {
@@ -541,7 +554,7 @@ pub fn run(
                     queue.state(&p.id, Status::Preview, Some(&out.text), None)?;
                     if let Some(t) = p.target {
                         if !gate.is_current(result.generation) {
-                            queue.remove(&p.id, false)?;
+                            held = show_kept(&overlay, keep_cancelled(&queue, p.id, Some(out.text), Some(t), gate.generation()));
                             continue;
                         }
                         let inserted = present(
@@ -646,14 +659,82 @@ fn fail(overlay: &Overlay, reason: &str, retryable: bool) {
         retryable,
     });
 }
-fn cancel_processing(queue: &Queue, pending: &mut Option<Pending>, held: &mut Option<Held>, selected: &mut Option<String>, armed: &mut Option<String>) -> Result<(), capture_core::queue::QueueError> {
-    let mut ids = std::collections::BTreeSet::new();
-    if let Some(p) = pending.take() { ids.insert(p.id); }
-    if let Some(h) = held.take() { ids.insert(h.id); }
-    if let Some(id) = selected.take() { ids.insert(id); }
-    if let Some(id) = armed.take() { ids.insert(id); }
-    for id in ids { queue.remove(&id, false)?; }
-    Ok(())
+const KEPT_REASON: &str = "Cancelled by the user. Recording kept for retry.";
+const KEPT_RETRY: &str = "Cancelled. Recording kept.";
+const KEPT_TRAY: &str = "Cancelled. Recording kept — tray › Recover.";
+
+/// Marks a cancelled item as Cancelled and keeps its audio and text (invariant 12).
+/// A queue error is reported but never stops the cancel: the file is still on disk.
+fn keep_cancelled(
+    queue: &Queue,
+    id: String,
+    text: Option<String>,
+    target: Option<TargetIdentity>,
+    generation: u64,
+) -> Held {
+    if let Err(e) = queue.state(&id, Status::Cancelled, None, Some(KEPT_REASON)) {
+        eprintln!("Cannot mark recording as cancelled: {e}");
+    }
+    Held { generation, accepts: false, id, text, target, blocked: false }
+}
+/// Tells the user a cancelled recording is kept. With a target, Retry and Discard are
+/// offered; without one the tray is the only way back to it.
+fn show_kept(overlay: &Overlay, kept: Held) -> Option<Held> {
+    if kept.target.is_some() {
+        fail(overlay, KEPT_RETRY, true);
+        Some(kept)
+    } else {
+        fail(overlay, KEPT_TRAY, false);
+        None
+    }
+}
+/// Esc after release: stop delivery, keep every recording. Returns the first item marked
+/// Cancelled (pending, then held, then armed). Items picked from the tray (`selected`, or a
+/// held item that is not a live preview) are left alone, so a "may already be inserted"
+/// warning is never relabelled.
+fn cancel_processing(
+    queue: &Queue,
+    pending: &mut Option<Pending>,
+    held: &mut Option<Held>,
+    selected: &mut Option<String>,
+    armed: &mut Option<String>,
+    generation: u64,
+) -> Option<Held> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut first = None;
+    if let Some(p) = pending.take()
+        && seen.insert(p.id.clone())
+    {
+        first.get_or_insert(keep_cancelled(queue, p.id, None, p.target, generation));
+    }
+    if let Some(h) = held.take()
+        && h.accepts
+        && seen.insert(h.id.clone())
+    {
+        first.get_or_insert(keep_cancelled(queue, h.id, h.text, h.target, generation));
+    }
+    selected.take();
+    if let Some(id) = armed.take()
+        && seen.insert(id.clone())
+    {
+        first.get_or_insert(keep_cancelled(queue, id, None, None, generation));
+    }
+    first
+}
+/// A result from a cancelled job arrived. If it is the job still in `pending`, release the
+/// slot and keep the recording; anything else is left alone.
+fn release_stale(
+    queue: &Queue,
+    pending: &mut Option<Pending>,
+    id: &str,
+    generation: u64,
+    now: u64,
+) -> Option<Held> {
+    if pending.as_ref().is_some_and(|p| p.id == id && p.generation == generation) {
+        let p = pending.take().unwrap();
+        return Some(keep_cancelled(queue, p.id, None, p.target, now));
+    }
+    None
 }
 
 fn stage_preview(
@@ -679,7 +760,9 @@ fn present(
     if crate::wants_preview(&target, forced) {
         stage_preview(queue, id, &text)?;
         if cancellation.is_some_and(|(gate, generation)| !gate.is_current(generation)) {
-            queue.remove(id, false)?; overlay.hide(); *held = None; return Ok(false);
+            let generation = cancellation.map_or(0, |(_, generation)| generation);
+            *held = show_kept(overlay, keep_cancelled(queue, id.into(), Some(text), Some(target), generation));
+            return Ok(false);
         }
         overlay.show(OverlayState::Preview {
             text: text.as_str().into(),
@@ -734,7 +817,7 @@ fn attempt_delivery(
 ) -> Result<Delivery, capture_core::queue::QueueError> {
     queue.state(id, Status::Delivering, Some(text), Some("Delivery started; may already have been inserted if interrupted. Check destination before retry."))?;
     if cancelled() {
-        queue.remove(id, false)?;
+        queue.state(id, Status::Cancelled, Some(text), Some(KEPT_REASON))?;
         return Ok(Delivery::Cancelled);
     }
     match injector() {
@@ -752,7 +835,7 @@ fn attempt_delivery(
             Ok(Delivery::Blocked)
         }
         Err(capture_core::inject::InjectError::Cancelled) => {
-            queue.remove(id, false)?;
+            queue.state(id, Status::Cancelled, Some(text), Some(KEPT_REASON))?;
             Ok(Delivery::Cancelled)
         }
         Err(e) => {
@@ -814,8 +897,13 @@ fn land(
             Ok(false)
         }
         Delivery::Cancelled => {
-            overlay.hide();
-            *held = None;
+            // attempt_delivery already marked it Cancelled; this only shows the message.
+            *held = show_kept(overlay, Held { generation: cancellation.map_or(0, |(_, generation)| generation), accepts: false,
+                id: id.into(),
+                text: Some(text.into()),
+                target: Some(target),
+                blocked: false,
+            });
             Ok(false)
         }
     }
@@ -917,8 +1005,24 @@ mod tests {
         .unwrap();
         assert!(matches!(outcome, Delivery::Cancelled));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
-        assert!(t.queue.read(&t.id).is_err());
-        assert!(t.queue.list().unwrap().is_empty());
+        let r = t.queue.read(&t.id).unwrap();
+        assert_eq!(r.item.status, Status::Cancelled);
+        assert_eq!(r.item.text.as_deref(), Some("hello"));
+        assert_eq!(r.audio.len(), 64);
+        assert_eq!(t.queue.list().unwrap().len(), 1);
+    }
+    #[test]
+    fn injector_cancel_keeps_text_and_audio() {
+        let t = TempQueue::new();
+        let outcome = attempt_delivery(&t.queue, &t.id, "hello", &|| false, || {
+            Err(capture_core::inject::InjectError::Cancelled)
+        })
+        .unwrap();
+        assert!(matches!(outcome, Delivery::Cancelled));
+        let r = t.queue.read(&t.id).unwrap();
+        assert_eq!(r.item.status, Status::Cancelled);
+        assert_eq!(r.item.text.as_deref(), Some("hello"));
+        assert_eq!(r.audio.len(), 64);
     }
     #[test]
     fn stale_completion_does_not_consume_the_newer_pending_job() {
@@ -937,7 +1041,7 @@ mod tests {
         assert!(pending.is_none());
     }
     #[test]
-    fn cancelled_preview_discards_saved_work_and_clears_stale_acceptance_slot() {
+    fn esc_on_preview_keeps_text_and_audio() {
         let t = TempQueue::new();
         stage_preview(&t.queue, &t.id, "hello").unwrap();
         let mut held = Some(Held { generation: 0, accepts: true,
@@ -949,10 +1053,113 @@ mod tests {
         let mut selected = Some(t.id.clone());
         let mut armed = Some(t.id.clone());
         let mut pending = None;
-        cancel_processing(&t.queue, &mut pending, &mut held, &mut selected, &mut armed).unwrap();
-        assert!(held.is_none() && selected.is_none() && armed.is_none());
-        assert!(t.queue.read(&t.id).is_err());
-        assert!(t.queue.list().unwrap().is_empty());
+        let kept = cancel_processing(&t.queue, &mut pending, &mut held, &mut selected, &mut armed, 0).unwrap();
+        assert!(held.is_none() && selected.is_none() && armed.is_none() && pending.is_none());
+        assert_eq!(kept.text.as_deref(), Some("hello"));
+        assert!(!kept.accepts);
+        let r = t.queue.read(&t.id).unwrap();
+        assert_eq!(r.item.status, Status::Cancelled);
+        assert_eq!(r.audio.len(), 64);
+    }
+    #[test]
+    fn cancel_does_not_relabel_a_tray_selected_item() {
+        let t = TempQueue::new();
+        t.queue.state(&t.id, Status::Delivering, Some("hello"), Some("may be inserted")).unwrap();
+        let mut held = Some(Held { generation: 0, accepts: false,
+            id: t.id.clone(),
+            text: Some("hello".into()),
+            target: None,
+            blocked: false,
+        });
+        let mut selected = Some(t.id.clone());
+        let mut armed = None;
+        let mut pending = None;
+        assert!(cancel_processing(&t.queue, &mut pending, &mut held, &mut selected, &mut armed, 0).is_none());
+        assert!(held.is_none() && selected.is_none());
+        assert_eq!(t.queue.summary(&t.id).unwrap().status, Status::Delivering);
+    }
+    #[test]
+    fn stale_result_releases_pending_and_keeps_audio() {
+        let t = TempQueue::new();
+        let mut pending = Some(Pending {
+            id: t.id.clone(),
+            target: Some(fake_target()),
+            preview: true,
+            generation: 3,
+        });
+        assert!(release_stale(&t.queue, &mut pending, "other", 3, 4).is_none());
+        assert!(release_stale(&t.queue, &mut pending, &t.id, 2, 4).is_none());
+        assert!(pending.is_some());
+        let kept = release_stale(&t.queue, &mut pending, &t.id, 3, 4).unwrap();
+        assert!(pending.is_none());
+        assert_eq!(kept.id, t.id);
+        let r = t.queue.read(&t.id).unwrap();
+        assert_eq!(r.item.status, Status::Cancelled);
+        assert_eq!(r.audio.len(), 64);
+    }
+    fn cap_files(root: &std::path::Path) -> usize {
+        std::fs::read_dir(root)
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == "cap"))
+            .count()
+    }
+    /// Cancels a job stuck in transcription, the way the hook does, and runs Esc handling.
+    fn esc_mid_transcription(t: &TempQueue, gate: &Arc<ProcessingGate>) -> Held {
+        gate.begin();
+        let (entered, wait) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let worker = Worker::start(
+            Box::new(BlockedTranscriber { entered, release: std::sync::Mutex::new(released) }),
+            Pipeline::default(),
+            None,
+            gate.clone(),
+        );
+        let mut pending = Some(Pending {
+            id: t.id.clone(),
+            target: Some(fake_target()),
+            preview: true,
+            generation: gate.generation(),
+        });
+        worker.send(job(gate, &t.id)).unwrap();
+        wait.recv_timeout(Duration::from_secs(3)).unwrap();
+        gate.cancel();
+        let kept = cancel_processing(&t.queue, &mut pending, &mut None, &mut None, &mut None, gate.generation()).unwrap();
+        release.send(()).unwrap();
+        let r = result(&worker);
+        assert!(!gate.is_current(r.generation));
+        assert!(pending.is_none());
+        kept
+    }
+    #[test]
+    fn esc_mid_transcription_keeps_the_recording_on_disk() {
+        let t = TempQueue::new();
+        let gate = Arc::new(ProcessingGate::default());
+        let kept = esc_mid_transcription(&t, &gate);
+        assert_eq!(kept.id, t.id);
+        assert!(kept.target.is_some());
+        assert_eq!(t.queue.summary(&t.id).unwrap().status, Status::Cancelled);
+        assert_eq!(t.queue.read(&t.id).unwrap().audio.len(), 64);
+        assert_eq!(cap_files(&t.root), 1);
+        let reopened = Queue::open(&t.root).unwrap().0;
+        assert_eq!(reopened.list().unwrap().len(), 1);
+    }
+    #[test]
+    fn kept_item_can_be_retried() {
+        let t = TempQueue::new();
+        let gate = Arc::new(ProcessingGate::default());
+        let kept = esc_mid_transcription(&t, &gate);
+        gate.begin();
+        let worker = Worker::start(
+            Box::new(FixedTranscriber("hello world".into())),
+            Pipeline::default(),
+            None,
+            gate.clone(),
+        );
+        let p = start_retranscribe(&t.queue, &worker, &gate, kept.id, kept.target, gate.generation())
+            .unwrap()
+            .unwrap_or_else(|(_, reason)| panic!("retry failed: {reason}"));
+        assert_eq!(p.id, t.id);
+        assert!(!result(&worker).result.unwrap().text.is_empty());
     }
     struct NetworkFailure;
     impl Transcriber for NetworkFailure {
