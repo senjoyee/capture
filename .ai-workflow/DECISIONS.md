@@ -2815,3 +2815,32 @@ Applies To:
 - Open follow-up, NOT fixed here: the hook swallows Esc in all apps while a Preview or Blocked
   pill shows, because the work-in-progress flag is never cleared there (`hook.rs` 209-212,
   overlay `state.rs` 142-145).
+
+
+### 2026-10-09 - Esc reaches the app while a Preview or Blocked pill waits
+
+Decision:
+The processing gate's `active` flag means "a job is transcribing or refining". The session clears
+it with `gate.finish()` whenever delivery returns, whatever pill results (inserted, Preview,
+Blocked, Failed, no bound target, Accept, Paste anyway, Retry-redeliver). Esc still cancels and
+keeps the recording during Transcribing and Refining. Changes: `session.rs`; `hook.rs` comments
+and tests only (no logic change on the audit surface).
+
+Reason:
+`finish()` ran only when text was inserted. After a Preview, Blocked or Failed pill the flag stayed
+on and the hook swallowed Esc in every app. That contradicted the docs in `hook.rs` and `state.rs`.
+
+Alternatives considered:
+- The hook asks the overlay what is showing. Breaks invariant 15 (core would know about UI).
+- Clear the flag inside `present()` / `land()`. A hidden side effect, notably on Accept.
+- A generation-checked `finish()`. A new method on the audit surface to close a microsecond race.
+
+Tradeoff:
+Esc can no longer abort the short paste after Accept or Paste anyway; Dismiss is the cancel route.
+Esc on a Failed pill now goes to the app instead of dropping the Retry target.
+
+Applies To:
+- `crates/capture-app/src/session.rs`
+- `crates/capture-core/src/hotkey/hook.rs` (comments and tests only)
+- `crates/capture-overlay/src/state.rs` (comment only)
+- Closes the open follow-up in the 2026-10-08 entry.

@@ -50,6 +50,7 @@ pub enum HookError {
 #[derive(Debug, Default)]
 pub struct ProcessingGate {
     generation: AtomicU64,
+    /// True while a job is transcribing/refining; Esc is taken then, never while a pill waits on the user.
     active: AtomicBool,
 }
 impl ProcessingGate {
@@ -207,7 +208,8 @@ impl HookState {
         }
 
         // §7.8, and the reason `consumes_escape` is a query rather than an event: Esc is
-        // intercepted only while the dictate key is physically held. While locked the
+        // taken while the dictate key is held, or while a job is transcribing/refining
+        // (gate active), and never while a pill waits on the user. While locked the
         // user's hands are free and they are working in the target application, where Esc
         // dismisses dialogs, closes menus and leaves vim insert mode.
         if vk == Key::ESCAPE.0 && pressed && self.processing.active.load(Ordering::SeqCst) {
@@ -585,6 +587,27 @@ mod tests {
             "idle Esc must pass through again"
         );
         assert!(!s.on_key(Key::ESCAPE.0, false));
+    }
+
+    #[test]
+    fn esc_passes_through_once_processing_reaches_a_waiting_pill() {
+        let (mut s, rx) = default_state();
+        s.processing.begin();
+        let token = s.processing.generation();
+        s.processing.finish();
+        assert!(!s.on_key(Key::ESCAPE.0, true));
+        assert!(rx.try_recv().is_err(), "no Discard may be sent");
+        assert!(s.processing.is_current(token));
+    }
+
+    #[test]
+    fn esc_is_consumed_while_transcribing_or_refining() {
+        let (mut s, rx) = default_state();
+        s.processing.begin();
+        let token = s.processing.generation();
+        assert!(s.on_key(Key::ESCAPE.0, true));
+        assert_eq!(rx.try_recv(), Ok(Action::Discard));
+        assert!(!s.processing.is_current(token));
     }
 
     #[test]

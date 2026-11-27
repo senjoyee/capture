@@ -461,6 +461,7 @@ pub fn run(
                             // Always previews, so Accept goes through land(), which re-verifies.
                             held = Some(h);
                             present(&queue, &id, text, target, true, &overlay, &mut held, None, Some((&gate, gate.generation())))?;
+                            gate.finish();
                         }
                         RetryPlan::NeedsBinding { id } => {
                             selected = Some(id);
@@ -489,7 +490,7 @@ pub fn run(
                                     std::thread::sleep(Duration::from_millis(10));
                                 }
                             }
-                            let inserted = land(
+                            land(
                                 &queue,
                                 &h.id,
                                 text,
@@ -499,9 +500,7 @@ pub fn run(
                                 None,
                                 Some((&gate, h.generation)),
                             )?;
-                            if inserted {
-                                gate.finish();
-                            }
+                            gate.finish();
                         } else {
                             held = Some(h);
                         }
@@ -568,9 +567,8 @@ pub fn run(
                             result.timeline.as_mut(),
                             Some((&gate, result.generation)),
                         )?;
-                        if inserted {
-                            gate.finish();
-                        }
+                        // Active means a job is in the worker. Any pill that waits on the user clears it, so Esc reaches the app (state.rs Preview/Blocked).
+                        gate.finish();
                         if inserted && let Some(t) = result.timeline {
                             let refined = !matches!(
                                 out.report.refine,
@@ -583,6 +581,7 @@ pub fn run(
                             }
                         }
                     } else {
+                        gate.finish();
                         fail(
                             &overlay,
                             "No bound target. Recording and text saved; recover from tray.",

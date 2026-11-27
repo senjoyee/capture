@@ -143,6 +143,8 @@ pub enum OverlayState {
     /// `Ptt::consumes_escape` is false once the key is released, so `Esc` belongs to the
     /// application underneath. Backing out of a confirmation with `Esc` is a strong reflex,
     /// and here it would go to the wrong place — which is why Discard is a visible control.
+    /// The session also clears the hook's processing gate once this pill is shown, so the
+    /// hook does not swallow `Esc` while it waits (same for `Blocked`).
     Preview {
         /// The transcript, exactly as it would be injected.
         text: Arc<str>,
