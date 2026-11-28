@@ -56,6 +56,18 @@ const LONG: &str = concat!(
     "sentence rather than a number computed at some other scale entirely.",
 );
 
+/// About 400 characters of ordinary speech, for the near-live pills. Longer than the
+/// overlay's 150-character display cap on purpose: what is on screen should be the *end* of
+/// this, behind a leading ellipsis, wrapped to two lines and anchored to the bottom of the
+/// box. Watch that the text stays clear of the status row at every scaling.
+const LIVE_SAMPLE: &str = concat!(
+    "So the plan for the afternoon is to finish the quarterly summary, send it round to the ",
+    "team for comments, and then spend an hour on the migration checklist that keeps slipping. ",
+    "After that I want to book the rooms for the offsite, check whether the budget actually ",
+    "covers a second night, and write back to the supplier about the delayed delivery, ",
+    "because they still have not confirmed the new date and the whole schedule depends on it.",
+);
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Before any window exists. DPI awareness is a process-wide property fixed by the first
     // thing that depends on it — and in this example, getting it wrong would silently
@@ -76,6 +88,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Capture — overlay state walker (§9.6)");
     println!();
     println!("  recording | locked | transcribing | refining   live states, with the level meter");
+    println!("  recording-live | recording-live-empty | transcribing-live");
+    println!("                                     near-live transcript pills (560x116 DIP)");
     println!("  inserted  | clipboard              the brief confirmations");
     println!("  blocked   | retried                interactive — click these");
     println!("  preview   | long                   interactive — click these");
@@ -125,9 +139,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             },
 
-            "recording" => OverlayState::Recording { since: Instant::now(), locked: false },
-            "locked" => OverlayState::Recording { since: Instant::now(), locked: true },
-            "transcribing" => OverlayState::Transcribing { since: Instant::now() },
+            "recording" => OverlayState::Recording { since: Instant::now(), locked: false, live: None },
+            "locked" => OverlayState::Recording { since: Instant::now(), locked: true, live: None },
+            "transcribing" => OverlayState::Transcribing { since: Instant::now(), live: None },
+
+            // Near-live transcript pills (560x116 DIP). Recording shows the words at full
+            // strength with the meter; Transcribing shows the same words dimmed; the empty
+            // one shows the dim ellipsis. `LIVE_SAMPLE` is longer than the 150-character
+            // display cap, so the leading ellipsis and bottom-anchored wrapping are on screen.
+            "recording-live" => OverlayState::Recording {
+                since: Instant::now(),
+                locked: false,
+                live: Some(LIVE_SAMPLE.into()),
+            },
+            "recording-live-empty" => OverlayState::Recording {
+                since: Instant::now(),
+                locked: false,
+                live: Some("".into()),
+            },
+            "transcribing-live" => OverlayState::Transcribing {
+                since: Instant::now(),
+                live: Some(LIVE_SAMPLE.into()),
+            },
             "refining" => OverlayState::Refining { since: Instant::now() },
 
             // The default width, and the state whose executable name overflows first. The

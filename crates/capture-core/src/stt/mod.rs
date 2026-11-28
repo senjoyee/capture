@@ -20,6 +20,7 @@
 //! either the streaming or a batch transcription path", so [`Transcriber`] does not become
 //! dead code when Phase 2 lands.
 
+pub mod live;
 pub mod models;
 
 #[cfg(feature = "cloud-stt")]
@@ -30,7 +31,7 @@ mod openai;
 pub(crate) mod wire;
 
 #[cfg(feature = "cloud-stt")]
-pub use azure::AzureTranscriber;
+pub use azure::{AzureTranscriber, RateObserver};
 #[cfg(feature = "cloud-stt")]
 pub use openai::OpenAiTranscriber;
 
@@ -38,8 +39,10 @@ pub use models::{
     AZURE_AUDIO_DEPLOYMENTS, AZURE_CHAT_DEPLOYMENTS, AZURE_ENDPOINT, AZURE_FOUNDRY_ENDPOINT,
     AZURE_FOUNDRY_OPENAI_V1, AzureChatDeployment, AzureDeployment, ChatRoute, LatencyClass,
     ParamStyle, SttModel, Streaming, TranscriptionSpeed, azure_audio_deployment,
-    azure_chat_deployment, default_chat_deployment, live_cost_multiple, model_for,
+    azure_chat_deployment, default_chat_deployment, live_available, live_cost_multiple, model_for,
+    LIVE_POLICY, LivePolicy,
 };
+pub use live::{LiveTranscriber, LiveUpdate, RateSource};
 
 use crate::audio::DeviceFormat;
 
@@ -105,6 +108,24 @@ pub trait Transcriber: Send + Sync {
     fn name(&self) -> &str;
 
     fn transcribe(&self, samples: &[f32], format: DeviceFormat) -> Result<String, SttError>;
+
+    /// One attempt, no retries, with optional preceding text to continue from.
+    ///
+    /// For the near-live display only (see [`live`]). A partial that fails should be
+    /// dropped, not retried: the next tick supersedes it, and a retry would spend the
+    /// request quota the final transcription needs. `prompt` is context for the model,
+    /// never a command. The default ignores it and defers to [`Transcriber::transcribe`],
+    /// so test fakes still work. Real providers must override this: the default inherits
+    /// `transcribe`'s retry loop, which is exactly what this method exists to avoid.
+    fn transcribe_once(
+        &self,
+        samples: &[f32],
+        format: DeviceFormat,
+        prompt: Option<&str>,
+    ) -> Result<String, SttError> {
+        let _ = prompt;
+        self.transcribe(samples, format)
+    }
 }
 
 /// A transcriber that returns a fixed string. For testing the pipeline without a network

@@ -2844,3 +2844,60 @@ Applies To:
 - `crates/capture-core/src/hotkey/hook.rs` (comments and tests only)
 - `crates/capture-overlay/src/state.rs` (comment only)
 - Closes the open follow-up in the 2026-10-08 entry.
+
+
+### 2026-11-27 - Near-live partial transcript from the batch deployment; display-only
+
+Decision:
+While the key is held, the overlay shows a rolling transcript built from repeated calls to the
+existing batch deployment (`gpt-4o-mini-transcribe`), at most one every 1.5 s. Each call sends only
+the audio since the last commit point. Every ~8 s the end is snapped to the quietest 20 ms frame and
+that text freezes; the next call starts there with the frozen text's tail as `prompt`. The text that
+is typed still comes from one full pass at release. On by default, switchable from the tray ("Show
+words while speaking"), and off automatically when the observed rate limit is below `min_rpm` (120)
+or unknown (so the first dictation of a session uses the classic pill). Chosen by the user over a
+realtime deployment or OpenAI direct, both of which need new setup.
+
+Reason:
+The user wants to see that they are being heard. The July deferral rested on the resource having no
+streaming deployment; that blocks overlap with speech (§5.1), not a display built from batch calls.
+Measured before building: the deployment reports `x-ratelimit-limit-requests: 10000` per minute,
+against Microsoft's documented 3 RPM default for speech-to-text (quota page, checked 2026-11-27). The
+plan stopped at that measurement and would not have gone further below 120.
+
+Partially reverses:
+- 2026-07-29 "Live transcription deferred" — the display half only.
+- The reduced `Transcribing` row noted in Phase 3. It does NOT revise G1 and does not satisfy §5.1:
+  nothing overlaps the final pass with speech.
+
+Alternatives Considered:
+- Resend the whole recording so far each tick: cost grows with the square of length (~5.5x at 15 s,
+  20x at 60 s, 60x at 3 min).
+- Sliding window with fuzzy text stitching: words duplicated or dropped at the seams.
+- Cap at ~20 s: no feedback on long locked dictations, where it matters most. A per-recording cap
+  (240 requests) is kept as a safety net.
+- Run partials on the final's worker or HTTP agent: the final would queue behind a partial or lose
+  its warm connection (~+170 ms).
+
+Tradeoff:
+About 4-5x the audio sent, whatever the length. Words lag speech by ~1.5-3 s, and the newest words
+can change as the tail is re-transcribed. Partials are raw: vocabulary and snippets apply only to the
+final, so the typed text can differ from what was shown. Soft speech below the silence gate (RMS
+0.004, a guess) may show no live words. Quitting while a partial is in flight can wait up to 5 s.
+After 3 consecutive non-429 failures, or any 429, partials stop for that recording.
+
+Verification still owed:
+The §9 A/B in `.ai-workflow/LIVE-TEXT-PLAN.md` (20 dictations off, 20 on): live-on p50 < 800 ms and
+p95 < 1.2 s, transcribe p50 within +50 ms of live-off, `rate_limited` = 0. Record the numbers here.
+
+Notes:
+`models.rs` `VERIFIED_ON` was moved to 2026-11-27, but only the quota facts and the `prompt`
+parameter were re-checked that day; the model and deployment rows were not re-verified. Rate-limit
+header names live in `azure.rs` as protocol constants, not in the config table.
+
+Applies To:
+- `crates/capture-core/src/stt/{live.rs, models.rs, wire.rs, azure.rs, mod.rs}`,
+  `audio/sink.rs`, `metrics.rs`, `tests/{leaks.rs, live_planner.rs}`
+- `crates/capture-overlay/src/{state.rs, render.rs, window.rs, lib.rs}`, `examples/states.rs`
+- `crates/capture-app/src/{session.rs, tray.rs, main.rs}`
+- `PRODUCT.md` §5.1 and §8.1; `CLAUDE.md` structure block

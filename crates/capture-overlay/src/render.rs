@@ -31,7 +31,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
     D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Factory,
     ID2D1RenderTarget, ID2D1SolidColorBrush,
@@ -39,10 +39,11 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+    DWRITE_PARAGRAPH_ALIGNMENT_FAR, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
     DWRITE_TRIMMING,
-    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+    DWriteCreateFactory,
     IDWriteFactory, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -60,7 +61,9 @@ use windows::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
 use windows::core::Interface;
 use windows_numerics::Vector2;
 
-use crate::state::{DEFAULT_HEIGHT_DIP, DEFAULT_WIDTH_DIP, Hit};
+use crate::state::{
+    DEFAULT_HEIGHT_DIP, DEFAULT_WIDTH_DIP, Hit, LIVE_TAIL_CHARS, STATUS_ROW_DIP, tail_for_display,
+};
 use crate::window::scale;
 use crate::{OverlayError, OverlayState};
 
@@ -168,6 +171,9 @@ pub(crate) struct Renderer {
     preview: IDWriteTextFormat,
     /// Like `hint`, but left-aligned, for the note under `Preview`'s transcript.
     hint_left: IDWriteTextFormat,
+    /// Near-live transcript: wrapping, leading-aligned, and **bottom**-aligned (far), so the
+    /// newest line stays put at the bottom of its box and older text scrolls up and out.
+    live: IDWriteTextFormat,
 
     /// Memory DC holding `dib`, handed to `UpdateLayeredWindow`.
     dc: HDC,
@@ -249,6 +255,7 @@ impl Renderer {
         let button = text_format(&dwrite, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
         let preview = text_format(&dwrite, 15.0, DWRITE_FONT_WEIGHT_NORMAL)?;
         let hint_left = text_format(&dwrite, 12.0, DWRITE_FONT_WEIGHT_NORMAL)?;
+        let live = text_format(&dwrite, 14.0, DWRITE_FONT_WEIGHT_NORMAL)?;
         // SAFETY: both formats were just created.
         unsafe {
             body.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING).map_err(err)?;
@@ -282,6 +289,15 @@ impl Renderer {
             hint_left.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER).map_err(err)?;
             hint_left.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP).map_err(err)?;
 
+            // The live transcript wraps, and anchors to the bottom of its box. Far
+            // alignment means that if the text ever needs more lines than fit, the overflow
+            // goes off the *top* (the oldest words), not the bottom. `draw_live` clips to
+            // the box. `tail_for_display` bounds the length regardless, so the clipping is
+            // a safety net, not the plan.
+            live.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING).map_err(err)?;
+            live.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_FAR).map_err(err)?;
+            live.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP).map_err(err)?;
+
             // With wrapping off, overflow clips mid-glyph unless it is trimmed. An ellipsis
             // says "there was more" where a clean cut looks like the name itself.
             let ellipsis = dwrite.CreateEllipsisTrimmingSign(&body).map_err(err)?;
@@ -310,6 +326,7 @@ impl Renderer {
             button,
             preview,
             hint_left,
+            live,
             dc,
             dib,
             bits,
@@ -383,7 +400,15 @@ impl Renderer {
         // would show a waveform frozen at whatever the last sample happened to be, which
         // reads as a hang rather than as progress.
         if matches!(state, OverlayState::Recording { .. }) {
-            self.draw_meter(level, self.height_dip)?;
+            self.draw_meter(level)?;
+        }
+
+        // The near-live transcript, below the status row. Display-only: nothing drawn here
+        // is ever injected.
+        match state {
+            OverlayState::Recording { live: Some(text), .. } => self.draw_live(state, text, false)?,
+            OverlayState::Transcribing { live: Some(text), .. } => self.draw_live(state, text, true)?,
+            _ => {}
         }
 
         // SAFETY: balances BeginDraw. A failure here means the target is lost, which for a
@@ -416,7 +441,7 @@ impl Renderer {
 
     /// §8.1's Recording row, and its Locked variant.
     fn draw_recording(&mut self, locked: bool, elapsed: Duration) -> Result<(), OverlayError> {
-        let h = self.height_dip;
+        let h = STATUS_ROW_DIP;
 
         // Recording dot, or the lock indicator when double-tap is engaged (§8.1's Locked
         // row is "Same, plus a lock indicator").
@@ -788,12 +813,58 @@ impl Renderer {
         self.draw_controls(state)
     }
 
+    /// The near-live transcript: the words recognised so far, in the box below the status
+    /// row. Display-only; the typed text comes from the full pass at release.
+    ///
+    /// - `Recording`: full-strength white.
+    /// - `Transcribing` (`dimmed`): the same words at 55%, because they are about to be
+    ///   replaced by the real result and should not look final.
+    /// - Empty: a dim "..." so the pill reads as "listening", not as a blank box.
+    ///
+    /// Only the newest `LIVE_TAIL_CHARS` characters are drawn (see `tail_for_display`),
+    /// and the draw is clipped to the box.
+    fn draw_live(
+        &mut self,
+        state: &OverlayState,
+        text: &str,
+        dimmed: bool,
+    ) -> Result<(), OverlayError> {
+        let Some(area) = state.live_text_area() else { return Ok(()) };
+
+        let (shown, alpha) = if text.trim().is_empty() {
+            (std::borrow::Cow::Borrowed("\u{2026}"), 0.45)
+        } else {
+            (tail_for_display(text, LIVE_TAIL_CHARS), if dimmed { 0.55 } else { 1.0 })
+        };
+        let brush = self.brush(rgba(245, 245, 247, alpha))?;
+        let label: Vec<u16> = shown.encode_utf16().collect();
+        let rect = D2D_RECT_F {
+            left: area.left,
+            top: area.top,
+            right: area.right,
+            bottom: area.bottom,
+        };
+        // SAFETY: `label` outlives the call; the rect and format are valid. CLIP keeps any
+        // overflow inside the box rather than over the status row.
+        unsafe {
+            self.target.DrawText(
+                &label,
+                &self.live,
+                &rect,
+                &brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                Default::default(),
+            );
+        }
+        Ok(())
+    }
+
     /// The status dot, in the same place in every state so it reads as one indicator
     /// changing colour rather than as different pills.
     fn draw_dot(&mut self, colour: D2D1_COLOR_F) -> Result<(), OverlayError> {
         let brush = self.brush(colour)?;
         let dot = D2D1_ELLIPSE {
-            point: Vector2 { X: DOT_X_DIP, Y: self.height_dip / 2.0 },
+            point: Vector2 { X: DOT_X_DIP, Y: STATUS_ROW_DIP / 2.0 },
             radiusX: 6.0,
             radiusY: 6.0,
         };
@@ -813,7 +884,7 @@ impl Renderer {
             left: TEXT_LEFT_DIP,
             top: 0.0,
             right: TEXT_LEFT_DIP + 54.0,
-            bottom: self.height_dip,
+            bottom: STATUS_ROW_DIP,
         };
         // SAFETY: `label` outlives the call; the rect and format are valid.
         unsafe {
@@ -837,7 +908,7 @@ impl Renderer {
             left: self.width_dip - width,
             top: 0.0,
             right: self.width_dip - HINT_RIGHT_MARGIN_DIP,
-            bottom: self.height_dip,
+            bottom: STATUS_ROW_DIP,
         };
         // SAFETY: `hint` outlives the call; the rect and format are valid.
         unsafe {
@@ -859,7 +930,7 @@ impl Renderer {
     /// fixed profile that peaks in the middle, so the meter reads as a waveform rather than
     /// a progress bar — the point is to show that the microphone is live, and a solid block
     /// that grows and shrinks looks like loading rather than listening.
-    fn draw_meter(&mut self, level: f32, h: f32) -> Result<(), OverlayError> {
+    fn draw_meter(&mut self, level: f32) -> Result<(), OverlayError> {
         let brush = self.brush(rgba(120, 200, 255, 0.95))?;
 
         // Perceptual, not linear: speech RMS spends most of its time low, so a linear meter
@@ -867,7 +938,7 @@ impl Renderer {
         let level = level.clamp(0.0, 1.0).sqrt();
 
         let left = 108.0;
-        let mid = h / 2.0;
+        let mid = STATUS_ROW_DIP / 2.0;
         for i in 0..BARS {
             // Triangular profile, 0.35 at the ends and 1.0 in the middle.
             let t = i as f32 / (BARS - 1) as f32;

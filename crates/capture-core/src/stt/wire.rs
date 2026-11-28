@@ -138,14 +138,34 @@ pub(super) fn multipart_boundary() -> String {
 }
 
 pub(super) fn multipart_body_no_model(boundary: &str, audio: &[u8]) -> Vec<u8> {
-    build(boundary, None, audio)
+    build(boundary, None, audio, None)
+}
+
+/// As [`multipart_body_no_model`], with a `prompt` field: the text the model should treat
+/// as the preceding part of the same audio.
+pub(super) fn multipart_body_no_model_prompt(
+    boundary: &str,
+    audio: &[u8],
+    prompt: Option<&str>,
+) -> Vec<u8> {
+    build(boundary, None, audio, prompt)
 }
 
 pub(super) fn multipart_body(boundary: &str, model: &str, audio: &[u8]) -> Vec<u8> {
-    build(boundary, Some(model), audio)
+    build(boundary, Some(model), audio, None)
 }
 
-fn build(boundary: &str, model: Option<&str>, audio: &[u8]) -> Vec<u8> {
+/// As [`multipart_body`], with a `prompt` field.
+pub(super) fn multipart_body_prompt(
+    boundary: &str,
+    model: &str,
+    audio: &[u8],
+    prompt: Option<&str>,
+) -> Vec<u8> {
+    build(boundary, Some(model), audio, prompt)
+}
+
+fn build(boundary: &str, model: Option<&str>, audio: &[u8], prompt: Option<&str>) -> Vec<u8> {
     let mut body = Vec::with_capacity(audio.len() + 512);
 
     let field = |name: &str, value: &str, body: &mut Vec<u8>| {
@@ -165,6 +185,12 @@ fn build(boundary: &str, model: Option<&str>, audio: &[u8]) -> Vec<u8> {
     // letting the model detect it removes a class of error where a noisy first syllable
     // is read as another language.
     field("language", "en", &mut body);
+
+    // Line breaks become spaces: the prompt is one run of prose, and a stray CR/LF would
+    // otherwise be the first thing in the field a proxy or parser could trip over.
+    if let Some(prompt) = prompt.filter(|p| !p.trim().is_empty()) {
+        field("prompt", &prompt.replace(['\r', '\n'], " "), &mut body);
+    }
 
     body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
     body.extend_from_slice(
@@ -262,6 +288,23 @@ mod tests {
         let body = multipart_body("B", default_stt_model().id, &[]);
         let text = String::from_utf8_lossy(&body);
         assert!(text.contains(default_stt_model().id));
+    }
+
+    #[test]
+    fn a_prompt_field_is_added_only_when_given() {
+        let text = |b: Vec<u8>| String::from_utf8_lossy(&b).into_owned();
+        assert!(!text(multipart_body_no_model("B", &[1])).contains("name=\"prompt\""));
+        assert!(!text(multipart_body_no_model_prompt("B", &[1], None)).contains("name=\"prompt\""));
+        assert!(!text(multipart_body_no_model_prompt("B", &[1], Some("  "))).contains("name=\"prompt\""));
+        let with = text(multipart_body_no_model_prompt("B", &[1], Some("hello there")));
+        assert!(with.contains("name=\"prompt\"\r\n\r\nhello there\r\n"));
+    }
+
+    #[test]
+    fn line_breaks_in_a_prompt_become_spaces() {
+        let body = multipart_body_no_model_prompt("B", &[], Some("one\r\ntwo\nthree"));
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("one  two three"));
     }
 
     #[test]

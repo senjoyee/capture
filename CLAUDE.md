@@ -73,6 +73,10 @@ crates/capture-core/            the headless core — invariant 15, no UI depend
                                 always re-verifies. Clipboard is the default method.
   src/stt/models.rs             THE config table (invariant 7). Nothing else names a model.
   src/stt/                      Transcriber trait + Azure and OpenAI implementations.
+  src/stt/live.rs               near-live partials for the overlay: a pure planner (committed
+                                prefix + rolling tail, so cost stays flat) and one worker thread
+                                with its own HTTP agent. Display-only — nothing here reaches the
+                                injector. Epoch-checked so a stale reply never shows on a newer pill.
   tests/ptt.rs                  transitions, the double-tap race, property tests.
   tests/audio_engine.rs         pre-roll inclusion, sink independence, ordering.
   tests/leaks.rs                the §4.4 guard. Own binary: it counts process threads.

@@ -314,6 +314,11 @@ realtime audio deployment, only `whisper` and `gpt-4o-mini-transcribe`. §2's p5
 deployment on the resource or the OpenAI-direct path, which is why the decision record lists both
 rather than assuming one.
 
+**Near-live display is not this section.** Since 2026-11-27 the overlay shows words while the key
+is held, from repeated calls to the same batch deployment (§8.1, `stt/live.rs`). Those calls are
+display-only: the final text still comes from one full pass that starts at release, so nothing
+here overlaps with speech and G1 stays at 800 / 1200 ms. 600 ms still needs real streaming.
+
 ### 5.2 Pre-roll buffer (G1)
 
 The microphone stream is opened and continuously fills a rolling in-memory buffer holding the
@@ -677,9 +682,9 @@ Bottom-center, click-through, never takes focus (`WS_EX_NOACTIVATE`). States:
 
 | State | Shows |
 |---|---|
-| Recording | Live level meter, elapsed time, "Esc to cancel" |
+| Recording | Live level meter, elapsed time, "Esc to cancel". With "Show words while speaking" on (tray), a taller pill also shows a near-live transcript below that row |
 | Locked | Same, plus a lock indicator (double-tap engaged) |
-| Transcribing | Rolling partial transcript — proof of progress, and it lets the user cancel early when they can see it went wrong |
+| Transcribing | Rolling partial transcript — proof of progress, and it lets the user cancel early when they can see it went wrong. Built as near-live (2026-11-27): the last partial, dimmed, while the final pass runs |
 | Refining | Brief; skipped entirely when the LLM pass is skipped |
 | Inserted | Target app name, brief |
 | Preview | The text, with accept / discard / edit (§5.4) |

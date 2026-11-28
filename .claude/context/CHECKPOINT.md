@@ -1,7 +1,74 @@
 # Session checkpoint
-_Updated: 2026-10-07 (seventeenth session — bearings, commit, rebuild) — main_
+_Updated: 2026-11-28 (near-live transcript session) — main_
 
-_**THE "2026-10-09 REBUILT, LIVE CHECKS STARTING" BLOCK IS THE NEWEST TRUTH, then "2026-10-08 ESC-KEEPS-AUDIO",
+_**THE "2026-11-27 NEAR-LIVE TRANSCRIPT" BLOCK BELOW IS THE NEWEST TRUTH.** Everything under it is older.
+The 2026-10-09 Esc work it mentions as uncommitted is now COMMITTED (`745aa9a` and `4ceeb7e`)._
+
+_**2026-11-27 — NEAR-LIVE TRANSCRIPT IN THE PILL: BUILT, TESTED, UNCOMMITTED, NOT YET LIVE-TESTED.**_
+1. _**Objective:** user asked to see the words while speaking (they described the Recording pill as
+   "capturing… dots"; in code it shows a level meter, timer, "Esc to cancel"). Plan:
+   `C:\GenAI\capture\.ai-workflow\LIVE-TEXT-PLAN.md` (steps 0-14, risks, verification). Decision
+   record: `DECISIONS.md` "2026-11-27 - Near-live partial transcript from the batch deployment;
+   display-only" (appended at end of file)._
+2. _**User decisions:** (a) "Near-live, no new setup" — repeated calls to the existing batch
+   `gpt-4o-mini-transcribe` deployment, NOT a realtime Azure model and NOT OpenAI-direct (both
+   declined again because they need new setup). (b) "Yes, check the limit" — approved committing the
+   Esc work and the rate-limit gate. (c) Plan approved to proceed after the gate passed._
+3. _**Gate result:** `cargo run -p capture-core --example stt_check` printed "Azure allows 10000
+   requests per minute (9999 remaining right now)." Docs say 3 RPM default; `min_rpm` is 120. Passed._
+4. _**Design in one line:** worker thread `capture-live` with its OWN `ureq` agent (`for_live`), no
+   retries (`transcribe_once`), every ≥1.5 s sends audio since the last commit point; every ~8 s
+   commits at the quietest 20 ms frame and passes the committed tail as `prompt`; cost ~4-5x audio.
+   Epoch-checked (`end()` zeroes it under the send lock; app side `LiveText::accept` checks epoch +
+   `engine.is_recording()`). Partials go ONLY to `overlay.set_live_text`. Pill is 560×116 DIP when
+   live (fixed from key-down), 380×64 when off. Tray item "Show words while speaking (uses more
+   Azure)", default on via `LIVE_TEXT_DEFAULT` in `main.rs` (session-only until phase 6 settings).
+   First dictation of a session has no live words (limit unknown until first reply) — by design._
+5. _**Files (all uncommitted):** core — `stt/{live.rs NEW, models.rs, wire.rs, azure.rs, mod.rs}`,
+   `audio/sink.rs`, `metrics.rs`, `examples/stt_check.rs`, `tests/{live_planner.rs NEW, leaks.rs}`;
+   overlay — `src/{state.rs, render.rs, window.rs, lib.rs}`, `examples/states.rs`; app —
+   `src/{session.rs, tray.rs, main.rs}`; docs — `PRODUCT.md` §5.1 + §8.1, `CLAUDE.md` structure
+   line, `DECISIONS.md`, this file, `LIVE-TEXT-PLAN.md` NEW. Leave `status-out.txt` and
+   `.claude/worktrees/` out of any commit (the worktree is a leftover from the overlay agent; its
+   patch is saved and already applied; it can be removed)._
+6. _**Verified:** `cargo test --workspace` all green after wiring (367 core lib + 53 overlay + 47 app
+   + leaks 4 + live_planner 1 + others). Clippy: only the 6 pre-existing warnings. Code review
+   (read-only agent): no high/medium findings._
+7. _**Review fixes DONE and verified (2026-11-27):** (1) stop partials after
+   `LIVE_POLICY.max_consecutive_failures` = 3 non-429 failures; (2) `LiveText::worker_died()` — app
+   logs "live text stopped: worker exited" once, turns live off, greys tray; (3) epoch re-checked
+   right before `transcribe_once`; (4) `openai.rs` overrides `transcribe_once` single-attempt (new
+   `wire::multipart_body_prompt`). `cargo test --workspace` green (368 core lib, 48 app, 53 overlay);
+   clippy = the 6 old warnings. Release exe rebuilt 2026-11-27 (`target\release\capture.exe`)._
+10. _**Live checks (user, one per message):** 1 warm-up dictation, classic pill, typed OK — PASS.
+   2 speak 10 s, words appear live in tall pill — PASS (last word "okay" missing from pill but typed:
+   expected lag, explained). 3 Esc while holding — PASS on second try (first try they released first
+   and got "Cancelled. Recording kept." = correct Esc-after-release behaviour). 4 locked 60 s — PASS,
+   user noted "a bit of a lag" (unclear whether pill lag or post-release typing lag — not yet
+   answered; they asked about realtime cost instead). Remaining: 5 tray toggle off → classic pill;
+   6 G1 A/B 20 off / 20 on (needs `--console` run to read summary lines)._
+11. _**Realtime cost answer given (Azure retail price API, US East, USD, read 2026-11-28):**
+   `gpt-4o-mini-transcribe` audio in $0.003/1K tokens global (~$0.003/min ≈ $0.18/h, using OpenAI's
+   per-minute figure as the token→minute conversion); near-live ≈ 4-5x partials + final ≈
+   $0.80-1.00/h (estimate); `gpt-live-transcribe` streaming $1.02/h global ($1.122 DataZone);
+   `gpt-realtime-whisper` $1.02/h; `gpt-transcribe` $0.27/h. Key point told to user: realtime
+   streaming ≈ same cost as near-live and would REPLACE it (gives final text too, restores 600 ms G1),
+   but needs a portal deployment (region permitting) + a WebSocket streaming client build. Unverified
+   third-party claim: older OpenAI audio models (whisper-1, gpt-4o-transcribe) retire Jan-Feb 2027 —
+   check whether `gpt-4o-mini-transcribe` on Azure is affected. Query used:
+   `prices.azure.com/api/retail/prices` with `serviceName eq 'Foundry Models' and armRegionName eq
+   'eastus'` (Azure pricing web pages render "$-", useless)._
+8. _**Accepted, not fixed:** quitting while a partial is in flight can wait ≤5 s (Drop joins); soft
+   speech under silence RMS 0.004 may show no words (check live); `VERIFIED_ON` bumped but only quota
+   facts re-verified (noted in DECISIONS). Pre-existing, not fixed: mojibake "â€”" in the banner
+   `println!` at `session.rs:267`; `AZURE_MAX_UPLOAD_BYTES` 25 MB vs documented 20 MB; overlay
+   `Transcribing` doc comment still says Esc can't cancel._
+9. _**Gotcha:** Capture running locks `target\release\capture.exe`, so release builds fail "Access is
+   denied" — user must Quit from the tray first. The overlay agent's worktree was based on an older
+   commit (`4dcd62c`); patches from worktree agents must be applied with
+   `git apply --include='crates/<crate>/*'` and checked, not blindly._
+
+_**OLDER: THE "2026-10-09 REBUILT, LIVE CHECKS STARTING" BLOCK, then "2026-10-08 ESC-KEEPS-AUDIO",
 then "EVENING 2026-10-07", then "LATER ON 2026-10-07", then the seventeenth session block. Where any
 disagrees with anything further down, the newer one wins.**_
 
@@ -295,8 +362,8 @@ duplicated.**
 4. **One test fixed** that had been failing on any machine where the key was actually stored.
 
 **Two Phase 3 leftovers remain, neither buildable right now:**
-1. **Rolling partial transcripts** — blocked on the provider; no live-streaming deployment exists on
-   the configured Azure resource. Needs a **formal written deferral**, not an attempt. Still owed.
+1. **Rolling partial transcripts** — superseded 2026-11-27: built as near-live partials from the
+   batch deployment (DECISIONS.md, same date). Real streaming is still not available.
 2. **RDP** — explicitly untested, cannot be exercised on this hardware. Already recorded.
 
 The eighth §8.1 state (`Refining`) was built in Step 13, so all eight now exist.
@@ -622,7 +689,24 @@ Full record: `DECISIONS.md`, 2026-08-10, "A microphone icon of its own". Short f
 
 ## Next action
 
-**THE SINGLE NEXT STEP: wait for the user's answer to one question, then commit.**
+**OPEN QUESTION TO THE USER (2026-11-28): "Keep near-live for now, or look into switching to
+realtime?"** (buttons: "Keep near-live" / "Look into realtime"). Also still unanswered: was the lag
+they saw in check 4 the pill trailing speech (expected) or slower typing after release (would be a
+G1 regression → run the A/B)?
+
+**CURRENT: finish the near-live transcript.** Live checks 1-4 PASSED (see top block item 10).
+1. If "Keep near-live": ask the lag question if still unclear, then check 5 (tray → untick "Show
+   words while speaking" → dictate → classic small pill), ONE PER MESSAGE.
+2. If "Look into realtime": send to tier-opus for a plan (WebSocket streaming client for
+   `gpt-live-transcribe`, deployment availability in their region, whether it replaces near-live and
+   the batch final, invariant 7 table entries, G1 back to 600 ms). Show the plan before building.
+   Near-live code stays usable either way — commit it first if the user agrees.
+3. Ask before committing (user approves commits per action). Commit the near-live work + docs;
+   exclude `status-out.txt` and `.claude/worktrees/`.
+4. G1 A/B (20 off, 20 on) via `target\release\capture.exe --console`, record numbers in the
+   DECISIONS entry. Optional visual parks: `cargo run -p capture-overlay --example states`.
+
+**OLDER (historical) — THE SINGLE NEXT STEP: wait for the user's answer to one question, then commit.**
 
 They were asked to run `target\release\capture.exe --status` in a PowerShell window and say
 whether the status lines appear on screen.
@@ -691,8 +775,8 @@ Get that answer before doing anything else here. If it vanishes again:
    report, skip rate and rejection rate. **This is now cheap**, because the user is dictating for
    real rather than staging a measurement session. Pass: `meets_g1()` still true, skip rate 60-85%,
    rejection rate <5%, refined-subset p95 <1200 ms. It is Phase 4's exit criterion.
-3. **The formal written deferral of rolling partial transcripts**, owed since Phase 3. Blocked on
-   the provider, not on effort. Do not let it lapse.
+3. ~~**The formal written deferral of rolling partial transcripts**~~ — superseded 2026-11-27:
+   built as near-live partials from the batch deployment (DECISIONS.md, same date).
 4. **Plan Step 14 (pre-transcription biasing)** — deliberately last, and the strongest candidate to
    split out of Phase 4 entirely. A `prompt` hint can leak into the transcript and nothing validates
    transcription output the way the gate validates refiner output.

@@ -127,6 +127,27 @@ impl MonoAudio {
         self.len() == 0
     }
 
+    /// A copy of samples `start..end`, clamped to what exists so far.
+    ///
+    /// For the near-live display, which reads a recording that is still growing from
+    /// another thread. Nothing here touches the audio callback (invariant 1): the lock is
+    /// the consumer thread's, held only for the copy, with the allocation made *outside*
+    /// it so the consumer is never kept waiting on the allocator. A stall here would show
+    /// up as `dropped` samples, which is why it is kept this short.
+    #[must_use]
+    pub fn copy_range(&self, start: usize, end: usize) -> Vec<f32> {
+        let available = self.len();
+        let end = end.min(available);
+        let start = start.min(end);
+        let mut out = Vec::with_capacity(end - start);
+        let guard = self.0.lock().expect("mono buffer poisoned");
+        // The buffer only grows during a recording, but `begin` clears it: re-clamp.
+        let end = end.min(guard.len());
+        let start = start.min(end);
+        out.extend_from_slice(&guard[start..end]);
+        out
+    }
+
     /// The format [`MonoAudio::take`] returns samples in.
     #[must_use]
     pub fn format() -> super::DeviceFormat {
@@ -332,6 +353,46 @@ mod tests {
 
         sink.finish(Outcome::Discard).unwrap();
         assert!(audio.is_empty(), "Esc must clear the buffer, not just skip injection");
+    }
+
+    fn counting(n: usize) -> MonoAudio {
+        // 16 kHz mono in, so the resampler passes it through at roughly 1:1; read the real
+        // length back rather than assuming it.
+        let audio = MonoAudio::new();
+        let mut sink = audio.sink();
+        sink.begin(DeviceFormat::new(16_000, 1)).unwrap();
+        sink.on_frames(&vec![0.5f32; n]).unwrap();
+        audio
+    }
+
+    #[test]
+    fn copy_range_returns_exactly_the_requested_samples() {
+        let audio = counting(8_000);
+        let len = audio.len();
+        assert!(len > 4_000);
+        let all = audio.copy_range(0, len);
+        assert_eq!(all.len(), len);
+        let mid = audio.copy_range(100, 200);
+        assert_eq!(mid, all[100..200]);
+    }
+
+    #[test]
+    fn copy_range_clamps_instead_of_panicking() {
+        let audio = counting(1_000);
+        let len = audio.len();
+        assert_eq!(audio.copy_range(0, len + 10_000).len(), len);
+        assert!(audio.copy_range(len + 5, len + 50).is_empty());
+        assert!(audio.copy_range(10, 5).is_empty(), "an inverted range is empty, not an error");
+        assert!(MonoAudio::new().copy_range(0, 100).is_empty());
+    }
+
+    #[test]
+    fn copy_range_does_not_consume_the_recording() {
+        let audio = counting(1_000);
+        let before = audio.len();
+        let _ = audio.copy_range(0, before);
+        assert_eq!(audio.len(), before, "reading for display must leave the final pass intact");
+        assert_eq!(audio.take().len(), before);
     }
 
     #[test]

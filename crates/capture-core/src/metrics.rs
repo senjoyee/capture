@@ -165,6 +165,9 @@ pub struct Latencies {
     totals: Vec<Duration>,
     totals_when_skipped: Vec<Duration>,
     totals_when_refined: Vec<Duration>,
+    totals_live_on: Vec<Duration>,
+    totals_live_off: Vec<Duration>,
+    live: LiveStats,
     per_stage: BTreeMap<Stage, Vec<Duration>>,
 }
 
@@ -176,12 +179,19 @@ impl Latencies {
 
     /// Record a timeline as an unrefined (skipped / disabled) path.
     pub fn record(&mut self, timeline: &Timeline) {
-        self.record_with(timeline, false);
+        self.record_with(timeline, false, false);
     }
 
-    /// Record a timeline, splitting the total into refined vs skipped buckets for the report.
-    pub fn record_with(&mut self, timeline: &Timeline, refined: bool) {
+    /// Record a timeline, splitting the total into refined vs skipped buckets for the report,
+    /// and into live-on vs live-off so the near-live pass can be shown not to have cost G1
+    /// anything (the A/B check): `live` is whether partials ran during this recording.
+    pub fn record_with(&mut self, timeline: &Timeline, refined: bool, live: bool) {
         self.totals.push(timeline.total());
+        if live {
+            self.totals_live_on.push(timeline.total());
+        } else {
+            self.totals_live_off.push(timeline.total());
+        }
         if refined {
             self.totals_when_refined.push(timeline.total());
         } else {
@@ -190,6 +200,17 @@ impl Latencies {
         for (stage, d) in timeline.stages() {
             self.per_stage.entry(*stage).or_default().push(*d);
         }
+    }
+
+    /// Add one recording's near-live numbers to the running totals.
+    pub fn add_live_stats(&mut self, stats: &LiveStats) {
+        self.live.merge(stats);
+    }
+
+    /// The accumulated near-live numbers.
+    #[must_use]
+    pub fn live_stats(&self) -> LiveStats {
+        self.live
     }
 
     #[must_use]
@@ -250,6 +271,25 @@ impl Latencies {
                 ms(percentile(&self.totals_when_refined, 95))
             ));
         }
+        // Only once the live pass has run: before that the split carries no information and
+        // the report stays as it was.
+        if !self.totals_live_on.is_empty() {
+            out.push_str(&format!(
+                "  live-on     p50 {}  p95 {}\n",
+                ms(percentile(&self.totals_live_on, 50)),
+                ms(percentile(&self.totals_live_on, 95))
+            ));
+            if !self.totals_live_off.is_empty() {
+                out.push_str(&format!(
+                    "  live-off    p50 {}  p95 {}\n",
+                    ms(percentile(&self.totals_live_off, 50)),
+                    ms(percentile(&self.totals_live_off, 95))
+                ));
+            }
+        }
+        if self.live.requests > 0 {
+            out.push_str(&self.live.report());
+        }
         for stage in Stage::ALL {
             if self.per_stage.contains_key(&stage) {
                 out.push_str(&format!(
@@ -272,6 +312,59 @@ impl Latencies {
             )),
         }
         out
+    }
+}
+
+/// What the near-live transcript cost and how it behaved, for the diagnostics pane (§8.2).
+///
+/// The live pass sends audio the final pass sends again, so its price is a multiple of the
+/// one pass the user would have paid for anyway; [`LiveStats::cost_multiple`] is that
+/// multiple. Failures are counted rather than retried, so `failed` is the honest rate at
+/// which the proxy or provider drops a partial, and `rate_limited` should stay at zero:
+/// a 429 on a partial is a 429 the final could have met next.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct LiveStats {
+    /// Partial requests sent.
+    pub requests: u64,
+    /// Requests that failed for any reason other than a 429.
+    pub failed: u64,
+    /// Requests answered with a 429.
+    pub rate_limited: u64,
+    /// Replies that arrived after their recording ended or was replaced, and were dropped.
+    pub dropped_stale: u64,
+    /// Seconds of audio uploaded by partial requests.
+    pub audio_sent_secs: f64,
+    /// Seconds of audio recorded while the live pass was running.
+    pub audio_recorded_secs: f64,
+}
+
+impl LiveStats {
+    /// Audio uploaded by the live pass divided by audio recorded: 4.0 means the live pass
+    /// sent four times as much as the recording contains, on top of the final pass.
+    /// `None` until something was recorded.
+    #[must_use]
+    pub fn cost_multiple(&self) -> Option<f64> {
+        (self.audio_recorded_secs > 0.0).then(|| self.audio_sent_secs / self.audio_recorded_secs)
+    }
+
+    /// Fold another recording's numbers into these.
+    pub fn merge(&mut self, other: &LiveStats) {
+        self.requests += other.requests;
+        self.failed += other.failed;
+        self.rate_limited += other.rate_limited;
+        self.dropped_stale += other.dropped_stale;
+        self.audio_sent_secs += other.audio_sent_secs;
+        self.audio_recorded_secs += other.audio_recorded_secs;
+    }
+
+    /// One line for the report.
+    #[must_use]
+    pub fn report(&self) -> String {
+        let cost = self.cost_multiple().map_or("-".into(), |x| format!("{x:.1}x"));
+        format!(
+            "  live        {} requests ({} failed, {} rate-limited, {} stale)  audio {cost}\n",
+            self.requests, self.failed, self.rate_limited, self.dropped_stale
+        )
     }
 }
 
@@ -553,12 +646,63 @@ mod tests {
     #[test]
     fn record_with_splits_refined_and_skipped_totals_in_the_report() {
         let mut l = Latencies::new();
-        l.record_with(&timeline_of(&[(Stage::Transcribe, 100)]), false);
-        l.record_with(&timeline_of(&[(Stage::Transcribe, 800)]), true);
+        l.record_with(&timeline_of(&[(Stage::Transcribe, 100)]), false, false);
+        l.record_with(&timeline_of(&[(Stage::Transcribe, 800)]), true, false);
         let r = l.report();
         assert!(r.contains("total-skip"));
         assert!(r.contains("total-refine"));
         assert_eq!(l.count(), 2);
+    }
+
+    #[test]
+    fn the_report_splits_live_on_from_live_off_only_once_live_has_run() {
+        let mut l = Latencies::new();
+        l.record_with(&timeline_of(&[(Stage::Transcribe, 500)]), false, false);
+        assert!(!l.report().contains("live-on"), "no live recordings, no live lines");
+
+        l.record_with(&timeline_of(&[(Stage::Transcribe, 700)]), false, true);
+        let r = l.report();
+        assert!(r.contains("live-on"));
+        assert!(r.contains("live-off"));
+        assert_eq!(l.count(), 2);
+    }
+
+    #[test]
+    fn plain_record_counts_as_live_off() {
+        let mut l = Latencies::new();
+        l.record(&timeline_of(&[(Stage::Transcribe, 500)]));
+        l.record_with(&timeline_of(&[(Stage::Transcribe, 600)]), false, true);
+        let r = l.report();
+        assert!(r.contains("live-off    p50 500ms"), "{r}");
+    }
+
+    #[test]
+    fn live_cost_is_audio_sent_over_audio_recorded() {
+        let s = LiveStats { audio_sent_secs: 40.0, audio_recorded_secs: 10.0, ..Default::default() };
+        assert_eq!(s.cost_multiple(), Some(4.0));
+        assert_eq!(LiveStats::default().cost_multiple(), None, "nothing recorded, no multiple");
+    }
+
+    #[test]
+    fn live_stats_accumulate_across_recordings_and_reach_the_report() {
+        let mut l = Latencies::new();
+        l.record_with(&timeline_of(&[(Stage::Transcribe, 500)]), false, true);
+        let one = LiveStats {
+            requests: 5,
+            failed: 1,
+            rate_limited: 0,
+            dropped_stale: 2,
+            audio_sent_secs: 20.0,
+            audio_recorded_secs: 5.0,
+        };
+        l.add_live_stats(&one);
+        l.add_live_stats(&one);
+        let total = l.live_stats();
+        assert_eq!((total.requests, total.failed, total.dropped_stale), (10, 2, 4));
+        assert_eq!(total.cost_multiple(), Some(4.0));
+        let r = l.report();
+        assert!(r.contains("10 requests (2 failed, 0 rate-limited, 4 stale)"), "{r}");
+        assert!(r.contains("4.0x"));
     }
 
     #[test]
