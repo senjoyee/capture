@@ -28,13 +28,16 @@ use std::time::Duration;
 
 use windows::Win32::Foundation::{HWND, POINT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
-    D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Factory,
-    ID2D1RenderTarget, ID2D1SolidColorBrush,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
+    D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Factory, ID2D1GradientStopCollection,
+    ID2D1LinearGradientBrush, ID2D1RadialGradientBrush, ID2D1RenderTarget, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -60,6 +63,7 @@ use windows::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
 use windows::core::Interface;
 use windows_numerics::Vector2;
 
+use crate::meter::METER_BARS;
 use crate::state::{DEFAULT_HEIGHT_DIP, DEFAULT_WIDTH_DIP, Hit};
 use crate::window::scale;
 use crate::{OverlayError, OverlayState};
@@ -122,12 +126,43 @@ fn truncate_for_preview(text: &str) -> (String, usize) {
     (shown + "…", total - PREVIEW_MAX_CHARS)
 }
 
-/// Level meter geometry.
-const BARS: usize = 24;
+/// Level meter geometry. The meter spans `METER_LEFT_DIP..METER_RIGHT_DIP`, split into
+/// `METER_BARS` equal slots with one bar centred in each.
+const METER_LEFT_DIP: f32 = 104.0;
+const METER_RIGHT_DIP: f32 = 222.0;
 const BAR_WIDTH_DIP: f32 = 3.0;
-const BAR_GAP_DIP: f32 = 3.0;
-const BAR_MAX_DIP: f32 = 26.0;
 const BAR_MIN_DIP: f32 = 3.0;
+const BAR_RANGE_DIP: f32 = 25.0;
+
+// The bars must end before the hint column starts, or the longest hint ("locked · Esc to
+// cancel") draws over the newest bars. The old meter ended at ~249 DIP against a column
+// starting at 230, which is the overlap this replaces.
+const _: () = assert!(METER_RIGHT_DIP < DEFAULT_WIDTH_DIP - HINT_WIDE_DIP);
+// The tallest bar fits inside the pill.
+const _: () = assert!(BAR_MIN_DIP + BAR_RANGE_DIP < DEFAULT_HEIGHT_DIP);
+
+/// Halo behind the recording dot: radius, and the period of its pulse.
+const HALO_RADIUS_DIP: f32 = 13.0;
+const HALO_PERIOD_S: f32 = 1.2;
+
+/// Left edge and height of bar `i` for a level `v` in 0..1, in DIPs.
+fn bar_geometry(i: usize, v: f32) -> (f32, f32) {
+    let slot = (METER_RIGHT_DIP - METER_LEFT_DIP) / METER_BARS as f32;
+    let x = METER_LEFT_DIP + (i as f32 + 0.5) * slot - BAR_WIDTH_DIP / 2.0;
+    let height = BAR_MIN_DIP + BAR_RANGE_DIP * v.clamp(0.0, 1.0);
+    (x, height)
+}
+
+/// Older bars are fainter: 0.35 for the oldest, 1.0 for the newest.
+fn bar_opacity(i: usize) -> f32 {
+    0.35 + 0.65 * i as f32 / (METER_BARS - 1) as f32
+}
+
+/// Opacity of the halo at `t` seconds into the recording, 0.35..1.0, one pulse per period.
+fn halo_opacity(t: f32) -> f32 {
+    let phase = (std::f32::consts::TAU * t / HALO_PERIOD_S).sin();
+    0.35 + 0.65 * (0.5 + 0.5 * phase)
+}
 
 fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
     // Direct2D takes straight (non-premultiplied) colour and premultiplies on output when
@@ -340,7 +375,7 @@ impl Renderer {
         &mut self,
         hwnd: HWND,
         state: &OverlayState,
-        level: f32,
+        bars: &[f32; METER_BARS],
         elapsed: Duration,
     ) -> Result<(), OverlayError> {
         let err = |e: windows::core::Error| OverlayError::Graphics(e.to_string());
@@ -362,10 +397,32 @@ impl Renderer {
             self.target.Clear(Some(&rgba(0, 0, 0, 0.0)));
         }
 
+        // EndDraw must run even when a drawing step fails: an unbalanced BeginDraw leaves
+        // the target in a drawing state and every later frame fails with it. So the steps
+        // run in `draw_state`, and the first error is returned only after EndDraw.
+        let body = self.draw_state(state, bars, elapsed);
+
+        // SAFETY: balances BeginDraw. A failure here means the target is lost, which for a
+        // WIC target cannot happen from a device reset — so it is reported, not retried.
+        let end = unsafe { self.target.EndDraw(None, None) }.map_err(err);
+
+        body?;
+        end?;
+
+        self.present(hwnd)
+    }
+
+    /// Everything drawn between BeginDraw and EndDraw.
+    fn draw_state(
+        &mut self,
+        state: &OverlayState,
+        bars: &[f32; METER_BARS],
+        elapsed: Duration,
+    ) -> Result<(), OverlayError> {
         self.draw_background()?;
 
         match state {
-            OverlayState::Hidden => unreachable!("returned above"),
+            OverlayState::Hidden => unreachable!("returned before BeginDraw"),
             OverlayState::Recording { locked, .. } => self.draw_recording(*locked, elapsed)?,
             OverlayState::Transcribing { .. } => self.draw_transcribing(elapsed)?,
             OverlayState::Refining { .. } => self.draw_refining(elapsed)?,
@@ -383,22 +440,22 @@ impl Renderer {
         // would show a waveform frozen at whatever the last sample happened to be, which
         // reads as a hang rather than as progress.
         if matches!(state, OverlayState::Recording { .. }) {
-            self.draw_meter(level, self.height_dip)?;
+            self.draw_meter(bars)?;
         }
-
-        // SAFETY: balances BeginDraw. A failure here means the target is lost, which for a
-        // WIC target cannot happen from a device reset — so it is reported, not retried.
-        unsafe { self.target.EndDraw(None, None) }.map_err(err)?;
-
-        self.present(hwnd)
+        Ok(())
     }
 
     /// The pill itself, common to every visible state.
     ///
-    /// Near-black at 88%, which reads over both light and dark applications without the
+    /// A near-black vertical gradient at 90% (a touch lighter at the top) with a faint
+    /// white hairline, which reads over both light and dark applications without the
     /// overlay becoming the brightest thing on screen.
     fn draw_background(&mut self) -> Result<(), OverlayError> {
-        let bg = self.brush(rgba(18, 18, 20, 0.88))?;
+        let stops = self.gradient_stops(&[
+            D2D1_GRADIENT_STOP { position: 0.0, color: rgba(30, 30, 35, 0.90) },
+            D2D1_GRADIENT_STOP { position: 1.0, color: rgba(14, 14, 17, 0.90) },
+        ])?;
+        let bg = self.linear_brush((0.0, 0.0), (0.0, self.height_dip), &stops)?;
         let pill = D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
                 left: 0.0,
@@ -411,6 +468,22 @@ impl Renderer {
         };
         // SAFETY: brush and target are both live.
         unsafe { self.target.FillRoundedRectangle(&pill, &bg) };
+
+        // Inset by half the stroke width so the 1 DIP line sits wholly inside the pill
+        // instead of being clipped at the bitmap edge.
+        let outline = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: 0.5,
+                top: 0.5,
+                right: self.width_dip - 0.5,
+                bottom: self.height_dip - 0.5,
+            },
+            radiusX: RADIUS_DIP - 0.5,
+            radiusY: RADIUS_DIP - 0.5,
+        };
+        let line = self.brush(rgba(255, 255, 255, 0.10))?;
+        // SAFETY: brush and target are both live; a null stroke style means solid.
+        unsafe { self.target.DrawRoundedRectangle(&outline, &line, 1.0, None) };
         Ok(())
     }
 
@@ -425,6 +498,7 @@ impl Renderer {
         } else {
             rgba(235, 60, 60, 1.0) // red: hold to record
         };
+        self.draw_halo(accent, elapsed)?;
         self.draw_dot(accent)?;
         if locked {
             // A second ring, so the locked state is distinguishable without relying on
@@ -853,28 +927,53 @@ impl Renderer {
         Ok(())
     }
 
-    /// The level meter: a row of bars whose height follows the input level.
+    /// A soft glow behind the recording dot that pulses, so the pill reads as live even in
+    /// a silent room. Drawn before the dot so the dot stays crisp on top.
+    fn draw_halo(&mut self, accent: D2D1_COLOR_F, elapsed: Duration) -> Result<(), OverlayError> {
+        let inner = D2D1_COLOR_F { a: 0.55, ..accent };
+        let outer = D2D1_COLOR_F { a: 0.0, ..accent };
+        let stops = self.gradient_stops(&[
+            D2D1_GRADIENT_STOP { position: 0.45, color: inner },
+            D2D1_GRADIENT_STOP { position: 1.0, color: outer },
+        ])?;
+        let centre = Vector2 { X: DOT_X_DIP, Y: self.height_dip / 2.0 };
+        let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+            center: centre,
+            gradientOriginOffset: Vector2 { X: 0.0, Y: 0.0 },
+            radiusX: HALO_RADIUS_DIP,
+            radiusY: HALO_RADIUS_DIP,
+        };
+        // SAFETY: the target and the stop collection are live; null brush properties mean
+        // the defaults.
+        let brush: ID2D1RadialGradientBrush =
+            unsafe { self.target.CreateRadialGradientBrush(&props, None, &stops) }
+                .map_err(|e| OverlayError::Graphics(e.to_string()))?;
+        // SAFETY: the brush was just created.
+        unsafe { brush.SetOpacity(halo_opacity(elapsed.as_secs_f32())) };
+        let halo = D2D1_ELLIPSE {
+            point: centre,
+            radiusX: HALO_RADIUS_DIP,
+            radiusY: HALO_RADIUS_DIP,
+        };
+        // SAFETY: brush and target are both live.
+        unsafe { self.target.FillEllipse(&halo, &brush) };
+        Ok(())
+    }
+
+    /// The level meter: a scrolling history, oldest bar on the left, newest on the right.
     ///
-    /// The bars are not all the same height for a given level. Each one is scaled by a
-    /// fixed profile that peaks in the middle, so the meter reads as a waveform rather than
-    /// a progress bar — the point is to show that the microphone is live, and a solid block
-    /// that grows and shrinks looks like loading rather than listening.
-    fn draw_meter(&mut self, level: f32, h: f32) -> Result<(), OverlayError> {
-        let brush = self.brush(rgba(120, 200, 255, 0.95))?;
+    /// One gradient brush spans the whole meter so the colour belongs to the position, not
+    /// to each bar; older bars are drawn fainter, which makes the scroll direction obvious.
+    fn draw_meter(&mut self, bars: &[f32; METER_BARS]) -> Result<(), OverlayError> {
+        let stops = self.gradient_stops(&[
+            D2D1_GRADIENT_STOP { position: 0.0, color: rgba(80, 200, 255, 1.0) },
+            D2D1_GRADIENT_STOP { position: 1.0, color: rgba(170, 125, 255, 1.0) },
+        ])?;
+        let mid = self.height_dip / 2.0;
+        let brush = self.linear_brush((METER_LEFT_DIP, mid), (METER_RIGHT_DIP, mid), &stops)?;
 
-        // Perceptual, not linear: speech RMS spends most of its time low, so a linear meter
-        // barely moves. A square root spreads the bottom of the range out.
-        let level = level.clamp(0.0, 1.0).sqrt();
-
-        let left = 108.0;
-        let mid = h / 2.0;
-        for i in 0..BARS {
-            // Triangular profile, 0.35 at the ends and 1.0 in the middle.
-            let t = i as f32 / (BARS - 1) as f32;
-            let profile = 0.35 + 0.65 * (1.0 - (t - 0.5).abs() * 2.0);
-            let height = (BAR_MIN_DIP + (BAR_MAX_DIP - BAR_MIN_DIP) * level * profile).max(BAR_MIN_DIP);
-
-            let x = left + i as f32 * (BAR_WIDTH_DIP + BAR_GAP_DIP);
+        for (i, &v) in bars.iter().enumerate() {
+            let (x, height) = bar_geometry(i, v);
             let bar = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
                     left: x,
@@ -886,7 +985,10 @@ impl Renderer {
                 radiusY: BAR_WIDTH_DIP / 2.0,
             };
             // SAFETY: brush and target are both live.
-            unsafe { self.target.FillRoundedRectangle(&bar, &brush) };
+            unsafe {
+                brush.SetOpacity(bar_opacity(i));
+                self.target.FillRoundedRectangle(&bar, &brush);
+            }
         }
         Ok(())
     }
@@ -936,6 +1038,33 @@ impl Renderer {
     fn brush(&self, colour: D2D1_COLOR_F) -> Result<ID2D1SolidColorBrush, OverlayError> {
         // SAFETY: the target is live; a null brush-properties pointer means the default.
         unsafe { self.target.CreateSolidColorBrush(&colour, None) }
+            .map_err(|e| OverlayError::Graphics(e.to_string()))
+    }
+
+    fn gradient_stops(
+        &self,
+        stops: &[D2D1_GRADIENT_STOP],
+    ) -> Result<ID2D1GradientStopCollection, OverlayError> {
+        // SAFETY: the target is live and `stops` is a valid slice for the call.
+        unsafe {
+            self.target.CreateGradientStopCollection(stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+        }
+        .map_err(|e| OverlayError::Graphics(e.to_string()))
+    }
+
+    fn linear_brush(
+        &self,
+        from: (f32, f32),
+        to: (f32, f32),
+        stops: &ID2D1GradientStopCollection,
+    ) -> Result<ID2D1LinearGradientBrush, OverlayError> {
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: Vector2 { X: from.0, Y: from.1 },
+            endPoint: Vector2 { X: to.0, Y: to.1 },
+        };
+        // SAFETY: the target and the stop collection are live; null brush properties mean
+        // the defaults.
+        unsafe { self.target.CreateLinearGradientBrush(&props, None, stops) }
             .map_err(|e| OverlayError::Graphics(e.to_string()))
     }
 }
@@ -1024,6 +1153,48 @@ const _: fn() = || {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bars_sit_inside_the_meter_span_and_do_not_overlap() {
+        let mut prev_right = METER_LEFT_DIP;
+        for i in 0..METER_BARS {
+            let (x, _) = bar_geometry(i, 0.5);
+            assert!(x >= prev_right, "bar {i} overlaps the previous one");
+            prev_right = x + BAR_WIDTH_DIP;
+            assert!(prev_right <= METER_RIGHT_DIP, "bar {i} leaves the span");
+        }
+    }
+
+    #[test]
+    fn bar_height_follows_level_and_is_clamped() {
+        assert_eq!(bar_geometry(0, 0.0).1, BAR_MIN_DIP);
+        assert_eq!(bar_geometry(0, 1.0).1, BAR_MIN_DIP + BAR_RANGE_DIP);
+        assert_eq!(bar_geometry(0, 5.0).1, BAR_MIN_DIP + BAR_RANGE_DIP);
+        assert_eq!(bar_geometry(0, -1.0).1, BAR_MIN_DIP);
+    }
+
+    #[test]
+    fn older_bars_are_fainter() {
+        assert!((bar_opacity(0) - 0.35).abs() < 1e-6);
+        assert!((bar_opacity(METER_BARS - 1) - 1.0).abs() < 1e-6);
+        for i in 1..METER_BARS {
+            assert!(bar_opacity(i) > bar_opacity(i - 1));
+        }
+    }
+
+    #[test]
+    fn halo_opacity_stays_in_range_and_pulses() {
+        let mut lo = f32::MAX;
+        let mut hi = f32::MIN;
+        for k in 0..240 {
+            let o = halo_opacity(k as f32 * 0.01);
+            assert!((0.0..=1.0).contains(&o), "out of range: {o}");
+            lo = lo.min(o);
+            hi = hi.max(o);
+        }
+        assert!(lo < 0.4 && hi > 0.95, "no pulse: {lo}..{hi}");
+        assert!((halo_opacity(0.0) - halo_opacity(HALO_PERIOD_S)).abs() < 1e-4);
+    }
 
     #[test]
     fn an_ordinary_dictation_is_never_truncated() {

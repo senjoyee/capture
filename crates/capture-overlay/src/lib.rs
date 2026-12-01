@@ -51,6 +51,7 @@
 
 #![cfg(windows)]
 
+mod meter;
 mod render;
 pub mod state;
 mod window;

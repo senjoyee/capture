@@ -86,6 +86,10 @@ crates/capture-overlay/         native Win32 layered window (§8.1, invariant 16
   src/state.rs                  OverlayState: a *display* taxonomy, deliberately not in
                                 capture-core (invariant 15) — see module docs. click_through()
                                 is per-state because Preview/Blocked will need clicks.
+  src/meter.rs                  the recording wave's model, pure: dB-scaled level, rise 30 ms /
+                                fall 200 ms smoothing, 20-bar scrolling history. No Win32, so
+                                the look's behaviour is unit-tested; window.rs ticks it,
+                                render.rs only draws bars().
   examples/dictate.rs           the end-to-end harness, moved here from capture-core when
                                 showing the overlay meant depending on this crate.
   examples/states.rs            parks any state on screen for §9.6's display matrix. Its

@@ -26,8 +26,9 @@
 
 use std::cell::RefCell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::time::Instant;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -39,7 +40,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE,
-    GetForegroundWindow, GetMessageW, GetWindowLongPtrW, HWND_TOPMOST, KillTimer, MSG,
+    GetForegroundWindow, GetMessageW, GetWindowLongPtrW, HWND_TOPMOST, IsWindowVisible, KillTimer, MSG,
     PostMessageW, PostQuitMessage, RegisterClassExW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER,
     SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, SW_HIDE, SW_SHOWNOACTIVATE,
@@ -50,6 +51,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
+use crate::meter::Meter;
 use crate::render::Renderer;
 use crate::state::{Hit, Rect};
 use crate::{Overlay, OverlayError, OverlayEvent, OverlayState};
@@ -86,11 +88,12 @@ const TIMER_DWELL: usize = 2;
 
 /// Redraw interval while something on screen is live, in milliseconds.
 ///
-/// ~33 Hz. The level meter is the only thing moving fast enough to care, and this is a
-/// status pill rather than a game — a higher rate would spend battery to no visible end.
-/// The timer only runs while [`OverlayState::animates`] is true, so an idle overlay costs
-/// nothing at all.
-const ANIMATE_MS: u32 = 30;
+/// ~60 Hz (Windows timers round 16 ms to its tick, so in practice 15.6 ms). The scrolling
+/// meter and the pulsing halo are smooth enough at this rate to read as motion rather than
+/// as steps. Unmeasured: if CPU use while recording turns out above ~1-2 %, put this back
+/// to 30. The timer only runs while [`OverlayState::animates`] is true, so an idle overlay
+/// costs nothing at all.
+const ANIMATE_MS: u32 = 16;
 
 /// How far above the bottom of the monitor the pill sits, in DIPs.
 const BOTTOM_MARGIN_DIP: f32 = 48.0;
@@ -107,6 +110,12 @@ struct Win {
     renderer: Renderer,
     state: OverlayState,
     level: Arc<AtomicU32>,
+    /// Smoothed, scrolling view of `level`. Advanced only by the animation timer, only
+    /// while recording.
+    meter: Meter,
+    /// When the meter was last advanced, so `dt` is real elapsed time and not an assumption
+    /// about the timer's period.
+    last_tick: Instant,
     dpi: u32,
     animating: bool,
     dwelling: bool,
@@ -271,6 +280,8 @@ fn create(level: Arc<AtomicU32>, events: Sender<OverlayEvent>) -> Result<Win, Ov
         renderer,
         state: OverlayState::Hidden,
         level,
+        meter: Meter::new(),
+        last_tick: Instant::now(),
         dpi,
         animating: false,
         dwelling: false,
@@ -296,7 +307,7 @@ fn message_loop(win: &mut Win, rx: &Receiver<Command>) {
         match msg.message {
             WM_OVERLAY_COMMAND if drain_commands(win, rx) => return,
             WM_OVERLAY_COMMAND => {}
-            WM_TIMER if msg.wParam.0 == TIMER_ANIMATE => redraw(win),
+            WM_TIMER if msg.wParam.0 == TIMER_ANIMATE => animate_tick(win),
             // A "brief" state's time is up. The overlay dismisses itself rather than
             // waiting to be told, so a caller that shows `Inserted` and then never speaks
             // again does not leave a pill on screen forever.
@@ -362,6 +373,16 @@ fn apply(win: &mut Win, state: OverlayState) {
     // `Inserted` immediately followed by a new `Recording` would hide the recording pill
     // partway through the next dictation.
     stop_dwelling(win);
+
+    // A new recording starts from silence: without this the previous dictation's last bars
+    // would scroll across the fresh pill. Only on *entering* Recording, so a Recording to
+    // Recording update (lock engaged) keeps its history.
+    let was_recording = matches!(win.state, OverlayState::Recording { .. });
+    if matches!(state, OverlayState::Recording { .. }) && !was_recording {
+        win.meter.reset();
+        win.level.store(0.0f32.to_bits(), Ordering::Relaxed);
+        win.last_tick = Instant::now();
+    }
     win.state = state;
 
     // §8.1's click-through requirement is a per-state property (see `OverlayState`), so
@@ -390,6 +411,10 @@ fn apply(win: &mut Win, state: OverlayState) {
     // window and G2 would then refuse every injection.
     // SAFETY: the window exists and this thread owns it.
     unsafe { let _ = ShowWindow(win.hwnd, SW_SHOWNOACTIVATE); };
+    // SAFETY: the window exists and this thread owns it.
+    if !unsafe { IsWindowVisible(win.hwnd) }.as_bool() {
+        report("not-visible-after-show", &format!("state={}", state_name(&win.state)));
+    }
 
     if animates {
         start_animating(win);
@@ -568,8 +593,12 @@ fn rebuild_if_needed(win: &mut Win) {
     }
     // On failure the old renderer is kept: it draws the previous size, which is wrong but
     // visible. Dropping it would leave the window with nothing to draw with at all.
-    if let Ok(r) = Renderer::new(win.dpi, size) {
-        win.renderer = r;
+    match Renderer::new(win.dpi, size) {
+        Ok(r) => win.renderer = r,
+        Err(e) => report(
+            "renderer-rebuild-failed",
+            &format!("state={} error={e:?}", state_name(&win.state)),
+        ),
     }
 }
 
@@ -693,13 +722,28 @@ fn position(win: &mut Win, anchor: Anchor) {
             y,
             0,
             0,
-            SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+            // No SWP_NOZORDER: it makes Windows ignore the HWND_TOPMOST insert-after above,
+            // so the pill was never re-raised and other topmost windows could cover it.
+            // SWP_NOACTIVATE keeps this from ever taking focus.
+            SWP_NOSIZE | SWP_NOACTIVATE,
         );
     }
 }
 
+/// One animation timer tick: advance the meter (recording only), then redraw.
+fn animate_tick(win: &mut Win) {
+    let now = Instant::now();
+    let dt = now.duration_since(win.last_tick);
+    win.last_tick = now;
+    if matches!(win.state, OverlayState::Recording { .. }) {
+        let level = f32::from_bits(win.level.load(Ordering::Relaxed));
+        win.meter.tick(level, dt);
+    }
+    redraw(win);
+}
+
 fn redraw(win: &mut Win) {
-    let level = f32::from_bits(win.level.load(Ordering::Relaxed));
+    let bars = win.meter.bars();
     // Both timed states carry the same `since`, so the counter runs continuously across the
     // key-up transition instead of resetting under the user's eyes.
     let elapsed = match &win.state {
@@ -716,7 +760,61 @@ fn redraw(win: &mut Win) {
     // Cloned rather than borrowed: `draw` takes `&mut self` on the renderer, which lives in
     // the same struct as the state.
     let state = win.state.clone();
-    let _ = win.renderer.draw(win.hwnd, &state, level, elapsed);
+    if let Err(e) = win.renderer.draw(win.hwnd, &state, &bars, elapsed) {
+        report("draw-failed", &format!("state={} error={e:?}", state_name(&state)));
+    }
+}
+
+/// Variant name only. Never the contents: those carry dictated text and window names.
+fn state_name(state: &OverlayState) -> &'static str {
+    match state {
+        OverlayState::Hidden => "Hidden",
+        OverlayState::Recording { .. } => "Recording",
+        OverlayState::Transcribing { .. } => "Transcribing",
+        OverlayState::Refining { .. } => "Refining",
+        OverlayState::Inserted { .. } => "Inserted",
+        OverlayState::Blocked { .. } => "Blocked",
+        OverlayState::Preview { .. } => "Preview",
+        OverlayState::Failed { .. } => "Failed",
+    }
+}
+
+/// Most lines written to the log file per process run.
+const REPORT_CAP: usize = 50;
+static REPORTED: AtomicUsize = AtomicUsize::new(0);
+
+/// One log line: `<unix secs> <kind> <detail>`.
+fn format_report(secs: u64, kind: &str, detail: &str) -> String {
+    format!("{secs} {kind} {detail}")
+}
+
+/// Say that the overlay failed to show or draw, instead of failing silently (invariant 17).
+/// Prints to stderr and appends to `%LOCALAPPDATA%\Capture\overlay.log`, at most
+/// `REPORT_CAP` lines per run. Errors writing the log are ignored. Callers must pass
+/// only state names and error text, never dictated text or window names.
+fn report(kind: &str, detail: &str) {
+    if REPORTED.fetch_add(1, Ordering::Relaxed) >= REPORT_CAP {
+        return;
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let line = format_report(secs, kind, detail);
+    eprintln!("overlay: {line}");
+    let Some(base) = std::env::var_os("LOCALAPPDATA") else {
+        return;
+    };
+    let dir = std::path::Path::new(&base).join("Capture");
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("overlay.log"))
+    {
+        use std::io::Write;
+        let _ = writeln!(f, "{line}");
+    }
 }
 
 /// Convert DIPs to physical pixels at `dpi`.
@@ -815,6 +913,14 @@ fn nc_hit_test(hwnd: HWND, lp: LPARAM) -> LRESULT {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_line_has_secs_kind_detail() {
+        assert_eq!(
+            format_report(1700000000, "draw-failed", "state=Recording error=X"),
+            "1700000000 draw-failed state=Recording error=X"
+        );
+    }
 
     #[test]
     fn dips_scale_to_physical_pixels() {

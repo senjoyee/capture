@@ -193,12 +193,14 @@ pub fn run(
     let mut recovery_cursor = 0;
     let mut counters = Counters::new();
     let mut latencies = Latencies::new();
+    let mut start_failed = false;
     loop {
         // Drain actions BEFORE accepting network completion. The hook also invalidates
         // the generation synchronously, closing the queued-Esc/result ordering race.
         if let Ok((action, action_generation)) = actions.recv_timeout(Duration::from_millis(25)) {
             match action {
                 Action::StartCapture => {
+                    start_failed = false;
                     if let Some(p) = pending.take()
                         && let Err(e) = queue.state(&p.id, Status::Cancelled, None, Some("Replaced by a new recording. Recording kept."))
                     {
@@ -233,6 +235,14 @@ pub fn run(
                         // machine naturally returns to Idle without cancelling the job.
                         continue;
                     }
+                    // Show the pill first: queue.begin does disk, encryption, fsync and SQLite
+                    // work (up to a 2 s busy timeout), and the pill must appear at key-down
+                    // regardless of that latency.
+                    started = Instant::now();
+                    overlay.show(OverlayState::Recording {
+                        since: started,
+                        locked: false,
+                    });
                     let app = target.as_ref().map_or("unknown", |t| t.exe.as_str());
                     match queue.begin(engine.format(), app) {
                         Ok((id, spool)) => {
@@ -240,14 +250,12 @@ pub fn run(
                             engine.begin(vec![spool, a.sink()])?;
                             recording = Some(id);
                             audio = Some(a);
-                            started = Instant::now();
-                            overlay.show(OverlayState::Recording {
-                                since: started,
-                                locked: false,
-                            });
                         }
                         Err(e) => {
                             fail(&overlay, &format!("Cannot save recording: {e}"), false);
+                            // The Cancel below becomes a Discard with nothing pending; that
+                            // path must not hide this Failed pill.
+                            start_failed = true;
                             hook.post(Event::Cancel)?;
                         }
                     }
@@ -278,7 +286,11 @@ pub fn run(
                         gate.generation(),
                     ) {
                         Some(k) => held = show_kept(&overlay, k),
-                        None => overlay.hide(),
+                        None => {
+                            if !std::mem::take(&mut start_failed) {
+                                overlay.hide();
+                            }
+                        }
                     }
                 }
                 Action::StopAndProcess if engine.is_recording() => {

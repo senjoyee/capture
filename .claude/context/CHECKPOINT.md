@@ -1,5 +1,66 @@
 # Session checkpoint
-_Updated: 2026-11-28 (near-live transcript session) — main_
+_Updated: 2026-11-29 (live transcription scrapped; wave plan) — main_
+
+_**2026-11-29 NEWEST — USER SAID "Yes, build the new wave now."** Answer to the questions: the wave
+"sometimes, randomly" did not show; app was usually **Notepad** (not admin -> UIPI finding 5 unlikely;
+they did not say whether words were still typed or how many screens). **WAVE PLAN STEPS 1-8 ALL BUILT
+(UNCOMMITTED).** Main session verified: `cargo test --workspace` green (40+323+19+4+3+17+56), clippy
+= the 6 old warnings. Notes done: CLAUDE.md `src/meter.rs` line; DECISIONS "2026-11-29 - Live
+transcription removed; the recording pill always shows and gets a new wave". Small stale comment
+left: `render.rs` module docs ~line 17 still say "33 Hz" (code file -> delegate to tier-haiku).
+NEXT: WAVE-PLAN live checks ONE PER MESSAGE. Check 1 PASSED 2026-12-01
+(screenshot: bars scroll, blue->purple, dot pulses, bars clear of "Esc to cancel"). Checks 2 (locked hint
+clear) and 3 (failed pill same look, Retry click works) PASSED. Check 4 (release build) and 5
+(Notepad dictations, "looks good") PASSED 2026-12-01. User asked "make sure it is always ready on
+startup": found the old HKCU Run `Capture` value back alongside the Startup shortcut (`--status`
+warned); ran `capture.exe --install-startup` -> Run value removed, shortcut kept, `--status` clean,
+StartupApproved has no disable entry. Whispr's Run value still exists (not running; user's call).
+NEXT: ask to commit (two commits suggested). Remaining optional live checks 6-10. Then ask before committing:
+suggested two commits — revert of `a149866` ("Remove near-live transcript") then the wave work.
+Leave `status-out.txt`, `.claude/worktrees/` out. Nothing pushed._
+
+_**2026-11-29 LATEST — USER SCRAPPED ALL LIVE TRANSCRIPTION. NEWEST TRUTH; everything below about
+near-live, Azure realtime and ElevenLabs is now HISTORY.** User: "scrap it, no need for live
+transcription. Go right back to before we started building the live transcription. I want only to be
+able to dictate into any app, like before. Only, make the interface, that is the wave that shows up,
+make sure it shows up everytime and also that it looks more fancy."_
+1. _**Done (UNCOMMITTED):** `git revert --no-commit a149866` (near-live) in the working tree, staged.
+   `DECISIONS.md` kept at HEAD (near-live entry stays as history; a "removed" entry still to write).
+   `CHECKPOINT.md` kept (this file). `git diff --stat 4ceeb7e -- crates Cargo.toml Cargo.lock` is
+   EMPTY = code identical to `4ceeb7e`. `LIVE-TEXT-PLAN.md`, `stt/live.rs`, `tests/live_planner.rs`
+   deleted by the revert. `cargo test --workspace` = 448 pass, 0 fail (40+323+19+4+3+17+42)._
+2. _**Set aside, not deleted:** `git stash` `stash@{0}` "realtime streaming probe + ElevenLabs plan
+   (abandoned 2026-11-29)" holds Cargo.lock, capture-core Cargo.toml (tungstenite, rustls,
+   rustls-platform-verifier, base64), `resample.rs` `to_rate`, `secret.rs` ELEVENLABS target,
+   `models.rs` realtime blocks, `examples/realtime_check.rs`, `REALTIME-PLAN.md`,
+   `ELEVENLABS-PLAN.md`. Backup of the pre-revert checkpoint in the scratchpad
+   (`CHECKPOINT.backup.md`, temporary). Still in the cloud, user's call: Azure `gpt-live-transcribe`
+   deployment; Credential Manager `Capture/ElevenLabsApiKey`._
+3. _**Wave plan (tier-opus) saved: `C:\GenAI\capture\.ai-workflow\WAVE-PLAN.md`** — 8 steps. Job 1
+   (shows every time): REAL defects (a) pill shown only AFTER `queue.begin` disk/SQLite work
+   (`session.rs:236-247`); (b) `queue.begin` failure: Failed pill then Cancel->Discard->`hide()`
+   within ~25 ms (`session.rs:249-252,272-281`); (c) `position()` passes `HWND_TOPMOST` with
+   `SWP_NOZORDER` so z-order never re-raised (`window.rs:689-697`); (d) draw errors swallowed,
+   `EndDraw` skipped on early `?` (`render.rs:361-391`). Plus an `overlay.log` diagnostic. Job 2:
+   option A "live waveform" — new pure `capture-overlay/src/meter.rs` (dB-scaled, smoothed, 20-bar
+   scrolling history), cyan->violet gradient rounded bars, pulsing dot halo, gradient + hairline
+   pill background, 16 ms redraw; `states.rs` example fed fake speech level. Shadow deferred
+   (window would grow, click geometry). Before/after mock shown to user in chat._
+4. _**Process:** global CLAUDE.md routing followed — tier-opus planned, tier-sonnet will implement
+   (main session must not edit code). Steps 1, 2, 3, 7 independent; 4->5->6 ordered; 3 and 5 both edit
+   `window.rs` (sequential)._
+
+_**OLDER 2026-11-29 — USER SWITCHED TO ELEVENLABS. Probe GATE PASS: `scribe_v3_live` commit->committed
+p50 154 ms, first partial ~0.76 s (TTS clip). Details: `.ai-workflow/REALTIME-PLAN.md` top section.
+OPEN QUESTION at top of "Next action".** Azure realtime question ("build anyway?") is DROPPED — user
+said "use something other than azure". The `gpt-live-transcribe` Azure deployment still exists (user
+may delete it in the portal; not our action)._
+
+_**2026-11-28 REALTIME PROBE: GATE FAIL (~630 ms vs 500). OPEN QUESTION at top of "Next action".**
+Near-live is COMMITTED (`a149866`). Plan + probe results: `.ai-workflow/REALTIME-PLAN.md`. Uncommitted:
+probe example, resampler `to_rate`, realtime deps in capture-core Cargo.toml, PROVISIONAL realtime
+block in models.rs, REALTIME-PLAN.md. This session followed the global CLAUDE.md tier routing
+(tier-opus plan, tier-sonnet code); the user's CLAUDE.md counts as asking for subagents._
 
 _**THE "2026-11-27 NEAR-LIVE TRANSCRIPT" BLOCK BELOW IS THE NEWEST TRUTH.** Everything under it is older.
 The 2026-10-09 Esc work it mentions as uncommitted is now COMMITTED (`745aa9a` and `4ceeb7e`)._
@@ -689,12 +750,78 @@ Full record: `DECISIONS.md`, 2026-08-10, "A microphone icon of its own". Short f
 
 ## Next action
 
-**OPEN QUESTION TO THE USER (2026-11-28): "Keep near-live for now, or look into switching to
-realtime?"** (buttons: "Keep near-live" / "Look into realtime"). Also still unanswered: was the lag
-they saw in check 4 the pill trailing speech (expected) or slower typing after release (would be a
-G1 regression → run the A/B)?
+**OPEN QUESTION TO THE USER (2026-11-29): "Build the wave fixes and new look?"** (buttons: "Yes,
+build it" / "Change the look"). Also asked, to confirm Job 1 covers their case: (1) "When the wave
+didn't show, did your words still get typed afterwards?" (yes -> display faults a/c/d; no -> key
+press not seen: start failure b, or admin window / hook removed); (2) "Which app were you typing
+into, and do you use more than one screen?"
+- **If "Yes, build it":** hand WAVE-PLAN.md steps to tier-sonnet with full briefs (each brief: goal,
+  exact files, constraints, done = `cargo test --workspace` green + clippy only the 6 old warnings).
+  Run 1, 2, 7 and (3 then 4->5->6) — window.rs edits sequential. Main session verifies tests, then
+  writes step 8 notes: DECISIONS entry "2026-11-29 live transcription removed" + topmost fix + dB
+  meter + shadow deferred; CLAUDE.md structure line for `meter.rs`; remove the `stt/live.rs` line
+  from CLAUDE.md structure map if the revert didn't (it should have — check). Then live checks from
+  WAVE-PLAN.md ONE PER MESSAGE (quit Capture before `cargo build --release -p capture-app`).
+- **If "Change the look":** ask what they want different; revise Job 2 only.
+- **Commit:** ask before committing. Suggested: commit the revert first as its own commit ("Remove
+  near-live transcript"), then wave work separately. Leave `status-out.txt`, `.claude/worktrees/`
+  out. Nothing pushed.
 
-**CURRENT: finish the near-live transcript.** Live checks 1-4 PASSED (see top block item 10).
+**SUPERSEDED 2026-11-29 (user scrapped live transcription) — everything from here to the end of this
+section is history.** Old question was: "Run the test once with your own voice?"** (buttons:
+"Here's the output" / "Skip, start building"). Command given:
+`cargo run --release -p capture-core --example realtime_check -- --provider elevenlabs --seconds 8`
+(user must start talking immediately at "Speak now..."; earlier Azure mic run got truncated text
+because speech started late / ran past the 6.8 s recording).
+- **If output pasted:** check commit->committed ≤ 500 ms, full transcript, first partial ~1 s. If the
+  transcript is cut off again, check the `rms/s` and per-channel peak lines (4-channel 48 kHz mic;
+  averaging downmix could cancel channels).
+- **Then / if "Skip, start building":** re-plan the build for ElevenLabs (REALTIME-PLAN.md steps were
+  written for Azure: drop the 24 kHz resample need (ElevenLabs takes pcm_16000), swap protocol to
+  `input_audio_chunk` + `commit:true` on last chunk, `committed_transcript`; handle ~36 s auto-commit
+  → multi-segment join on long locked dictations; 15 s idle close; Zscaler → the app's TLS for this
+  socket must use `rustls-platform-verifier`). Send to tier-opus for the revised plan (main session
+  must not edit code), show the user, then tier-sonnet per step. Also decide with the user: company
+  policy on sending audio to ElevenLabs via Zscaler (told them IT can see it); EU host option.
+- Uncommitted (ask before committing): `Cargo.lock`, `crates/capture-core/Cargo.toml` (tungstenite,
+  rustls, rustls-platform-verifier 0.7, base64, windows `Win32_System_Console`; webpki-roots removed),
+  `src/audio/resample.rs` (`to_rate`), `src/secret.rs` (`ELEVENLABS_KEY_TARGET`), `src/stt/models.rs`
+  (PROVISIONAL Azure realtime + ElevenLabs blocks), `examples/realtime_check.rs`
+  (`--provider azure|elevenlabs`, `--set-elevenlabs-key`, `--model`, `--host`, `--commit`, `--sweep`,
+  `--trace`, `--save-wav`, `--wav`, `--runs`, `--seconds`), `.ai-workflow/REALTIME-PLAN.md`.
+
+**DROPPED QUESTION (2026-11-28, after the Azure probe): "Build the full real-time
+feature anyway?"** (buttons: "Yes, build it" / "Keep near-live"). Context given to them: probe
+GATE FAIL at 500 ms — commit->completed ~630 ms flat at every `delay` and any length; about equal to
+batch for short dictations, better for long ones; live words ~1.2 s behind vs near-live ~1.5 s;
+$1.02/h vs ~$0.80-1.00/h; model lives to 2028-02 vs 2027-06; still inside PRODUCT G1 p50 < 800 ms.
+- **If "Yes, build it":** continue `.ai-workflow/REALTIME-PLAN.md` steps 3, 6-14 (steps 4 and 5 are
+  done; step 3 is partly done as a PROVISIONAL block in `models.rs`). Delegate J steps with full
+  briefs to tier-sonnet (main session must not edit code). Update the plan's G1 claim: realtime does
+  NOT restore 600 ms; record the probe numbers in the DECISIONS entry. Ask before committing.
+- **If "Keep near-live":** ask whether to commit the probe + resampler `to_rate` + deps anyway (useful
+  evidence; harmless) or revert them; write a DECISIONS entry "realtime evaluated, not adopted" with
+  the probe numbers; delete the `gpt-live-transcribe` deployment only if the user wants (their portal
+  action). Then resume near-live: check 5 (tray toggle off → classic pill), then the G1 A/B.
+- Also offer (either way): commit the probe changes — uncommitted now: `Cargo.lock`,
+  `crates/capture-core/Cargo.toml`, `src/audio/resample.rs`, `src/stt/models.rs`,
+  `examples/realtime_check.rs`, `.ai-workflow/REALTIME-PLAN.md`.
+
+**DONE 2026-11-28 since the earlier question:** user chose realtime; near-live COMMITTED as
+`a149866` (not pushed); tier-opus plan → `.ai-workflow/REALTIME-PLAN.md`; user looked at
+MAI-Transcribe (1.5 deprecated 2026-12-19, can't stream; MAI-Transcribe-2-Streaming is preview,
+streaming price unpublished — notes in the plan) then deployed `gpt-live-transcribe` (Global
+Standard) themselves; probe built (`examples/realtime_check.rs`), fixed for multi-item + `--trace`,
+`--save-wav`, per-channel peaks, rms/s; sweep run by main session on a TTS WAV → GATE FAIL.
+Probe command: `cargo run --release -p capture-core --example realtime_check -- [--wav <path>]
+[--sweep] [--delay minimal|low|medium] [--runs N] [--seconds N] [--trace] [--save-wav <path>]`.
+Working endpoint: host `ai-joyeesen-5297.cognitiveservices.azure.com`, `/openai/v1/realtime?intent=
+transcription`, `language` field. Key resolves via Credential Manager (not in shell env; `az` is
+logged into a different subscription, `DEV.SAP-PermanentLab.DEV`, so `az` can't list this resource).
+Unresolved: user's mic run truncated text ("When it says speak now, talk") — attributed to late
+start/cut-off of the 6.8 s recording, NOT re-tested on mic; first delta 4.5 s on mic vs 1.2 s on TTS.
+
+**PREVIOUS (near-live, paused): finish the near-live transcript.** Live checks 1-4 PASSED (see top block item 10).
 1. If "Keep near-live": ask the lag question if still unclear, then check 5 (tray → untick "Show
    words while speaking" → dictate → classic small pill), ONE PER MESSAGE.
 2. If "Look into realtime": send to tier-opus for a plan (WebSocket streaming client for

@@ -34,7 +34,9 @@
 #![cfg(windows)]
 
 use std::io::{BufRead, Write};
-use std::time::Instant;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use capture_overlay::{Overlay, OverlayState};
 
@@ -63,6 +65,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     capture_overlay::set_process_dpi_aware();
 
     let (overlay, events) = Overlay::spawn()?;
+    let overlay = Arc::new(overlay);
+
+    // Feeds a speech-like level so the recording pill's meter has something to show. Dropped
+    // (and so stopped and joined) when `main` ends, by any route.
+    let _feeder = LevelFeeder::start(Arc::clone(&overlay));
 
     // Clicks are reported on their own thread so the main one can stay blocked on stdin.
     // Printing them is the point: a click that produces no line is a control the window
@@ -170,11 +177,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         };
 
-        // The level meter needs a number to draw. Static rather than animated: this walk is
-        // about geometry, and a moving meter makes it harder to see whether a bar is
-        // clipped by the pill's edge at some scaling.
-        overlay.set_level(0.6);
-
         let (w, h) = state.size_dip();
         println!(
             "  showing {:<14} {w}x{h} DIP   click-through: {}   controls: {}",
@@ -188,6 +190,57 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+/// Background thread that sets the overlay's input level every 15 ms like a person talking:
+/// ~300 ms of speech (RMS 0.02-0.15) then ~400 ms of near-silence (0.001), repeating.
+///
+/// Moving rather than fixed, because the meter now scrolls and pulses and a constant level
+/// would show neither. Stops on drop (invariant 3: every spawned thread has a shutdown path).
+struct LevelFeeder {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LevelFeeder {
+    fn start(overlay: Arc<Overlay>) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            const TICK: Duration = Duration::from_millis(15);
+            // Tiny LCG; the quality of the randomness is irrelevant here.
+            let mut seed: u32 = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(1);
+            let mut next = move || {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 8) as f32 / (1u32 << 24) as f32 // 0..1
+            };
+            let mut speaking = true;
+            let mut left = Duration::from_millis(300);
+            while !thread_stop.load(Ordering::Relaxed) {
+                let level = if speaking { 0.02 + 0.13 * next() } else { 0.001 };
+                overlay.set_level(level);
+                std::thread::sleep(TICK);
+                left = left.saturating_sub(TICK);
+                if left.is_zero() {
+                    speaking = !speaking;
+                    left = Duration::from_millis(if speaking { 300 } else { 400 });
+                }
+            }
+        });
+        Self { stop, thread: Some(thread) }
+    }
+}
+
+impl Drop for LevelFeeder {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
 }
 
 /// Print the DPI of the monitor the foreground window is on, and the foreground window's

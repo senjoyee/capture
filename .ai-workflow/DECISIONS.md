@@ -2901,3 +2901,43 @@ Applies To:
 - `crates/capture-overlay/src/{state.rs, render.rs, window.rs, lib.rs}`, `examples/states.rs`
 - `crates/capture-app/src/{session.rs, tray.rs, main.rs}`
 - `PRODUCT.md` §5.1 and §8.1; `CLAUDE.md` structure block
+
+### 2026-11-29 - Live transcription removed; the recording pill always shows and gets a new wave
+
+Decision:
+Near-live partial transcript (`a149866`, entry of 2026-11-27 above) reverted in full; the realtime
+streaming probe (Azure `gpt-live-transcribe`, ElevenLabs `scribe_v3_live`) abandoned and parked in
+`git stash` "realtime streaming probe + ElevenLabs plan (abandoned 2026-11-29)". In its place:
+(1) the Recording pill is shown at key-down, before `queue.begin`'s disk/SQLite work; (2) a failed
+start leaves the Failed pill up instead of hiding it ~25 ms later; (3) `position()` no longer passes
+`SWP_NOZORDER`, so `HWND_TOPMOST` is honoured and the pill is re-raised over later topmost windows;
+(4) draw, renderer-rebuild and not-visible-after-show failures go to `%LOCALAPPDATA%\Capture\overlay.log`
+(max 50 lines per run, state names only, never text or app names), and `EndDraw` always runs;
+(5) the wave is a pure `capture-overlay/src/meter.rs` model (dB over -50..-15 dBFS, rise 30 ms /
+fall 200 ms, 20 bars scrolling every 50 ms) drawn as rounded cyan-to-violet bars with older bars
+fainter, a pulsing halo behind the red dot, and a gradient + hairline pill background in every
+state; redraw 30 ms -> 16 ms.
+
+Reason:
+User: "scrap it, no need for live transcription ... make sure [the wave] shows up everytime and also
+that it looks more fancy." They saw the wave "sometimes, randomly" not appear, usually in Notepad
+(not elevated, so the UIPI hook limit is not the likely cause). Defects 1-3 each explain a missing or
+late pill; 4 makes the next one diagnosable instead of silent (invariant 17).
+
+Alternatives Considered:
+- Keep near-live behind the tray toggle: the user asked for it gone; it cost 4-5x audio.
+- Waveform as a path curve: more code for little visible gain.
+- Drop shadow: the layered window must grow, which moves click geometry for Preview/Blocked buttons.
+  Deferred.
+- Fake motion when silent: misreports whether the mic hears anything.
+
+Tradeoff:
+60 fps redraw has unmeasured CPU cost (if over ~1-2 %, `ANIMATE_MS` goes back to 30). The -50/-15 dB
+range is a guess to tune live. The halo pulse ignores Windows "Animation effects" off. The real cause
+of the user's missing pill is not proven; overlay.log is how the next occurrence gets explained.
+Elevated foreground windows (UIPI) still block the hook - out of scope.
+
+Applies To:
+- `crates/capture-app/src/session.rs`
+- `crates/capture-overlay/src/{meter.rs (new), window.rs, render.rs, lib.rs}`, `examples/states.rs`
+- `CLAUDE.md` structure block; plan in `.ai-workflow/WAVE-PLAN.md`
