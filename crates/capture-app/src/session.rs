@@ -10,10 +10,7 @@ use capture_core::inject::{Injection, Method};
 use capture_core::metrics::{Counters, Latencies, Stage, Timeline};
 use capture_core::ptt::{Action, Event};
 use capture_core::queue::{Queue, Status};
-use capture_core::metrics::LiveStats;
-use capture_core::stt::{
-    AzureTranscriber, LiveTranscriber, LiveUpdate, Transcriber, live_available,
-};
+use capture_core::stt::{AzureTranscriber, Transcriber};
 use capture_core::target::TargetIdentity;
 use capture_core::transform::{
     AzureRefiner, Pipeline, RefineOutcome, SignalContext, TextRefiner, detect, should_refine,
@@ -43,8 +40,6 @@ struct Pending {
     target: Option<TargetIdentity>,
     preview: bool,
     generation: u64,
-    /// Whether the near-live words ran for this dictation. Only for the latency split.
-    live: bool,
 }
 struct Held {
     generation: u64,
@@ -147,123 +142,12 @@ impl Drop for Worker {
     }
 }
 
-/// Which recording the near-live words belong to, and the last words shown for it.
-///
-/// Pure bookkeeping, so the rules about stale updates can be tested without a microphone.
-/// The words it holds are **display only**: they go to the overlay and nowhere else. This
-/// type has no way to hand text to the injector, the queue or the transform; the typed text
-/// comes only from the full transcription at key release.
-struct LiveText {
-    /// Whether the user wants the words shown, and a transcriber exists to make them. Applies
-    /// from the next recording; one already running keeps what it started with.
-    enabled: bool,
-    /// Counter for epochs. Never 0, which the worker reads as "no recording".
-    last_epoch: u64,
-    /// The recording whose updates may be shown. `None` when no live recording is running.
-    epoch: Option<u64>,
-    /// The latest words accepted for that recording.
-    last: Option<Arc<str>>,
-    /// The worker thread exited (it panicked). Live text stays off for the session.
-    dead: bool,
-}
-impl LiveText {
-    fn new(enabled: bool) -> Self {
-        Self { enabled, last_epoch: 0, epoch: None, last: None, dead: false }
-    }
-    /// The worker's channel closed. Turns live text off for good, including for a recording
-    /// in progress (its pill drops back to the classic one). Returns `true` only the first
-    /// time, so the caller logs once.
-    fn worker_died(&mut self) -> bool {
-        if self.dead {
-            return false;
-        }
-        self.dead = true;
-        self.enabled = false;
-        self.epoch = None;
-        self.last = None;
-        true
-    }
-    /// A recording starts. Returns the epoch to give the worker, or `None` for the classic
-    /// pill. Fails closed on an unknown limit: the first dictation of a session has none yet.
-    fn begin(&mut self, limit: u32) -> Option<u64> {
-        self.epoch = None;
-        self.last = None;
-        if !(self.enabled && live_available(limit)) {
-            return None;
-        }
-        self.last_epoch += 1;
-        self.epoch = Some(self.last_epoch);
-        self.epoch
-    }
-    /// What the overlay's `live` field should hold now. `Some("")` is a live pill with no
-    /// words yet, so the size is fixed from key-down.
-    fn overlay_text(&self) -> Option<Arc<str>> {
-        self.epoch.map(|_| self.last.clone().unwrap_or_else(|| Arc::from("")))
-    }
-    /// An update arrived. Returns the words to show, or `None` if it is for another
-    /// recording, or nothing is recording.
-    fn accept(&mut self, update: LiveUpdate, recording: bool) -> Option<Arc<str>> {
-        if !recording || self.epoch != Some(update.epoch) {
-            return None;
-        }
-        let text: Arc<str> = Arc::from(update.text);
-        self.last = Some(text.clone());
-        Some(text)
-    }
-    /// The recording is over. Returns what the "transcribing" pill should show, `None` if
-    /// this recording was not live.
-    fn finish(&mut self) -> Option<Arc<str>> {
-        let shown = self.overlay_text();
-        self.epoch = None;
-        self.last = None;
-        shown
-    }
-}
-/// Stops the near-live pass for the recording in progress, if there is one. Must come
-/// **before** the recording's audio is taken: the worker reads its length. After this no
-/// update for the recording is sent, and any already queued are dropped by [`LiveText::accept`].
-fn stop_live(worker: Option<&LiveTranscriber>, state: &mut LiveText) -> Option<Arc<str>> {
-    if state.epoch.is_some()
-        && let Some(w) = worker
-    {
-        w.end();
-    }
-    state.finish()
-}
-/// What the live pass did since `before`. The worker's totals only ever grow.
-fn live_stats_since(now: &LiveStats, before: &LiveStats) -> LiveStats {
-    LiveStats {
-        requests: now.requests - before.requests,
-        failed: now.failed - before.failed,
-        rate_limited: now.rate_limited - before.rate_limited,
-        dropped_stale: now.dropped_stale - before.dropped_stale,
-        audio_sent_secs: now.audio_sent_secs - before.audio_sent_secs,
-        audio_recorded_secs: now.audio_recorded_secs - before.audio_recorded_secs,
-    }
-}
-
 pub fn run(
     transcriber: AzureTranscriber,
     pipeline: Pipeline,
     refiner: Option<AzureRefiner>,
     force_preview: bool,
-    live_text: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let rate = transcriber.rate_observer();
-    // The near-live worker gets its own connection pool and shares only the quota view with
-    // the final transcriber. Failing to build it costs the words, never the app.
-    let (live, live_rx) = match AzureTranscriber::for_live(transcriber.deployment(), rate.clone()) {
-        Ok(t) => {
-            let (worker, rx) = LiveTranscriber::start(Arc::new(t), Arc::new(rate.clone()));
-            (Some(worker), Some(rx))
-        }
-        Err(e) => {
-            eprintln!("Near-live words are off: {e}");
-            (None, None)
-        }
-    };
-    let mut live_text = LiveText::new(live_text && live.is_some());
-    let mut live_counted = LiveStats::default();
     let (queue, warnings) = Queue::open(Queue::default_path()?)?;
     let recovered = queue.list()?.len();
     let mut engine = AudioEngine::start(Box::new(DefaultInputDevice::new()), DEFAULT_PREROLL)?;
@@ -278,7 +162,6 @@ pub fn run(
     );
     let (overlay, events) = Overlay::spawn()?;
     let (tray, commands) = tray::start().map_err(|e| format!("tray icon: {e}"))?;
-    tray.set_live(live_text.enabled, rate.limit());
     println!("Capture â€” durable dictation; hold {binding} to speak");
     println!(
         "Microphone open for pre-roll. Pause in the tray to close it. Esc cancels processing; the recording is kept."
@@ -316,7 +199,6 @@ pub fn run(
         if let Ok((action, action_generation)) = actions.recv_timeout(Duration::from_millis(25)) {
             match action {
                 Action::StartCapture => {
-                    stop_live(live.as_ref(), &mut live_text); // a recording being replaced
                     if let Some(p) = pending.take()
                         && let Err(e) = queue.state(&p.id, Status::Cancelled, None, Some("Replaced by a new recording. Recording kept."))
                     {
@@ -345,7 +227,6 @@ pub fn run(
                             recovery_armed = Some(id);
                             overlay.show(OverlayState::Transcribing {
                                 since: Instant::now(),
-                                live: None,
                             });
                         }
                         // The press binds the target. Release starts retry, so the PTT
@@ -357,16 +238,12 @@ pub fn run(
                         Ok((id, spool)) => {
                             let a = MonoAudio::new();
                             engine.begin(vec![spool, a.sink()])?;
-                            if let (Some(epoch), Some(w)) = (live_text.begin(rate.limit()), &live) {
-                                w.begin(epoch, a.clone());
-                            }
                             recording = Some(id);
                             audio = Some(a);
                             started = Instant::now();
                             overlay.show(OverlayState::Recording {
                                 since: started,
                                 locked: false,
-                                live: live_text.overlay_text(),
                             });
                         }
                         Err(e) => {
@@ -378,10 +255,8 @@ pub fn run(
                 Action::Locked if engine.is_recording() => overlay.show(OverlayState::Recording {
                     since: started,
                     locked: true,
-                    live: live_text.overlay_text(),
                 }),
                 Action::Discard => {
-                    stop_live(live.as_ref(), &mut live_text);
                     // Esc after release cancels but keeps the recording (invariant 12). Only the
                     // Discard button or the tray ✕ deletes. Esc during recording discards that
                     // recording's own file.
@@ -408,9 +283,6 @@ pub fn run(
                 }
                 Action::StopAndProcess if engine.is_recording() => {
                     let mut timeline = Timeline::start();
-                    // Before the audio is taken. The last words stay up, dimmed, while the
-                    // full transcription runs.
-                    let live_last = stop_live(live.as_ref(), &mut live_text);
                     let done = engine.end(Outcome::Process)?;
                     timeline.mark(Stage::Capture);
                     let id = recording.take().unwrap();
@@ -440,7 +312,6 @@ pub fn run(
                         target: target.take(),
                         preview: force_preview,
                         generation,
-                        live: live_last.is_some(),
                     });
                     match worker.send(Job {
                         id: id.clone(),
@@ -448,10 +319,7 @@ pub fn run(
                         generation,
                         timeline: Some(timeline),
                     }) {
-                        Ok(()) => overlay.show(OverlayState::Transcribing {
-                            since: started,
-                            live: live_last,
-                        }),
+                        Ok(()) => overlay.show(OverlayState::Transcribing { since: started }),
                         Err(e) => {
                             queue.state(&id, Status::Failed, None, Some(&e))?;
                             pending = None;
@@ -485,7 +353,6 @@ pub fn run(
                     }
                 }
                 Action::CloseAudioStream => {
-                    stop_live(live.as_ref(), &mut live_text);
                     engine.pause()?;
                     recording = None;
                     audio = None;
@@ -497,7 +364,6 @@ pub fn run(
         while let Ok(command) = commands.try_recv() {
             match command {
                 TrayCommand::Quit => {
-                    stop_live(live.as_ref(), &mut live_text);
                     gate.cancel();
                     if engine.is_recording() {
                         engine.end(Outcome::Process)?;
@@ -508,11 +374,6 @@ pub fn run(
                     let paused = command == TrayCommand::Pause;
                     hook.post(if paused { Event::Pause } else { Event::Resume })?;
                     tray.set_paused(paused);
-                }
-                TrayCommand::LiveText(on) => {
-                    // From the next recording; one already running keeps what it started with.
-                    live_text.enabled = on && live.is_some() && !live_text.dead;
-                    tray.set_live(live_text.enabled, rate.limit());
                 }
                 TrayCommand::Recover => {
                     if engine.is_recording() || pending.is_some() {
@@ -583,7 +444,7 @@ pub fn run(
                             match start_retranscribe(&queue, &worker, &gate, id, Some(target), gate.generation())? {
                                 Ok(p) => {
                                     pending = Some(p);
-                                    overlay.show(OverlayState::Transcribing { since: Instant::now(), live: None });
+                                    overlay.show(OverlayState::Transcribing { since: Instant::now() });
                                 }
                                 Err((id, reason)) => {
                                     fail(&overlay, &reason, true);
@@ -673,9 +534,6 @@ pub fn run(
                 continue;
             }
             let p = pending.take().unwrap();
-            let live_dictation = p.live;
-            // The limit is refreshed by every response, so the tray can grey the item.
-            tray.set_live(live_text.enabled, rate.limit());
             match result.result {
                 Err(reason) => {
                     gate.finish();
@@ -716,18 +574,9 @@ pub fn run(
                                 out.report.refine,
                                 RefineOutcome::Skipped | RefineOutcome::Disabled
                             );
-                            latencies.record_with(&t, refined, live_dictation);
-                            match rate.limit() {
-                                0 => println!("{} rpm ?", t.summary()),
-                                n => println!("{} rpm {n}", t.summary()),
-                            }
+                            latencies.record_with(&t, refined);
+                            println!("{}", t.summary());
                             if latencies.count().is_multiple_of(5) {
-                                // The worker's totals are cumulative, so add only what is new.
-                                if let Some(w) = &live {
-                                    let now = w.stats();
-                                    latencies.add_live_stats(&live_stats_since(&now, &live_counted));
-                                    live_counted = now;
-                                }
                                 println!("{}\n{}", latencies.report(), counters.report());
                             }
                         }
@@ -744,30 +593,6 @@ pub fn run(
                             target: None,
                             blocked: false,
                         });
-                    }
-                }
-            }
-        }
-        // Partial words go to the overlay and nowhere else: no partial reaches `present`,
-        // `land`, the injector, the queue or the transform. The typed text comes only from
-        // the full transcription at key release. Drained even when idle so late replies do
-        // not pile up, and checked by epoch because the worker may have queued one just
-        // before `end()`.
-        if let Some(rx) = &live_rx {
-            loop {
-                match rx.try_recv() {
-                    Ok(update) => {
-                        if let Some(words) = live_text.accept(update, engine.is_recording()) {
-                            overlay.set_live_text(words);
-                        }
-                    }
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        if live_text.worker_died() {
-                            eprintln!("live text stopped: worker exited");
-                            tray.set_live(false, rate.limit());
-                        }
-                        break;
                     }
                 }
             }
@@ -824,7 +649,7 @@ fn start_retranscribe(
         gate.finish();
         return Ok(Err((id, e)));
     }
-    Ok(Ok(Pending { id, target, preview: true, generation, live: false }))
+    Ok(Ok(Pending { id, target, preview: true, generation }))
 }
 fn fail(overlay: &Overlay, reason: &str, retryable: bool) {
     eprintln!("{reason}");
@@ -1206,7 +1031,6 @@ mod tests {
             target: None,
             preview: true,
             generation: gate.generation(),
-            live: false,
         });
         assert!(!expected_result(&pending, "old", gate.generation(), &gate));
         assert_eq!(pending.as_ref().unwrap().id, "new");
@@ -1261,7 +1085,6 @@ mod tests {
             target: Some(fake_target()),
             preview: true,
             generation: 3,
-            live: false,
         });
         assert!(release_stale(&t.queue, &mut pending, "other", 3, 4).is_none());
         assert!(release_stale(&t.queue, &mut pending, &t.id, 2, 4).is_none());
@@ -1295,7 +1118,6 @@ mod tests {
             target: Some(fake_target()),
             preview: true,
             generation: gate.generation(),
-            live: false,
         });
         worker.send(job(gate, &t.id)).unwrap();
         wait.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -1529,75 +1351,5 @@ mod tests {
         assert!(!r.result.unwrap().text.is_empty());
         // Worker has no target, overlay, clipboard or injector reference: successful
         // transcription alone can never deliver text or remove a queue item.
-    }
-
-    // The main loop needs a microphone, a hook and a window, so it cannot run here. These
-    // test the bookkeeping that decides which pill is shown and which updates are accepted.
-    fn update(epoch: u64, text: &str) -> LiveUpdate {
-        LiveUpdate { epoch, text: text.into() }
-    }
-    #[test]
-    fn a_stale_epoch_update_is_ignored() {
-        let mut s = LiveText::new(true);
-        let first = s.begin(10_000).unwrap();
-        assert!(s.accept(update(first, "one"), true).is_some());
-        s.finish();
-        let second = s.begin(10_000).unwrap();
-        assert_ne!(first, second);
-        assert_ne!(second, 0);
-        // A reply from the earlier recording, queued before its `end()`.
-        assert!(s.accept(update(first, "old words"), true).is_none());
-        assert_eq!(s.overlay_text().as_deref(), Some(""), "the stale words must not be shown");
-        assert_eq!(s.accept(update(second, "new"), true).as_deref(), Some("new"));
-    }
-    #[test]
-    fn updates_are_dropped_when_nothing_is_recording_or_after_finish() {
-        let mut s = LiveText::new(true);
-        let e = s.begin(10_000).unwrap();
-        assert!(s.accept(update(e, "x"), false).is_none());
-        assert_eq!(s.accept(update(e, "hello"), true).as_deref(), Some("hello"));
-        assert_eq!(s.finish().as_deref(), Some("hello"), "last words stay up while transcribing");
-        assert!(s.accept(update(e, "late"), true).is_none());
-        assert!(s.overlay_text().is_none());
-    }
-    #[test]
-    fn toggled_off_gives_classic_pills() {
-        let mut s = LiveText::new(true);
-        s.enabled = false;
-        assert!(s.begin(10_000).is_none());
-        assert!(s.overlay_text().is_none(), "Recording and Locked get live: None");
-        assert!(s.finish().is_none(), "Transcribing gets live: None");
-        assert!(s.accept(update(1, "x"), true).is_none());
-    }
-    #[test]
-    fn a_dead_worker_turns_live_text_off_and_reports_once() {
-        let mut s = LiveText::new(true);
-        s.begin(10_000).unwrap();
-        assert!(s.worker_died(), "first report");
-        assert!(!s.worker_died(), "logged only once");
-        assert!(s.overlay_text().is_none(), "a running recording drops to the classic pill");
-        assert!(s.begin(10_000).is_none(), "new recordings are classic too");
-    }
-    #[test]
-    fn live_pill_with_no_words_yet_has_empty_text_not_none() {
-        let mut s = LiveText::new(true);
-        s.begin(10_000).unwrap();
-        assert_eq!(s.overlay_text().as_deref(), Some(""));
-        assert_eq!(s.finish().as_deref(), Some(""), "size stays fixed into Transcribing");
-    }
-    #[test]
-    fn an_unknown_or_too_low_limit_fails_closed() {
-        let mut s = LiveText::new(true);
-        assert!(s.begin(0).is_none(), "first dictation: limit unknown");
-        assert!(s.begin(3).is_none(), "the documented default quota");
-        assert!(s.begin(10_000).is_some());
-    }
-    #[test]
-    fn live_stats_since_is_the_difference() {
-        let before = LiveStats { requests: 2, audio_sent_secs: 4.0, ..Default::default() };
-        let now = LiveStats { requests: 5, failed: 1, audio_sent_secs: 10.0, ..Default::default() };
-        let d = live_stats_since(&now, &before);
-        assert_eq!((d.requests, d.failed), (3, 1));
-        assert!((d.audio_sent_secs - 6.0).abs() < 1e-9);
     }
 }

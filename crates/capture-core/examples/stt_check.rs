@@ -16,16 +16,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(text) => {
             println!("HTTP 200 — endpoint, auth and deployment are all good");
             println!("transcript of silence: {text:?}");
-            let rate = t.rate_observer();
-            if rate.limit() == 0 {
-                println!("Azure did not report a request limit.");
-            } else {
-                println!(
-                    "Azure allows {} requests per minute ({} remaining right now).",
-                    rate.limit(),
-                    rate.remaining()
-                );
-            }
         }
         Err(e) => {
             println!("FAILED: {e}");

@@ -124,49 +124,6 @@ impl Transcriber for OpenAiTranscriber {
         wire::parse_transcript(&text)
         })
     }
-
-    fn transcribe_once(
-        &self,
-        samples: &[f32],
-        format: DeviceFormat,
-        prompt: Option<&str>,
-    ) -> Result<String, SttError> {
-        let audio = wav::encode_pcm16(samples, format);
-        if audio.len() > OPENAI_MAX_UPLOAD_BYTES {
-            return Err(SttError::TooLarge {
-                bytes: audio.len(),
-                limit: OPENAI_MAX_UPLOAD_BYTES,
-            });
-        }
-
-        let boundary = wire::multipart_boundary();
-        let body = wire::multipart_body_prompt(&boundary, self.model.id, &audio, prompt);
-
-        // Deliberately not `with_retry`: see [`Transcriber::transcribe_once`].
-        let mut response = match self
-            .agent
-            .post(OPENAI_TRANSCRIPTIONS_URL)
-            .header("Authorization", &format!("Bearer {}", self.api_key))
-            .header("Content-Type", &format!("multipart/form-data; boundary={boundary}"))
-            .send(&body[..])
-        {
-            Ok(r) => r,
-            Err(ureq::Error::StatusCode(status)) => {
-                return Err(SttError::Provider { status, message: "request rejected".into() });
-            }
-            Err(e) => return Err(SttError::Network(e.to_string())),
-        };
-
-        let status = response.status().as_u16();
-        let text = response
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| SttError::Decode(e.to_string()))?;
-        if !(200..300).contains(&status) {
-            return Err(SttError::Provider { status, message: wire::provider_message(&text) });
-        }
-        wire::parse_transcript(&text)
-    }
 }
 
 #[cfg(test)]

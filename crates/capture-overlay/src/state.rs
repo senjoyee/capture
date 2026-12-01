@@ -14,7 +14,6 @@
 //! the core produces, which is what invariant 15 exists to prevent. If `capture-settings`
 //! turns out to need it in Phase 6, it can be promoted then, with a reason.
 
-use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -34,19 +33,6 @@ pub(crate) const DEFAULT_HEIGHT_DIP: f32 = 64.0;
 /// taller. See `render`'s `PREVIEW_MAX_CHARS` for what happens when the text does not fit.
 pub(crate) const PREVIEW_WIDTH_DIP: f32 = 560.0;
 pub(crate) const PREVIEW_HEIGHT_DIP: f32 = 168.0;
-
-/// The near-live transcript pill: `Recording` and `Transcribing` while they carry `live`
-/// text. Same width as `Preview`, a little shorter. Fixed from key-down (even while the text
-/// is still empty) so that the first words arriving never resize or move the pill under the
-/// user's eyes. See [`OverlayState::size_dip`].
-pub(crate) const LIVE_WIDTH_DIP: f32 = 560.0;
-pub(crate) const LIVE_HEIGHT_DIP: f32 = 116.0;
-/// The status row (dot, elapsed, meter, hint) is always the top `DEFAULT_HEIGHT_DIP` of the
-/// pill. In the default pill that is the whole pill; in the live pill the transcript sits
-/// below it. Every status widget centres on this, never on the pill's own height.
-pub(crate) const STATUS_ROW_DIP: f32 = DEFAULT_HEIGHT_DIP;
-/// How many characters of the live transcript are shown. See [`tail_for_display`].
-pub(crate) const LIVE_TAIL_CHARS: usize = 150;
 
 /// Wide enough for the message plus a paste-anyway button and a dismiss control.
 ///
@@ -70,9 +56,6 @@ const _: () = assert!(DEFAULT_WIDTH_DIP > 100.0 && DEFAULT_WIDTH_DIP < 800.0);
 const _: () = assert!(DEFAULT_HEIGHT_DIP > 20.0 && DEFAULT_HEIGHT_DIP < 200.0);
 const _: () = assert!(BLOCKED_WIDTH_DIP > DEFAULT_WIDTH_DIP && BLOCKED_WIDTH_DIP < 900.0);
 const _: () = assert!(PREVIEW_HEIGHT_DIP > DEFAULT_HEIGHT_DIP && PREVIEW_HEIGHT_DIP < 400.0);
-const _: () = assert!(LIVE_WIDTH_DIP > DEFAULT_WIDTH_DIP && LIVE_WIDTH_DIP < 900.0);
-const _: () = assert!(LIVE_HEIGHT_DIP > STATUS_ROW_DIP && LIVE_HEIGHT_DIP < 400.0);
-const _: () = assert!(STATUS_ROW_DIP <= DEFAULT_HEIGHT_DIP);
 
 /// Whether the overlay is showing, and as what.
 ///
@@ -100,11 +83,6 @@ pub enum OverlayState {
         /// Recording plus an indicator rather than as a separate layout, which is what the
         /// table describes ("Same, plus a lock indicator").
         locked: bool,
-        /// Near-live transcript: the words recognised so far, display-only. `None` is
-        /// today's 380x64 pill, unchanged. `Some` (even `Some("")`) is the taller live
-        /// pill, so the size is fixed from key-down. Never injected; the typed text comes
-        /// only from the single full pass at release.
-        live: Option<Arc<str>>,
     },
 
     /// §8.1's Transcribing row, **reduced**: the key is up and the request is in flight.
@@ -128,10 +106,6 @@ pub enum OverlayState {
         /// elapsed counter runs continuously across the transition instead of resetting to
         /// zero at the exact moment the user is watching it.
         since: Instant,
-        /// The last live text, carried over from [`OverlayState::Recording`] (dimmed on
-        /// screen, because it is about to be replaced by the real result). `None` keeps
-        /// the default pill.
-        live: Option<Arc<str>>,
     },
 
     /// §8.1's Refining row: the conditional model pass is in flight.
@@ -310,12 +284,6 @@ impl OverlayState {
             OverlayState::Blocked { .. } => (BLOCKED_WIDTH_DIP, DEFAULT_HEIGHT_DIP),
             OverlayState::Failed { .. } => (FAILED_WIDTH_DIP, DEFAULT_HEIGHT_DIP),
             OverlayState::Preview { .. } => (PREVIEW_WIDTH_DIP, PREVIEW_HEIGHT_DIP),
-            // Live mode is decided by the field being present, not by its contents, so
-            // the pill does not change size when the first words arrive.
-            OverlayState::Recording { live: Some(_), .. }
-            | OverlayState::Transcribing { live: Some(_), .. } => {
-                (LIVE_WIDTH_DIP, LIVE_HEIGHT_DIP)
-            }
             OverlayState::Hidden
             | OverlayState::Recording { .. }
             | OverlayState::Transcribing { .. }
@@ -564,48 +532,6 @@ impl OverlayState {
         }
     }
 
-    /// The area the near-live transcript is drawn into. `Some` only for `Recording` and
-    /// `Transcribing` in live mode. Kept apart from [`Self::text_area`], which is
-    /// `Preview`'s and is guarded to stay `Preview`'s alone.
-    ///
-    /// Sits entirely below the status row's widgets (the meter's bars reach 13 DIP either
-    /// side of the row's centre).
-    #[must_use]
-    pub fn live_text_area(&self) -> Option<Rect> {
-        match self {
-            OverlayState::Recording { live: Some(_), .. }
-            | OverlayState::Transcribing { live: Some(_), .. } => {
-                let (w, h) = self.size_dip();
-                Some(Rect {
-                    left: 24.0,
-                    top: STATUS_ROW_DIP - 6.0,
-                    right: w - 24.0,
-                    bottom: h - 14.0,
-                })
-            }
-            _ => None,
-        }
-    }
-
-    /// This state with its live text replaced, or `None` if the state is not in live mode.
-    ///
-    /// `None` means "ignore the update": a late text for a state that is no longer
-    /// `Recording`/`Transcribing`, or one shown without live mode, must not resize the pill
-    /// or turn it into something it was not. `since` and `locked` are preserved, so the
-    /// elapsed counter does not restart.
-    #[must_use]
-    pub fn with_live_text(&self, text: Arc<str>) -> Option<OverlayState> {
-        match self {
-            OverlayState::Recording { since, locked, live: Some(_) } => {
-                Some(OverlayState::Recording { since: *since, locked: *locked, live: Some(text) })
-            }
-            OverlayState::Transcribing { since, live: Some(_) } => {
-                Some(OverlayState::Transcribing { since: *since, live: Some(text) })
-            }
-            _ => None,
-        }
-    }
-
     /// Which control, if any, a click in physical pixels landed on.
     #[must_use]
     pub fn hit_test(&self, x: i32, y: i32, dpi: u32) -> Option<Hit> {
@@ -614,42 +540,6 @@ impl OverlayState {
             .find(|(_, r)| r.contains_px(x, y, dpi))
             .map(|(h, _)| h)
     }
-}
-
-/// The last `max_chars` characters of a live transcript, for display.
-///
-/// The live box holds about two lines, and the newest words are the ones that matter, so
-/// the *end* is kept. Rules:
-///
-/// - Counts `char`s, never bytes, so a multi-byte character is never split.
-/// - Text that already fits is returned untouched (and borrowed, so a redraw at 33 Hz does
-///   not allocate). This also makes the function idempotent.
-/// - Otherwise the cut moves forward to a word boundary, so the first word shown is whole,
-///   and a leading "…" says there is more before it. The result, ellipsis included, is at
-///   most `max_chars` characters.
-/// - A single unbroken run with no space (long URL, no-space scripts) is cut mid-word
-///   rather than shown as nothing.
-pub(crate) fn tail_for_display(text: &str, max_chars: usize) -> Cow<'_, str> {
-    let total = text.chars().count();
-    if total <= max_chars || max_chars == 0 {
-        return Cow::Borrowed(text);
-    }
-    let keep = max_chars - 1; // room for the "…"
-    let start = text.char_indices().nth(total - keep).map_or(text.len(), |(i, _)| i);
-    let slice = &text[start..];
-
-    let at_boundary = text[..start].chars().next_back().is_some_and(char::is_whitespace);
-    let rest = if at_boundary {
-        slice.trim_start()
-    } else {
-        match slice.find(char::is_whitespace) {
-            Some(i) => slice[i..].trim_start(),
-            None => slice,
-        }
-    };
-    // Dropping the partial first word must not drop everything.
-    let rest = if rest.is_empty() { slice.trim_start() } else { rest };
-    Cow::Owned(format!("…{rest}"))
 }
 
 #[cfg(test)]
@@ -666,7 +556,7 @@ mod tests {
     fn recording_is_visible_and_animates() {
         // The level meter and the elapsed counter both change without the state changing,
         // so this is what starts the redraw timer.
-        let s = OverlayState::Recording { since: Instant::now(), locked: false, live: None };
+        let s = OverlayState::Recording { since: Instant::now(), locked: false };
         assert!(s.is_visible());
         assert!(s.animates());
     }
@@ -675,8 +565,8 @@ mod tests {
     fn locking_does_not_change_the_layout_only_the_indicator() {
         // §8.1: the Locked row is "Same, plus a lock indicator".
         let since = Instant::now();
-        let unlocked = OverlayState::Recording { since, locked: false, live: None };
-        let locked = OverlayState::Recording { since, locked: true, live: None };
+        let unlocked = OverlayState::Recording { since, locked: false };
+        let locked = OverlayState::Recording { since, locked: true };
         assert_eq!(unlocked.is_visible(), locked.is_visible());
         assert_eq!(unlocked.animates(), locked.animates());
         assert_eq!(unlocked.click_through(), locked.click_through());
@@ -689,10 +579,10 @@ mod tests {
         // needs clicks must set this false rather than quietly inheriting true.
         assert!(OverlayState::Hidden.click_through());
         assert!(
-            OverlayState::Recording { since: Instant::now(), locked: true, live: None }.click_through(),
+            OverlayState::Recording { since: Instant::now(), locked: true }.click_through(),
             "the overlay must never intercept a click meant for the app underneath"
         );
-        assert!(OverlayState::Transcribing { since: Instant::now(), live: None }.click_through());
+        assert!(OverlayState::Transcribing { since: Instant::now() }.click_through());
         assert!(OverlayState::Refining { since: Instant::now() }.click_through());
         assert!(inserted(false).click_through());
     }
@@ -712,9 +602,9 @@ mod tests {
         // key-down to dismissal has something on screen.
         let since = Instant::now();
         for stage in [
-            OverlayState::Recording { since, locked: false, live: None },
-            OverlayState::Recording { since, locked: true, live: None },
-            OverlayState::Transcribing { since, live: None },
+            OverlayState::Recording { since, locked: false },
+            OverlayState::Recording { since, locked: true },
+            OverlayState::Transcribing { since },
             OverlayState::Refining { since },
             inserted(false),
             inserted(true),
@@ -730,8 +620,8 @@ mod tests {
         assert!(inserted(false).dwell().is_some());
         assert!(inserted(true).dwell().is_some());
         assert_eq!(OverlayState::Hidden.dwell(), None);
-        assert_eq!(OverlayState::Recording { since: Instant::now(), locked: false, live: None }.dwell(), None);
-        assert_eq!(OverlayState::Transcribing { since: Instant::now(), live: None }.dwell(), None);
+        assert_eq!(OverlayState::Recording { since: Instant::now(), locked: false }.dwell(), None);
+        assert_eq!(OverlayState::Transcribing { since: Instant::now() }.dwell(), None);
         assert_eq!(OverlayState::Refining { since: Instant::now() }.dwell(), None);
     }
 
@@ -752,7 +642,7 @@ mod tests {
     fn transcribing_animates_but_has_no_meter_to_drive() {
         // It animates for the elapsed counter alone. If this ever stops animating the
         // counter freezes, and a frozen counter during a network wait reads as a crash.
-        let s = OverlayState::Transcribing { since: Instant::now(), live: None };
+        let s = OverlayState::Transcribing { since: Instant::now() };
         assert!(s.animates());
         assert!(s.is_visible());
     }
@@ -766,7 +656,7 @@ mod tests {
         assert!(s.is_visible());
         assert!(s.click_through());
         assert_eq!(s.dwell(), None);
-        assert_eq!(s.size_dip(), OverlayState::Transcribing { since: Instant::now(), live: None }.size_dip());
+        assert_eq!(s.size_dip(), OverlayState::Transcribing { since: Instant::now() }.size_dip());
         assert!(s.hit_targets().is_empty());
     }
 
@@ -827,8 +717,8 @@ mod tests {
     fn only_preview_has_a_text_area() {
         for state in [
             OverlayState::Hidden,
-            OverlayState::Recording { since: Instant::now(), locked: false, live: None },
-            OverlayState::Transcribing { since: Instant::now(), live: None },
+            OverlayState::Recording { since: Instant::now(), locked: false },
+            OverlayState::Transcribing { since: Instant::now() },
             OverlayState::Refining { since: Instant::now() },
             inserted(false),
             blocked(false),
@@ -867,8 +757,8 @@ mod tests {
         // unpressable; hit targets on a state that does not draw them are dead regions.
         for state in [
             OverlayState::Hidden,
-            OverlayState::Recording { since: Instant::now(), locked: false, live: None },
-            OverlayState::Transcribing { since: Instant::now(), live: None },
+            OverlayState::Recording { since: Instant::now(), locked: false },
+            OverlayState::Transcribing { since: Instant::now() },
             OverlayState::Refining { since: Instant::now() },
             inserted(true),
             blocked(false),
@@ -973,7 +863,7 @@ mod tests {
 
     #[test]
     fn a_click_through_state_has_no_hit_test_result_anywhere() {
-        let state = OverlayState::Recording { since: Instant::now(), locked: false, live: None };
+        let state = OverlayState::Recording { since: Instant::now(), locked: false };
         for (x, y) in [(0, 0), (100, 30), (379, 63)] {
             assert_eq!(state.hit_test(x, y, 96), None);
         }
@@ -1111,165 +1001,5 @@ mod tests {
         // the compositor at 33 Hz for no visible change is exactly the kind of idle cost
         // `animates()` exists to prevent.
         assert!(!inserted(true).animates());
-    }
-
-    fn recording_live(text: Option<&str>) -> OverlayState {
-        OverlayState::Recording {
-            since: Instant::now(),
-            locked: false,
-            live: text.map(Arc::from),
-        }
-    }
-
-    fn transcribing_live(text: Option<&str>) -> OverlayState {
-        OverlayState::Transcribing { since: Instant::now(), live: text.map(Arc::from) }
-    }
-
-    #[test]
-    fn without_live_text_the_pill_is_todays_pill() {
-        let default = (DEFAULT_WIDTH_DIP, DEFAULT_HEIGHT_DIP);
-        assert_eq!(recording_live(None).size_dip(), default);
-        assert_eq!(transcribing_live(None).size_dip(), default);
-        assert!(recording_live(None).live_text_area().is_none());
-        assert!(transcribing_live(None).live_text_area().is_none());
-    }
-
-    #[test]
-    fn live_mode_is_a_fixed_size_from_key_down_even_when_empty() {
-        // Empty text must not give a different size from full text, or the first words
-        // would resize the pill while the user is looking at it.
-        let live = (LIVE_WIDTH_DIP, LIVE_HEIGHT_DIP);
-        assert_eq!(recording_live(Some("")).size_dip(), live);
-        assert_eq!(recording_live(Some("hello there")).size_dip(), live);
-        assert_eq!(transcribing_live(Some("")).size_dip(), live);
-        assert_eq!(transcribing_live(Some("hello there")).size_dip(), live);
-        // And the Recording -> Transcribing hand-over keeps the size.
-        assert_eq!(recording_live(Some("x")).size_dip(), transcribing_live(Some("x")).size_dip());
-    }
-
-    #[test]
-    fn live_mode_stays_click_through_and_has_no_controls() {
-        for s in [recording_live(Some("")), recording_live(Some("hi")), transcribing_live(Some("hi"))] {
-            assert!(s.click_through(), "{s:?}");
-            assert!(s.hit_targets().is_empty(), "{s:?}");
-            assert!(s.animates(), "{s:?}");
-            assert_eq!(s.dwell(), None);
-            assert!(s.text_area().is_none(), "text_area stays Preview's alone");
-        }
-    }
-
-    #[test]
-    fn only_live_mode_has_a_live_text_area_and_it_fits_the_pill() {
-        for s in [recording_live(Some("")), transcribing_live(Some("words"))] {
-            let (w, h) = s.size_dip();
-            let a = s.live_text_area().expect("live mode has a live text area");
-            assert!(a.left >= 0.0 && a.right <= w);
-            assert!(a.top >= 0.0 && a.bottom <= h);
-            assert!(a.left < a.right && a.top < a.bottom);
-            // Clear of the status row's widgets (meter bars reach 13 DIP from centre).
-            assert!(a.top >= STATUS_ROW_DIP / 2.0 + 13.0, "overlaps the status row");
-            // Room for two lines of 14 DIP text.
-            assert!(a.bottom - a.top >= 2.0 * 14.0 * 1.3);
-        }
-        for s in [OverlayState::Hidden, preview(), blocked(false), failed(true), inserted(false)] {
-            assert!(s.live_text_area().is_none(), "{s:?}");
-        }
-    }
-
-    #[test]
-    fn with_live_text_replaces_text_and_keeps_everything_else() {
-        let since = Instant::now();
-        let s = OverlayState::Recording { since, locked: true, live: Some("old".into()) };
-        let next = s.with_live_text("new words".into()).expect("live mode accepts text");
-        match next {
-            OverlayState::Recording { since: s2, locked, live } => {
-                assert_eq!(s2, since, "the elapsed counter must not restart");
-                assert!(locked);
-                assert_eq!(live.as_deref(), Some("new words"));
-            }
-            other => panic!("changed variant: {other:?}"),
-        }
-        let t = OverlayState::Transcribing { since, live: Some("old".into()) };
-        match t.with_live_text("later".into()).unwrap() {
-            OverlayState::Transcribing { since: s2, live } => {
-                assert_eq!(s2, since);
-                assert_eq!(live.as_deref(), Some("later"));
-            }
-            other => panic!("changed variant: {other:?}"),
-        }
-        // The size does not change with the text.
-        assert_eq!(s.size_dip(), s.with_live_text("x".into()).unwrap().size_dip());
-    }
-
-    #[test]
-    fn with_live_text_ignores_states_that_are_not_in_live_mode() {
-        // A late update must not turn a default pill into a live pill (that would resize
-        // it with no reposition), nor revive a state that has moved on.
-        assert!(recording_live(None).with_live_text("x".into()).is_none());
-        assert!(transcribing_live(None).with_live_text("x".into()).is_none());
-        for s in [
-            OverlayState::Hidden,
-            OverlayState::Refining { since: Instant::now() },
-            inserted(false),
-            blocked(false),
-            preview(),
-            failed(true),
-        ] {
-            assert!(s.with_live_text("x".into()).is_none(), "{s:?}");
-        }
-    }
-
-    #[test]
-    fn short_text_is_shown_whole() {
-        assert_eq!(tail_for_display("", 150), "");
-        assert_eq!(tail_for_display("hello world", 150), "hello world");
-        let exact = "a ".repeat(75);
-        assert_eq!(exact.chars().count(), 150);
-        assert_eq!(tail_for_display(&exact, 150), exact.as_str());
-        assert!(matches!(tail_for_display("hello", 150), Cow::Borrowed(_)));
-    }
-
-    #[test]
-    fn long_text_keeps_the_end_at_a_word_boundary_with_a_leading_ellipsis() {
-        let words: Vec<String> = (0..200).map(|i| format!("word{i}")).collect();
-        let text = words.join(" ");
-        let out = tail_for_display(&text, 150);
-        assert!(out.starts_with('…'));
-        assert!(out.chars().count() <= 150, "{} chars", out.chars().count());
-        assert!(text.ends_with(&out[out.char_indices().nth(1).unwrap().0..]), "must be a true tail");
-        // The first word after the ellipsis is a whole word, not a fragment.
-        let first = out.strip_prefix('…').unwrap().split(' ').next().unwrap();
-        assert!(words.iter().any(|w| w == first), "{first:?} is a fragment");
-        assert!(out.ends_with("word199"));
-    }
-
-    #[test]
-    fn tail_never_splits_a_multibyte_character() {
-        // Would panic on a byte-index cut. Mix of 4-byte, 3-byte and 2-byte characters.
-        let text = "🙂é漢 ".repeat(100);
-        for max in [1, 2, 3, 7, 50, 150] {
-            let out = tail_for_display(&text, max);
-            assert!(out.chars().count() <= max.max(1) || max == 0, "max {max}");
-        }
-        let emoji = "🙂".repeat(400);
-        let out = tail_for_display(&emoji, 150);
-        assert!(out.starts_with('…'));
-        assert_eq!(out.chars().count(), 150, "an unbroken run is cut mid-run, not dropped");
-    }
-
-    #[test]
-    fn tail_of_one_huge_word_is_not_empty() {
-        let huge = "x".repeat(500);
-        let out = tail_for_display(&huge, 150);
-        assert_eq!(out.chars().count(), 150);
-        assert!(out.starts_with('…'));
-    }
-
-    #[test]
-    fn tail_is_idempotent() {
-        let text = "the quick brown fox jumps over the lazy dog ".repeat(30);
-        let once = tail_for_display(&text, 150).into_owned();
-        let twice = tail_for_display(&once, 150).into_owned();
-        assert_eq!(once, twice);
     }
 }

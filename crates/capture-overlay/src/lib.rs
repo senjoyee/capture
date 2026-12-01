@@ -162,15 +162,6 @@ impl Overlay {
         self.wake();
     }
 
-    /// Replace the near-live transcript shown by the current `Recording`/`Transcribing`
-    /// state. Display-only. Ignored unless the state was shown in live mode
-    /// (`live: Some(..)`), so a late update cannot resize or revive a pill. Redraws
-    /// without repositioning or rebuilding anything.
-    pub fn set_live_text(&self, text: Arc<str>) {
-        let _ = self.tx.send(window::Command::LiveText(text));
-        self.wake();
-    }
-
     /// Report the current input level, 0.0 to 1.0.
     ///
     /// Lock-free and safe to call from any thread as often as the caller likes — the

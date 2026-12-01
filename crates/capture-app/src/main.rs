@@ -147,20 +147,8 @@ fn run(force_preview: bool, deployment: Option<String>) -> Result<(), Box<dyn st
             "off"
         }
     );
-    session::run(transcriber, pipeline, refiner, force_preview, LIVE_TEXT_DEFAULT)
+    session::run(transcriber, pipeline, refiner, force_preview)
 }
-
-/// Whether the near-live words are shown in the overlay while the key is held.
-///
-/// **This belongs in the Phase 6 Settings struct (invariant 14), not here.** It is a constant
-/// for the same reason [`PREVIEW_BY_DEFAULT`] is: there is no settings store yet. Until there
-/// is, the tray item changes it for the running session only, and each launch starts from
-/// this value. On by default because the point is that you can see you are being heard, and
-/// the feature turns itself off when the deployment's request limit is too low for it.
-///
-/// Display only. The text that is typed always comes from the single full transcription at
-/// key release.
-const LIVE_TEXT_DEFAULT: bool = true;
 
 /// Applications that get §5.4's preview by default.
 ///

@@ -44,29 +44,6 @@ pub enum TrayCommand {
     Quit,
     /// Select a saved recording; the next hotkey binds its fresh destination.
     Recover,
-    /// Turn the near-live words in the overlay on or off. Carries the new state, which is
-    /// the opposite of what the menu showed when it was clicked.
-    LiveText(bool),
-}
-
-/// The menu text for the near-live item, and whether it is greyed out.
-///
-/// `limit` is the request limit Azure has reported, 0 if it has not reported one yet. An
-/// unknown limit is **not** unavailable: the first dictation of a session has no limit to
-/// read, and greying the item then would make it look broken before it has been tried.
-/// Only a limit that is known and too low greys it, and the text says why.
-///
-/// Pure and outside the Windows module so a test can check it without a menu.
-pub(crate) fn live_item(limit: u32) -> (String, bool) {
-    const LABEL: &str = "Show words while speaking (uses more Azure)";
-    if limit != 0 && !capture_core::stt::live_available(limit) {
-        (
-            format!("{LABEL} — unavailable: Azure allows {limit} requests/min"),
-            true,
-        )
-    } else {
-        (LABEL.to_owned(), false)
-    }
 }
 
 /// A live tray icon. Dropping it removes the icon and stops its thread.
@@ -95,12 +72,6 @@ impl Tray {
     pub fn set_paused(&self, paused: bool) {
         imp::set_paused(self, paused);
     }
-
-    /// Show whether the near-live words are on, and grey the item out when the deployment's
-    /// known request limit is too low for them. `limit` is 0 while it is unknown.
-    pub fn set_live(&self, enabled: bool, limit: u32) {
-        imp::set_live(self, enabled, limit);
-    }
 }
 
 impl Drop for Tray {
@@ -123,8 +94,8 @@ mod imp {
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
         DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, HICON,
-        IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LoadIconW, LoadImageW, MF_CHECKED, MF_ENABLED,
-        MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassExW,
+        IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LoadIconW, LoadImageW, MF_SEPARATOR,
+        MF_STRING, MSG, PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassExW,
         RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SetForegroundWindow, TPM_BOTTOMALIGN,
         TPM_RETURNCMD, TPM_RIGHTALIGN, TrackPopupMenu, TranslateMessage, WM_APP, WM_DESTROY,
         WM_QUIT, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
@@ -137,14 +108,11 @@ mod imp {
     const WM_TRAY_QUIT: u32 = WM_APP + 2;
     /// Posted to the tray thread with the new paused state in `wParam`.
     const WM_TRAY_PAUSED: u32 = WM_APP + 3;
-    /// Posted to the tray thread: near-live on/off in `wParam`, request limit in `lParam`.
-    const WM_TRAY_LIVE: u32 = WM_APP + 4;
 
     /// Menu command ids. Any non-zero value works; these are just distinct.
     const ID_PAUSE: usize = 1;
     const ID_QUIT: usize = 2;
     const ID_RECOVER: usize = 3;
-    const ID_LIVE: usize = 4;
 
     /// One icon per process, so a fixed id is fine.
     const ICON_ID: u32 = 1;
@@ -247,10 +215,6 @@ mod imp {
         hwnd: HWND,
         commands: Sender<TrayCommand>,
         paused: bool,
-        /// Whether the near-live words are on, as the menu shows it.
-        live: bool,
-        /// The request limit Azure reported, 0 if unknown. Decides whether the item is greyed.
-        live_limit: u32,
         /// Explorer's "I just restarted, re-add your icon" broadcast, resolved at runtime.
         taskbar_created: u32,
     }
@@ -390,8 +354,6 @@ mod imp {
                 hwnd,
                 commands,
                 paused: false,
-                live: false,
-                live_limit: 0,
                 taskbar_created,
             });
         });
@@ -440,14 +402,6 @@ mod imp {
                                 icon_data(state.hwnd, icons.for_state(paused), tooltip_for(paused));
                             // SAFETY: `data` identifies the icon added at startup.
                             let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
-                        }
-                    });
-                }
-                WM_TRAY_LIVE => {
-                    STATE.with(|s| {
-                        if let Some(state) = s.borrow_mut().as_mut() {
-                            state.live = msg.wParam.0 != 0;
-                            state.live_limit = msg.lParam.0 as u32;
                         }
                     });
                 }
@@ -507,11 +461,7 @@ mod imp {
     }
 
     fn show_menu(hwnd: HWND) {
-        let (paused, live, live_limit) = STATE.with(|s| {
-            s.borrow()
-                .as_ref()
-                .map_or((false, false, 0), |st| (st.paused, st.live, st.live_limit))
-        });
+        let paused = STATE.with(|s| s.borrow().as_ref().is_some_and(|st| st.paused));
 
         let mut pos = POINT::default();
         // SAFETY: `pos` is a valid writable POINT.
@@ -531,18 +481,12 @@ mod imp {
         });
         let quit = wide("Quit Capture");
         let recover = wide("Recover next saved recording?");
-        let (live_text, live_grayed) = super::live_item(live_limit);
-        let live_text = wide(&live_text);
-        let live_flags = MF_STRING
-            | if live { MF_CHECKED } else { MF_UNCHECKED }
-            | if live_grayed { MF_GRAYED } else { MF_ENABLED };
 
         // SAFETY: `menu` is a live menu and the strings outlive the AppendMenuW calls —
         // AppendMenuW copies the text.
         unsafe {
             let _ = AppendMenuW(menu, MF_STRING, ID_PAUSE, PCWSTR(toggle.as_ptr()));
             let _ = AppendMenuW(menu, MF_STRING, ID_RECOVER, PCWSTR(recover.as_ptr()));
-            let _ = AppendMenuW(menu, live_flags, ID_LIVE, PCWSTR(live_text.as_ptr()));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, ID_QUIT, PCWSTR(quit.as_ptr()));
         }
@@ -587,7 +531,6 @@ mod imp {
             ID_PAUSE => TrayCommand::Pause,
             ID_QUIT => TrayCommand::Quit,
             ID_RECOVER => TrayCommand::Recover,
-            ID_LIVE => TrayCommand::LiveText(!live),
             _ => return, // Dismissed without choosing.
         };
 
@@ -595,9 +538,6 @@ mod imp {
             if let Some(state) = s.borrow_mut().as_mut() {
                 if let TrayCommand::Pause | TrayCommand::Resume = command {
                     state.paused = command == TrayCommand::Pause;
-                }
-                if let TrayCommand::LiveText(on) = command {
-                    state.live = on;
                 }
                 let _ = state.commands.send(command);
             }
@@ -612,18 +552,6 @@ mod imp {
                 WM_TRAY_PAUSED,
                 WPARAM(usize::from(paused)),
                 LPARAM(0),
-            )
-        };
-    }
-
-    pub fn set_live(tray: &Tray, enabled: bool, limit: u32) {
-        // SAFETY: posting to a thread started by this module and not yet joined.
-        let _ = unsafe {
-            PostThreadMessageW(
-                tray.thread_id,
-                WM_TRAY_LIVE,
-                WPARAM(usize::from(enabled)),
-                LPARAM(limit as isize),
             )
         };
     }
@@ -650,7 +578,6 @@ mod imp {
         Err("the tray icon is implemented for Windows only (charter invariant 17)".into())
     }
     pub fn set_paused(_: &Tray, _: bool) {}
-    pub fn set_live(_: &Tray, _: bool, _: u32) {}
     pub fn stop(_: &mut Tray) {}
 }
 
@@ -732,17 +659,6 @@ mod tests {
             "running and paused must be distinct icons"
         );
         super::imp::destroy_icons(icons);
-    }
-
-    #[test]
-    fn the_live_item_is_greyed_only_for_a_known_low_limit() {
-        let (text, grayed) = live_item(0);
-        assert!(!grayed, "an unknown limit is not unavailable");
-        assert!(text.starts_with("Show words while speaking"));
-        assert!(!live_item(10_000).1);
-        let (text, grayed) = live_item(3);
-        assert!(grayed);
-        assert!(text.contains("unavailable") && text.contains("3 requests/min"));
     }
 
     #[cfg(windows)]

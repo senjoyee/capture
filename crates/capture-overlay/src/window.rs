@@ -98,10 +98,6 @@ const BOTTOM_MARGIN_DIP: f32 = 48.0;
 pub(crate) enum Command {
     Show(OverlayState),
     Hide,
-    /// Replace the near-live transcript text of the current state. Lighter than `Show`: it
-    /// redraws only. No reposition, no style change, no renderer rebuild, no timers
-    /// touched, because it arrives every ~1.5 s while the user is speaking.
-    LiveText(Arc<str>),
     Shutdown,
 }
 
@@ -344,14 +340,6 @@ fn drain_commands(win: &mut Win, rx: &Receiver<Command>) -> bool {
         match rx.try_recv() {
             Ok(Command::Show(state)) => apply(win, state),
             Ok(Command::Hide) => apply(win, OverlayState::Hidden),
-            Ok(Command::LiveText(text)) => {
-                // `None` when the state is not in live mode (it ended, or never was): the
-                // update is stale and is dropped. Same size by construction, so no rebuild.
-                if let Some(next) = win.state.with_live_text(text) {
-                    win.state = next;
-                    redraw(win);
-                }
-            }
             Ok(Command::Shutdown) | Err(TryRecvError::Disconnected) => {
                 // SAFETY: called on the thread that owns the window's message queue.
                 unsafe { PostQuitMessage(0) };
@@ -716,7 +704,7 @@ fn redraw(win: &mut Win) {
     // key-up transition instead of resetting under the user's eyes.
     let elapsed = match &win.state {
         OverlayState::Recording { since, .. }
-        | OverlayState::Transcribing { since, .. }
+        | OverlayState::Transcribing { since }
         | OverlayState::Refining { since } => since.elapsed(),
         // None of these show a counter, so there is nothing to compute.
         OverlayState::Inserted { .. }

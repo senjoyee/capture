@@ -23,7 +23,7 @@
 ///
 /// Surfaced in diagnostics (§8.2). A stale date is the signal to re-check, since model
 /// availability and price change faster than anyone updates prose.
-pub const VERIFIED_ON: &str = "2026-11-27";
+pub const VERIFIED_ON: &str = "2026-08-08";
 
 /// A transcription model offered by a provider.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -168,83 +168,6 @@ pub const AZURE_AUDIO_DEPLOYMENTS: &[AzureDeployment] = &[
     AzureDeployment { name: "gpt-4o-mini-transcribe", label: "GPT-4o mini Transcribe" },
     AzureDeployment { name: "whisper", label: "Whisper" },
 ];
-
-/// Tuning for the near-live transcript: repeated batch requests while the key is held,
-/// shown in the overlay and never typed anywhere (invariant 4).
-///
-/// Every number here is a provider limit or a tunable guess, so it lives in this table
-/// (invariant 7) rather than in `stt/live.rs`. The provider facts were read from Microsoft
-/// Learn on 2026-11-27 (`foundry/openai/quotas-limits`, `foundry-classic/openai/how-to/quota`):
-/// the *default* speech-to-text quota is only 3 requests per minute, enforced over 1- or
-/// 10-second windows, failed requests count against it, and a 429 carries `retry-after-ms`.
-/// The quota actually granted to this deployment is read from the response headers at run
-/// time, which is why [`live_available`] takes it as an argument: it was measured at
-/// 10000 requests per minute on 2026-11-27, and the feature turns itself off below
-/// [`LivePolicy::min_rpm`] rather than starving the final transcription.
-///
-/// The tunables (silence threshold, window sizes) are guesses to be adjusted against real
-/// speech, not facts.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct LivePolicy {
-    /// Minimum gap between two looks at the audio.
-    pub interval_ms: u64,
-    /// Nothing is sent until this much has been recorded.
-    pub min_first_audio_ms: u64,
-    /// A request needs at least this much audio it has not already covered.
-    pub min_new_audio_ms: u64,
-    /// Below this RMS a window is treated as silence and not sent. Silence is where the
-    /// model invents words.
-    pub silence_rms: f32,
-    /// When the uncommitted tail reaches this length it is committed and frozen.
-    pub tail_window_ms: u64,
-    /// The commit point is the quietest frame within this much audio before the cut.
-    pub commit_search_ms: u64,
-    /// Frame length used to find the quietest point.
-    pub commit_frame_ms: u64,
-    /// How much of the frozen text is sent as `prompt` to carry context into the next window.
-    pub prompt_tail_chars: usize,
-    /// Per-request timeout. Short: a partial that arrives late is worthless.
-    pub timeout_secs: u64,
-    /// Safety net on requests in one recording (a locked dictation has no other bound).
-    pub max_requests: u32,
-    /// The feature is unavailable on a deployment allowing fewer requests per minute.
-    pub min_rpm: u32,
-    /// Skip a tick when the quota has fewer than this many requests left.
-    pub skip_below_remaining: u32,
-    /// Stop partials this long after a 429 when the response gives no `retry-after-ms`.
-    pub cooldown_ms: u64,
-    /// Stop partials for the rest of the recording after this many failures in a row that
-    /// are not a 429 (a revoked key, a dead network). Failed requests count against quota,
-    /// so retrying every tick forever would only burn it.
-    pub max_consecutive_failures: u32,
-}
-
-/// The near-live policy. See [`LivePolicy`].
-pub const LIVE_POLICY: LivePolicy = LivePolicy {
-    interval_ms: 1_500,
-    min_first_audio_ms: 1_000,
-    min_new_audio_ms: 500,
-    silence_rms: 0.004,
-    tail_window_ms: 8_000,
-    commit_search_ms: 1_000,
-    commit_frame_ms: 20,
-    prompt_tail_chars: 200,
-    timeout_secs: 5,
-    max_requests: 240,
-    min_rpm: 120,
-    skip_below_remaining: 10,
-    cooldown_ms: 30_000,
-    max_consecutive_failures: 3,
-};
-
-/// Whether a deployment allowing `rpm` requests per minute can afford the near-live pass.
-///
-/// 0 means the limit is not known yet (no response has carried the header), which fails
-/// closed: the first dictation of a session has no live text.
-#[must_use]
-pub fn live_available(rpm: u32) -> bool {
-    rpm != 0 && rpm >= LIVE_POLICY.min_rpm
-}
 
 /// API version for Azure chat completions.
 ///
@@ -524,29 +447,6 @@ mod tests {
         // The numbers behind the checkbox's label.
         assert!(model_for(TranscriptionSpeed::Standard).cost_usd(15.0) < 0.002);
         assert!(model_for(TranscriptionSpeed::Live).cost_usd(15.0) < 0.006);
-    }
-
-    #[test]
-    fn live_is_unavailable_when_the_limit_is_unknown_or_low() {
-        assert!(!live_available(0), "unknown must fail closed");
-        assert!(!live_available(3), "the documented default quota is far too low");
-        assert!(!live_available(LIVE_POLICY.min_rpm - 1));
-        assert!(live_available(LIVE_POLICY.min_rpm));
-        assert!(live_available(10_000));
-    }
-
-    #[test]
-    fn the_live_policy_is_internally_consistent() {
-        let p = LIVE_POLICY;
-        assert!(p.min_first_audio_ms >= p.min_new_audio_ms);
-        assert!(p.commit_search_ms < p.tail_window_ms);
-        assert!(p.commit_frame_ms > 0 && p.commit_frame_ms <= p.commit_search_ms);
-        assert!(p.min_new_audio_ms < p.tail_window_ms);
-        assert!(p.silence_rms > 0.0 && p.silence_rms < 0.1);
-        assert!(p.max_requests > 0 && p.timeout_secs > 0);
-        // A tick every interval for the whole tail window must stay inside one minute's
-        // quota with room to spare for the final transcription.
-        assert!(60_000 / p.interval_ms < u64::from(p.min_rpm));
     }
 
     #[test]

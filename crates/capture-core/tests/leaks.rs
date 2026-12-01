@@ -19,15 +19,12 @@
 //! running concurrently, so these live in their own binary and take a lock for the
 //! duration of each measurement.
 
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use capture_core::audio::engine::FakeSource;
 use capture_core::audio::sink::SinkProbe;
-use capture_core::audio::{AudioEngine, DeviceFormat, MonoAudio, Outcome};
-use capture_core::stt::{
-    FixedTranscriber, LIVE_POLICY, LivePolicy, LiveTranscriber, RateSource,
-};
+use capture_core::audio::{AudioEngine, DeviceFormat, Outcome};
 
 fn exclusive() -> MutexGuard<'static, ()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -108,73 +105,6 @@ fn repeated_engine_restarts_leak_nothing() {
     }
     settle();
     assert_eq!(thread_count(), baseline);
-}
-
-struct PlentyOfQuota;
-
-impl RateSource for PlentyOfQuota {
-    fn limit(&self) -> u32 {
-        10_000
-    }
-    fn remaining(&self) -> u32 {
-        9_999
-    }
-    fn retry_after_ms(&self) -> u32 {
-        0
-    }
-}
-
-/// The near-live worker is one thread for the life of the app, not one per recording:
-/// 500 recordings, begun and ended with partial requests in flight, must not add a thread,
-/// and dropping the worker must join the one it has (invariant 3).
-#[test]
-fn five_hundred_live_recordings_leak_no_threads() {
-    let _guard = exclusive();
-    let baseline = thread_count();
-
-    // Fast pacing so requests really are being made while recordings start and stop.
-    let policy = LivePolicy {
-        interval_ms: 5,
-        min_first_audio_ms: 20,
-        min_new_audio_ms: 10,
-        ..LIVE_POLICY
-    };
-    let (live, updates) = LiveTranscriber::start_with_policy(
-        policy,
-        Arc::new(FixedTranscriber("hello".into())),
-        Arc::new(PlentyOfQuota),
-    );
-    settle();
-    let with_worker = thread_count();
-    assert!(
-        with_worker > baseline,
-        "sanity check: the worker thread must be visible to this counter, otherwise the          assertion below proves nothing"
-    );
-
-    let audio = MonoAudio::new();
-    let mut sink = audio.sink();
-    sink.begin(DeviceFormat::new(16_000, 1)).unwrap();
-    sink.on_frames(&vec![0.3f32; 16_000]).unwrap();
-
-    for epoch in 1..=500u64 {
-        live.begin(epoch, audio.clone());
-        if epoch % 50 == 0 {
-            // Let a few requests actually run now and then.
-            std::thread::sleep(Duration::from_millis(15));
-        }
-        live.end();
-        while updates.try_recv().is_ok() {}
-    }
-
-    assert_eq!(
-        thread_count(),
-        with_worker,
-        "500 live recordings must not add a single thread"
-    );
-
-    drop(live);
-    settle();
-    assert_eq!(thread_count(), baseline, "dropping the worker must join its thread");
 }
 
 /// Threads owned by this process, read from the OS.
