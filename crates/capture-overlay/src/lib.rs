@@ -59,7 +59,7 @@ mod window;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicIsize, Ordering};
 
-pub use state::{Hit, OverlayState, Rect};
+pub use state::{Hit, OverlayState, Rect, RecordingNotice};
 
 /// Something the user did to the overlay.
 ///

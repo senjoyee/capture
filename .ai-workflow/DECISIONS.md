@@ -2941,3 +2941,66 @@ Applies To:
 - `crates/capture-app/src/session.rs`
 - `crates/capture-overlay/src/{meter.rs (new), window.rs, render.rs, lib.rs}`, `examples/states.rs`
 - `CLAUDE.md` structure block; plan in `.ai-workflow/WAVE-PLAN.md`
+
+### 2026-12-07 - The microphone follows Windows: reopen on fault, stall and resume; silent takes never reach STT
+
+Decision:
+Rely on cpal 0.18.1's own default-device routing and notifications, and stop discarding them.
+(1) cpal's error callback maps each `ErrorKind` to a `FaultKind` and reports it into a per-stream
+`StreamFault` (atomics only, invariant 1); `Xrun` and `RealtimeDenied` are ignored. (2) The consumer
+thread publishes last-sample time, silence runs and live-take peak/sample count. (3) The app's
+existing 25 ms loop calls `AudioEngine::maintain()`, which runs the pure `audio::health::decide` and
+reopens the mic while idle on: a reported fault, a stall >= 1 s, a wall-clock gap >= 10 s (the PC
+slept), or 3 s of idle exact silence (once per episode). Never while paused (privacy), never while
+recording. (4) No openable mic -> `Unavailable`, retried every 1 s for 30 s then every 3 s; the tray
+says "microphone unavailable". (5) A take is never switched to another device mid-recording; it is
+judged at release: Starved (< 50% of expected samples) or a DeviceLost/StreamInvalidated fault ->
+the retryable "saved with errors" path; Silent (exact digital silence) -> Failed locally, no network
+call, but still a normal retryable item (Retry / ✕ discard, invariant 12 - the spool's pre-roll may
+hold speech the live-sample verdict ignores); DeviceChanged or other faults alone do not fail a take. (6) The pill shows "No
+sound from the mic. Is it muted?" / "Mic disconnected. Release to stop." during a take. (7) Opening
+the mic runs entirely on the device thread with a 2 s cpal timeout and a 5 s caller deadline. (8)
+`AudioEngine::start`, `begin` and `resume` failures are no longer fatal. (9) `%LOCALAPPDATA%\Capture\mic.log`
+records device events, reopen reasons, verdicts and error totals (200 lines per run, rotated at
+256 KB; never audio or text). Plan: `.ai-workflow/MIC-FOLLOW-PLAN.md`.
+
+Reason:
+After 6 days of uptime (sleep, docking) the user's dictations showed flat bars and then "empty
+transcript". `device.rs` opened the default mic once; cpal's error callback bumped a counter nothing
+read (invariant 17), and cpal's capture thread exits for good after a data-path error
+(`wasapi/stream.rs:634`), so the stream could die silently. Tray Pause -> Resume (which reopens the
+device) fixed it, confirming the diagnosis. Separately, three `?`s in `session.rs` (start, begin,
+resume) made a missing mic fatal.
+
+Alternatives Considered:
+- Our own `IMMNotificationClient` in capture-core: cpal already registers one per stream and reports
+  through our callback; a second adds unsafe COM for no new signal.
+- Power-broadcast / `RegisterSuspendResumeNotification` hook: needs a window or callback registration;
+  the stall, error and wall-clock-gap checks cover resume without new OS surface.
+- A dedicated health-check thread: one more thing to cancel (invariant 3); the 25 ms loop exists.
+- Switching device mid-take: two formats in one spool file.
+- Failing every take that saw `DeviceChanged`: Windows usually reroutes cleanly; false failures.
+- Sending silent takes to transcription anyway: costs a round trip and yields "empty transcript".
+
+Tradeoff:
+Code review of 2026-12-07 led to the noise-gate, reaper, retryable-silent and mic.log rate-limit
+(per-kind 60 s, 2000 lines a run, periodic rotation) changes recorded here. Up to ~0.75 s of
+pre-roll is lost right after a reopen, and a reopen can block the app loop for up to
+5 s (Bluetooth can take 1-2 s), so a key press then may clip a first syllable. Thresholds (-100 dBFS,
+1 s stall, 3 s idle silence, 10 s gap, 50% starvation) are guesses to tune from mic.log. ✕ on a
+digitally silent take discards it, as for any Failed item. Idle-silence reopen happens only for a
+stream that has never produced sound since it opened, once per episode - noise-gated mics (Krisp,
+NVIDIA Broadcast) output exact zeros between words and would otherwise be reopened forever. Retired
+streams are closed on one long-lived reaper thread so an unplugged WASAPI device cannot freeze the
+app loop; the cost is that pause() returns before the device is fully closed (normally milliseconds;
+indefinitely only if Windows itself hangs, which would otherwise have frozen the app). Polling
+every 1-3 s while no mic is present. cpal follows only the eConsole default, ignores
+`AUDCLNT_BUFFERFLAGS_SILENT`, and the format after a Windows reroute is unverified. The root
+mechanism of the original failure (dead thread, stall or zeros) is unproven; mic.log will name it.
+
+Applies To:
+- `crates/capture-core/src/audio/{health.rs (new), engine.rs, device.rs, mod.rs}`,
+  `examples/mic_check.rs`, `tests/{audio_engine.rs, leaks.rs}`
+- `crates/capture-overlay/src/{state.rs, render.rs, lib.rs}`, `examples/states.rs`
+- `crates/capture-app/src/{miclog.rs (new), session.rs, tray.rs, main.rs}`
+- `CLAUDE.md` structure block

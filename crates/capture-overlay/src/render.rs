@@ -64,7 +64,7 @@ use windows::core::Interface;
 use windows_numerics::Vector2;
 
 use crate::meter::METER_BARS;
-use crate::state::{DEFAULT_HEIGHT_DIP, DEFAULT_WIDTH_DIP, Hit};
+use crate::state::{DEFAULT_HEIGHT_DIP, DEFAULT_WIDTH_DIP, Hit, RecordingNotice};
 use crate::window::scale;
 use crate::{OverlayError, OverlayState};
 
@@ -423,7 +423,9 @@ impl Renderer {
 
         match state {
             OverlayState::Hidden => unreachable!("returned before BeginDraw"),
-            OverlayState::Recording { locked, .. } => self.draw_recording(*locked, elapsed)?,
+            OverlayState::Recording { locked, notice, .. } => {
+                self.draw_recording(*locked, *notice, elapsed)?
+            }
             OverlayState::Transcribing { .. } => self.draw_transcribing(elapsed)?,
             OverlayState::Refining { .. } => self.draw_refining(elapsed)?,
             OverlayState::Inserted { app, chars, clipboard } => {
@@ -439,7 +441,8 @@ impl Renderer {
         // Only Recording has a live microphone behind it. Drawing the meter anywhere else
         // would show a waveform frozen at whatever the last sample happened to be, which
         // reads as a hang rather than as progress.
-        if matches!(state, OverlayState::Recording { .. }) {
+        // A mic notice replaces the meter: bars beside "no sound" would contradict it.
+        if matches!(state, OverlayState::Recording { notice: None, .. }) {
             self.draw_meter(bars)?;
         }
         Ok(())
@@ -488,13 +491,18 @@ impl Renderer {
     }
 
     /// §8.1's Recording row, and its Locked variant.
-    fn draw_recording(&mut self, locked: bool, elapsed: Duration) -> Result<(), OverlayError> {
+    fn draw_recording(
+        &mut self,
+        locked: bool,
+        notice: Option<RecordingNotice>,
+        elapsed: Duration,
+    ) -> Result<(), OverlayError> {
         let h = self.height_dip;
 
         // Recording dot, or the lock indicator when double-tap is engaged (§8.1's Locked
         // row is "Same, plus a lock indicator").
-        let accent = if locked {
-            rgba(250, 190, 60, 1.0) // amber: held open
+        let accent = if locked || notice.is_some() {
+            rgba(250, 190, 60, 1.0) // amber: held open, or the mic needs attention
         } else {
             rgba(235, 60, 60, 1.0) // red: hold to record
         };
@@ -514,6 +522,31 @@ impl Renderer {
         }
 
         self.draw_elapsed(elapsed)?;
+
+        // A mic problem takes the meter's place and the hint's, in the column from the
+        // meter's left edge to the pill's right margin. The dot and timer stay.
+        if let Some(notice) = notice {
+            let brush = self.brush(rgba(245, 245, 247, 1.0))?;
+            let label: Vec<u16> = notice.text().encode_utf16().collect();
+            let rect = D2D_RECT_F {
+                left: METER_LEFT_DIP,
+                top: 0.0,
+                right: self.width_dip - HINT_RIGHT_MARGIN_DIP,
+                bottom: h,
+            };
+            // SAFETY: `label` outlives the call; the rect and format are valid.
+            unsafe {
+                self.target.DrawText(
+                    &label,
+                    &self.hint_left,
+                    &rect,
+                    &brush,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    Default::default(),
+                );
+            }
+            return Ok(());
+        }
 
         // §8.1 requires "Esc to cancel" to be on screen during recording — the abort path
         // is worthless if the user does not know it exists.

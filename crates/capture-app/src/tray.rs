@@ -46,6 +46,17 @@ pub enum TrayCommand {
     Recover,
 }
 
+/// What the tray icon should say about Capture right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayStatus {
+    /// Listening for the hotkey.
+    Running,
+    /// The user paused dictation.
+    Paused,
+    /// No microphone could be opened. Capture keeps running and waits for one.
+    NoMicrophone,
+}
+
 /// A live tray icon. Dropping it removes the icon and stops its thread.
 #[derive(Debug)]
 pub struct Tray {
@@ -63,14 +74,23 @@ pub fn start() -> Result<(Tray, Receiver<TrayCommand>), String> {
 }
 
 impl Tray {
-    /// Switch the icon and its tooltip between running and paused.
+    /// Switch the icon and its tooltip between running, paused and no-microphone.
     ///
     /// With the overlay hidden this is the only status Capture shows, so "is it paused?" has
     /// to be answerable by looking rather than by dictating and seeing whether anything
     /// happens. The icon greys out; the tooltip says so in words for anyone who cannot rely
     /// on the colour.
+    pub fn set_status(&self, status: TrayStatus) {
+        imp::set_status(self, status);
+    }
+
+    /// Thin wrapper over `set_status` for callers that only know paused or not.
     pub fn set_paused(&self, paused: bool) {
-        imp::set_paused(self, paused);
+        self.set_status(if paused {
+            TrayStatus::Paused
+        } else {
+            TrayStatus::Running
+        });
     }
 }
 
@@ -82,7 +102,7 @@ impl Drop for Tray {
 
 #[cfg(windows)]
 mod imp {
-    use super::{Tray, TrayCommand};
+    use super::{Tray, TrayCommand, TrayStatus};
     use std::cell::RefCell;
     use std::sync::mpsc::Sender;
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -106,8 +126,24 @@ mod imp {
     const WM_TRAY: u32 = WM_APP + 1;
     /// Posted to the tray thread to ask it to shut down.
     const WM_TRAY_QUIT: u32 = WM_APP + 2;
-    /// Posted to the tray thread with the new paused state in `wParam`.
-    const WM_TRAY_PAUSED: u32 = WM_APP + 3;
+    /// Posted to the tray thread with the new `TrayStatus` (as a number) in `wParam`.
+    const WM_TRAY_STATUS: u32 = WM_APP + 3;
+
+    pub(super) fn status_to_wparam(status: TrayStatus) -> usize {
+        match status {
+            TrayStatus::Running => 0,
+            TrayStatus::Paused => 1,
+            TrayStatus::NoMicrophone => 2,
+        }
+    }
+
+    pub(super) fn status_from_wparam(value: usize) -> TrayStatus {
+        match value {
+            1 => TrayStatus::Paused,
+            2 => TrayStatus::NoMicrophone,
+            _ => TrayStatus::Running,
+        }
+    }
 
     /// Menu command ids. Any non-zero value works; these are just distinct.
     const ID_PAUSE: usize = 1;
@@ -135,8 +171,12 @@ mod imp {
     }
 
     impl Icons {
-        fn for_state(&self, paused: bool) -> HICON {
-            if paused { self.paused } else { self.running }
+        /// Both Paused and NoMicrophone show the grey icon: dictation is not available.
+        fn for_state(&self, status: TrayStatus) -> HICON {
+            match status {
+                TrayStatus::Running => self.running,
+                TrayStatus::Paused | TrayStatus::NoMicrophone => self.paused,
+            }
         }
     }
 
@@ -214,7 +254,7 @@ mod imp {
     struct TrayState {
         hwnd: HWND,
         commands: Sender<TrayCommand>,
-        paused: bool,
+        status: TrayStatus,
         /// Explorer's "I just restarted, re-add your icon" broadcast, resolved at runtime.
         taskbar_created: u32,
     }
@@ -253,11 +293,11 @@ mod imp {
         }
     }
 
-    pub(super) fn tooltip_for(paused: bool) -> &'static str {
-        if paused {
-            "Capture — paused"
-        } else {
-            "Capture — hold the hotkey to dictate"
+    pub(super) fn tooltip_for(status: TrayStatus) -> &'static str {
+        match status {
+            TrayStatus::Paused => "Capture — paused",
+            TrayStatus::NoMicrophone => "Capture: microphone unavailable. Plug one in.",
+            TrayStatus::Running => "Capture — hold the hotkey to dictate",
         }
     }
 
@@ -339,7 +379,11 @@ mod imp {
             unsafe { RegisterWindowMessageW(PCWSTR(name.as_ptr())) }
         };
 
-        let data = icon_data(hwnd, icons.for_state(false), tooltip_for(false));
+        let data = icon_data(
+            hwnd,
+            icons.for_state(TrayStatus::Running),
+            tooltip_for(TrayStatus::Running),
+        );
         // SAFETY: `data` is fully initialised and `hwnd` is a window on this thread.
         if !unsafe { Shell_NotifyIconW(NIM_ADD, &data) }.as_bool() {
             // SAFETY: destroying a window this thread created and will not use again.
@@ -353,7 +397,7 @@ mod imp {
             *s.borrow_mut() = Some(TrayState {
                 hwnd,
                 commands,
-                paused: false,
+                status: TrayStatus::Running,
                 taskbar_created,
             });
         });
@@ -393,13 +437,16 @@ mod imp {
 
             match msg.message {
                 WM_TRAY_QUIT | WM_QUIT => return,
-                WM_TRAY_PAUSED => {
-                    let paused = msg.wParam.0 != 0;
+                WM_TRAY_STATUS => {
+                    let status = status_from_wparam(msg.wParam.0);
                     STATE.with(|s| {
                         if let Some(state) = s.borrow_mut().as_mut() {
-                            state.paused = paused;
-                            let data =
-                                icon_data(state.hwnd, icons.for_state(paused), tooltip_for(paused));
+                            state.status = status;
+                            let data = icon_data(
+                                state.hwnd,
+                                icons.for_state(status),
+                                tooltip_for(status),
+                            );
                             // SAFETY: `data` identifies the icon added at startup.
                             let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
                         }
@@ -416,9 +463,12 @@ mod imp {
                             .map(|st| st.hwnd)
                     });
                     if let Some(hwnd) = readd {
-                        let paused =
-                            STATE.with(|s| s.borrow().as_ref().is_some_and(|st| st.paused));
-                        let data = icon_data(hwnd, icons.for_state(paused), tooltip_for(paused));
+                        let status = STATE.with(|s| {
+                            s.borrow()
+                                .as_ref()
+                                .map_or(TrayStatus::Running, |st| st.status)
+                        });
+                        let data = icon_data(hwnd, icons.for_state(status), tooltip_for(status));
                         // SAFETY: `data` is fully initialised for a window on this thread.
                         let _ = unsafe { Shell_NotifyIconW(NIM_ADD, &data) };
                         continue;
@@ -461,7 +511,12 @@ mod imp {
     }
 
     fn show_menu(hwnd: HWND) {
-        let paused = STATE.with(|s| s.borrow().as_ref().is_some_and(|st| st.paused));
+        // The menu label depends only on Paused. With no microphone the item reads "Pause".
+        let paused = STATE.with(|s| {
+            s.borrow()
+                .as_ref()
+                .is_some_and(|st| st.status == TrayStatus::Paused)
+        });
 
         let mut pos = POINT::default();
         // SAFETY: `pos` is a valid writable POINT.
@@ -537,20 +592,24 @@ mod imp {
         STATE.with(|s| {
             if let Some(state) = s.borrow_mut().as_mut() {
                 if let TrayCommand::Pause | TrayCommand::Resume = command {
-                    state.paused = command == TrayCommand::Pause;
+                    state.status = if command == TrayCommand::Pause {
+                        TrayStatus::Paused
+                    } else {
+                        TrayStatus::Running
+                    };
                 }
                 let _ = state.commands.send(command);
             }
         });
     }
 
-    pub fn set_paused(tray: &Tray, paused: bool) {
+    pub fn set_status(tray: &Tray, status: TrayStatus) {
         // SAFETY: posting to a thread started by this module and not yet joined.
         let _ = unsafe {
             PostThreadMessageW(
                 tray.thread_id,
-                WM_TRAY_PAUSED,
-                WPARAM(usize::from(paused)),
+                WM_TRAY_STATUS,
+                WPARAM(status_to_wparam(status)),
                 LPARAM(0),
             )
         };
@@ -571,13 +630,13 @@ mod imp {
 // no way to quit it — the exact class of silent no-op the prototype shipped.
 #[cfg(not(windows))]
 mod imp {
-    use super::{Tray, TrayCommand};
+    use super::{Tray, TrayCommand, TrayStatus};
     use std::sync::mpsc::Sender;
 
     pub fn start(_: Sender<TrayCommand>) -> Result<Tray, String> {
         Err("the tray icon is implemented for Windows only (charter invariant 17)".into())
     }
-    pub fn set_paused(_: &Tray, _: bool) {}
+    pub fn set_status(_: &Tray, _: TrayStatus) {}
     pub fn stop(_: &mut Tray) {}
 }
 
@@ -630,6 +689,8 @@ mod tests {
     fn the_tray_starts_and_shuts_down_cleanly() {
         let (tray, _commands) = start().expect("the tray must start — main treats this as fatal");
         // Exercise the tooltip-update message path too: it posts to the same loop.
+        tray.set_status(TrayStatus::Paused);
+        tray.set_status(TrayStatus::NoMicrophone);
         tray.set_paused(true);
         tray.set_paused(false);
         drop(tray); // Must return. A hang here is the regression this test exists to catch.
@@ -665,7 +726,26 @@ mod tests {
     #[test]
     fn the_tooltip_says_whether_capture_is_paused() {
         // With the overlay hidden this string is the only status Capture shows.
-        assert!(super::imp::tooltip_for(true).contains("paused"));
-        assert!(!super::imp::tooltip_for(false).contains("paused"));
+        use super::imp::tooltip_for;
+        assert!(tooltip_for(TrayStatus::Paused).contains("paused"));
+        assert!(!tooltip_for(TrayStatus::Running).contains("paused"));
+        assert!(!tooltip_for(TrayStatus::NoMicrophone).contains("paused"));
+        assert_eq!(
+            tooltip_for(TrayStatus::NoMicrophone),
+            "Capture: microphone unavailable. Plug one in."
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn status_survives_the_message_round_trip_and_icons_follow_it() {
+        use super::imp::{status_from_wparam, status_to_wparam};
+        for s in [
+            TrayStatus::Running,
+            TrayStatus::Paused,
+            TrayStatus::NoMicrophone,
+        ] {
+            assert_eq!(status_from_wparam(status_to_wparam(s)), s);
+        }
     }
 }

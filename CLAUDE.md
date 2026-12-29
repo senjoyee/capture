@@ -44,6 +44,9 @@ crates/capture-app/             the shipped binary — produces `capture.exe`
   src/cli.rs                    --set-key, --install-startup, --status. parse() decides what
                                 the run needs from a terminal; execute() does the work. Run
                                 and exit, before anything opens a mic or hooks the keyboard.
+  src/miclog.rs                 %LOCALAPPDATA%\Capture\mic.log: device events, reopen reasons,
+                                take verdicts, error totals. Never audio or text. Repeats
+                                rate-limited per kind; 2000 lines a run; rotated at 256 KB.
 crates/capture-core/            the headless core — invariant 15, no UI dependency
   src/time.rs                   Millis + Clock. The state machine takes Millis so property
                                 tests synthesise timelines without sleeping.
@@ -56,8 +59,16 @@ crates/capture-core/            the headless core — invariant 15, no UI depend
   src/audio/sink.rs             FrameSink. Independent sinks, not a tee (§5.5). MonoAudio
                                 resamples per batch, during the recording — so the work is
                                 done before G1's clock starts at key release.
-  src/audio/engine.rs           the one consumer thread + FakeSource for tests.
-  src/audio/device.rs           the real cpal capture source.
+  src/audio/engine.rs           the one consumer thread + FakeSource for tests. Mic is Open,
+                                Paused or Unavailable. maintain() is called from the app loop
+                                and reopens; no thread of its own. See DECISIONS 2026-12-07.
+  src/audio/device.rs           the real cpal capture source. Opens Windows' virtual default
+                                mic; every cpal error is reported to the engine as a fault;
+                                all cpal calls on its own thread, opens time-bounded (5 s).
+  src/audio/health.rs           mic health, pure: StreamFault (atomics, set from cpal's error
+                                callback), the reopen decision, silence and starvation
+                                verdicts. Paused never reopens; recording never switches
+                                device. Thresholds are guesses — tune from mic.log.
   src/audio/resample.rs         downmix + 16 kHz, anti-aliased. Hand-written; see DECISIONS.
                                 Chunk-invariant: batch boundaries come from a sample-granular
                                 ring, so partial frames carry across calls.
@@ -86,6 +97,8 @@ crates/capture-overlay/         native Win32 layered window (§8.1, invariant 16
   src/state.rs                  OverlayState: a *display* taxonomy, deliberately not in
                                 capture-core (invariant 15) — see module docs. click_through()
                                 is per-state because Preview/Blocked will need clicks.
+                                Recording carries an optional mic notice (no sound / mic
+                                stopped), drawn in place of the wave.
   src/meter.rs                  the recording wave's model, pure: dB-scaled level, rise 30 ms /
                                 fall 200 ms smoothing, 20-bar scrolling history. No Win32, so
                                 the look's behaviour is unit-tested; window.rs ticks it,

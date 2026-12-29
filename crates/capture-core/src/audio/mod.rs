@@ -21,6 +21,7 @@
 
 pub mod device;
 pub mod engine;
+pub mod health;
 pub mod preroll;
 pub mod resample;
 pub mod ring;
@@ -28,7 +29,11 @@ pub mod sink;
 pub mod wav;
 
 pub use device::DefaultInputDevice;
-pub use engine::{AudioEngine, EngineError, FinishedRecording};
+pub use engine::{AudioEngine, EngineError, FinishedRecording, MicEvent};
+pub use health::{
+    Decision, FaultKind, HealthPolicy, MicHealth, ReopenReason, SilenceTracker, Snapshot,
+    StreamFault, TakeSignal, TakeVerdict, TakeWarning, classify_take, decide,
+};
 pub use preroll::{DEFAULT_PREROLL, PreRoll};
 pub use resample::{Resampler, TARGET_RATE};
 pub use sink::{FrameSink, MonoAudio, Outcome, SinkError};
@@ -67,6 +72,10 @@ impl DeviceFormat {
 pub struct OpenStream {
     pub format: DeviceFormat,
     pub handle: Box<dyn StreamHandle>,
+    /// Where this stream's error callback reports faults. Fresh for every open.
+    pub fault: StreamFault,
+    /// The device's name, if the source knows it.
+    pub device: Option<String>,
 }
 
 /// Keeps a device stream alive. Closing is by drop.

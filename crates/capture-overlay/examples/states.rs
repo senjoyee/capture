@@ -38,7 +38,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use capture_overlay::{Overlay, OverlayState};
+use capture_overlay::{Overlay, OverlayState, RecordingNotice};
 
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
@@ -83,6 +83,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Capture — overlay state walker (§9.6)");
     println!();
     println!("  recording | locked | transcribing | refining   live states, with the level meter");
+    println!("  recording-nosound | recording-lost             recording with a mic notice");
     println!("  inserted  | clipboard              the brief confirmations");
     println!("  blocked   | retried                interactive — click these");
     println!("  preview   | long                   interactive — click these");
@@ -132,8 +133,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             },
 
-            "recording" => OverlayState::Recording { since: Instant::now(), locked: false },
-            "locked" => OverlayState::Recording { since: Instant::now(), locked: true },
+            "recording" => OverlayState::Recording { since: Instant::now(), locked: false, notice: None },
+            "locked" => OverlayState::Recording { since: Instant::now(), locked: true, notice: None },
+            "recording-nosound" => OverlayState::Recording {
+                since: Instant::now(),
+                locked: false,
+                notice: Some(RecordingNotice::NoSound),
+            },
+            "recording-lost" => OverlayState::Recording {
+                since: Instant::now(),
+                locked: false,
+                notice: Some(RecordingNotice::MicStopped),
+            },
             "transcribing" => OverlayState::Transcribing { since: Instant::now() },
             "refining" => OverlayState::Refining { since: Instant::now() },
 

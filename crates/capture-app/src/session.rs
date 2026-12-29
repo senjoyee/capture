@@ -2,8 +2,10 @@
 //! A queue ID is retained through every outcome, and recovery binds a fresh target through
 //! the dictate hotkey before showing an unconditional preview.
 use crate::tray::{self, TrayCommand};
+use crate::miclog;
 use capture_core::audio::{
-    AudioEngine, DEFAULT_PREROLL, DefaultInputDevice, MonoAudio, Outcome, Resampler,
+    AudioEngine, DEFAULT_PREROLL, DefaultInputDevice, FaultKind, MicEvent, MonoAudio, Outcome,
+    Resampler, TakeSignal, TakeVerdict, TakeWarning,
 };
 use capture_core::hotkey::{Binding, HotkeyHook, ProcessingGate};
 use capture_core::inject::{Injection, Method};
@@ -15,7 +17,7 @@ use capture_core::target::TargetIdentity;
 use capture_core::transform::{
     AzureRefiner, Pipeline, RefineOutcome, SignalContext, TextRefiner, detect, should_refine,
 };
-use capture_overlay::{Overlay, OverlayEvent, OverlayState};
+use capture_overlay::{Overlay, OverlayEvent, OverlayState, RecordingNotice};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -142,12 +144,135 @@ impl Drop for Worker {
     }
 }
 
+/// What the pill says when there is no microphone to record from.
+const NO_MIC: &str = "Microphone unavailable. Plug one in or pick one in Sound settings.";
+/// Shown when Resume could not open the microphone.
+const NO_MIC_RESUME: &str = "Microphone unavailable. Capture will keep trying.";
+/// Why a take that lost its microphone is kept (invariant 12: it stays retryable).
+const MIC_STOPPED_REASON: &str = "The mic stopped while recording. What was captured is saved.";
+/// Queue reason and pill text for a take that held only silence.
+const SILENT_REASON: &str = "no sound from microphone";
+const SILENT_MSG: &str = "No sound reached Capture. Check the mic isn't muted.";
+
+/// What to do with a finished take before it reaches transcription.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TakeBranch {
+    /// Normal processing. Includes a fault of `DeviceChanged` or `Other` alone: Windows
+    /// reroutes on a default-device change, and a harmless glitch must not fail a dictation.
+    Proceed,
+    /// The stream died or starved. Keep the audio, retryable; no transcription now.
+    MicStopped,
+    /// Nothing but silence. Never sent to transcription.
+    Silent,
+}
+
+/// Starved wins over Silent, and a dead stream is MicStopped even if it also read silent.
+fn take_branch(verdict: TakeVerdict, fault: Option<FaultKind>) -> TakeBranch {
+    if verdict == TakeVerdict::Starved
+        || matches!(fault, Some(FaultKind::DeviceLost | FaultKind::StreamInvalidated))
+    {
+        TakeBranch::MicStopped
+    } else if verdict == TakeVerdict::Silent {
+        TakeBranch::Silent
+    } else {
+        TakeBranch::Proceed
+    }
+}
+
+/// The tray status: Paused beats NoMicrophone beats Running.
+fn resolve_status(paused: bool, available: bool) -> tray::TrayStatus {
+    if paused {
+        tray::TrayStatus::Paused
+    } else if !available {
+        tray::TrayStatus::NoMicrophone
+    } else {
+        tray::TrayStatus::Running
+    }
+}
+
+/// What a microphone event does to the tray, or `None` if it does not change it.
+fn status_after_event(event: &MicEvent, paused: bool) -> Option<tray::TrayStatus> {
+    match event {
+        MicEvent::Unavailable { .. } => Some(resolve_status(paused, false)),
+        MicEvent::Reopened { .. } | MicEvent::Restored { .. } => Some(resolve_status(paused, true)),
+        MicEvent::DuringTake(_) | MicEvent::SoundReturned => None,
+    }
+}
+
+/// The notice the recording pill should carry after `event`.
+fn notice_after_event(
+    event: &MicEvent,
+    current: Option<RecordingNotice>,
+) -> Option<RecordingNotice> {
+    match event {
+        MicEvent::DuringTake(TakeWarning::NoSound) => Some(RecordingNotice::NoSound),
+        MicEvent::DuringTake(TakeWarning::Stopped) => Some(RecordingNotice::MicStopped),
+        MicEvent::SoundReturned => None,
+        _ => current,
+    }
+}
+
+fn device_text(device: &Option<String>) -> String {
+    device.as_deref().map_or("unknown".into(), |d| format!("{d:?}"))
+}
+
+/// One `mic.log` line for an event: (kind, detail). Reasons, names and numbers only.
+fn describe_event(event: &MicEvent) -> (&'static str, String) {
+    match event {
+        MicEvent::Reopened { reason, format, device, took } => (
+            "reopened",
+            format!(
+                "reason={reason:?} device={} rate={} channels={} took_ms={}",
+                device_text(device),
+                format.sample_rate,
+                format.channels,
+                took.as_millis()
+            ),
+        ),
+        MicEvent::Unavailable { reason, error } => {
+            ("unavailable", format!("reason={reason:?} error={error}"))
+        }
+        MicEvent::Restored { format, device, took } => (
+            "restored",
+            format!(
+                "device={} rate={} channels={} took_ms={}",
+                device_text(device),
+                format.sample_rate,
+                format.channels,
+                took.as_millis()
+            ),
+        ),
+        MicEvent::DuringTake(w) => ("during-take", format!("warning={w:?}")),
+        MicEvent::SoundReturned => ("sound-returned", String::new()),
+    }
+}
+
+/// The `mic.log` detail for a finished take. Numbers only.
+fn describe_take(verdict: TakeVerdict, fault: Option<FaultKind>, s: &TakeSignal) -> String {
+    format!(
+        "verdict={verdict:?} fault={fault:?} live_samples={} expected_samples={} peak={:.6} elapsed_ms={}",
+        s.live_samples,
+        s.expected_samples,
+        s.live_peak,
+        s.elapsed.as_millis()
+    )
+}
+
+/// Put the tray in line with what the engine can really do right now.
+fn sync_tray(tray: &tray::Tray, user_paused: bool, engine: &AudioEngine) {
+    tray.set_status(resolve_status(
+        user_paused || engine.is_paused(),
+        engine.is_available(),
+    ));
+}
+
 pub fn run(
     transcriber: AzureTranscriber,
     pipeline: Pipeline,
     refiner: Option<AzureRefiner>,
     force_preview: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    miclog::init();
     let (queue, warnings) = Queue::open(Queue::default_path()?)?;
     let recovered = queue.list()?.len();
     let mut engine = AudioEngine::start(Box::new(DefaultInputDevice::new()), DEFAULT_PREROLL)?;
@@ -162,6 +287,24 @@ pub fn run(
     );
     let (overlay, events) = Overlay::spawn()?;
     let (tray, commands) = tray::start().map_err(|e| format!("tray icon: {e}"))?;
+    match engine.format() {
+        Some(f) => miclog::write(
+            "startup",
+            &format!(
+                "device={} rate={} channels={}",
+                device_text(&engine.device_name().map(str::to_owned)),
+                f.sample_rate,
+                f.channels
+            ),
+        ),
+        None => {
+            miclog::write(
+                "startup",
+                &format!("unavailable error={}", engine.unavailable_reason().unwrap_or("unknown")),
+            );
+            tray.set_status(tray::TrayStatus::NoMicrophone);
+        }
+    }
     println!("Capture â€” durable dictation; hold {binding} to speak");
     println!(
         "Microphone open for pre-roll. Pause in the tray to close it. Esc cancels processing; the recording is kept."
@@ -194,7 +337,26 @@ pub fn run(
     let mut counters = Counters::new();
     let mut latencies = Latencies::new();
     let mut start_failed = false;
+    // Pill state for the take in progress, so a re-show keeps both.
+    let mut locked = false;
+    let mut notice: Option<RecordingNotice> = None;
+    // The user chose Pause (tray or hook). Paused beats NoMicrophone in the tray.
+    let mut user_paused = false;
     loop {
+        // Look after the microphone every iteration, before anything reads its level.
+        // An event produced inside `ensure_open` is stored by the engine and returned by
+        // the next call here, so it is logged here and only here.
+        if let Some(event) = engine.maintain() {
+            let (kind, detail) = describe_event(&event);
+            miclog::write(kind, &detail);
+            if let Some(status) = status_after_event(&event, user_paused || engine.is_paused()) {
+                tray.set_status(status);
+            }
+            if engine.is_recording() {
+                notice = notice_after_event(&event, notice);
+                overlay.show(OverlayState::Recording { since: started, locked, notice });
+            }
+        }
         // Drain actions BEFORE accepting network completion. The hook also invalidates
         // the generation synchronously, closing the queued-Esc/result ordering race.
         if let Ok((action, action_generation)) = actions.recv_timeout(Duration::from_millis(25)) {
@@ -239,15 +401,48 @@ pub fn run(
                     // work (up to a 2 s busy timeout), and the pill must appear at key-down
                     // regardless of that latency.
                     started = Instant::now();
+                    locked = false;
+                    notice = None;
                     overlay.show(OverlayState::Recording {
                         since: started,
-                        locked: false,
+                        locked,
+                        notice,
                     });
+                    // Then make sure there is a working microphone now (a pending reopen
+                    // runs here, so the take does not start on a dead stream).
+                    if let Err(e) = engine.ensure_open() {
+                        miclog::write("keydown", &format!("ensure_open failed: {e}"));
+                        sync_tray(&tray, user_paused, &engine);
+                        fail(&overlay, NO_MIC, false);
+                        start_failed = true;
+                        hook.post(Event::Cancel)?;
+                        continue;
+                    }
                     let app = target.as_ref().map_or("unknown", |t| t.exe.as_str());
-                    match queue.begin(engine.format(), app) {
+                    let Some(format) = engine.format() else {
+                        sync_tray(&tray, user_paused, &engine);
+                        fail(&overlay, NO_MIC, false);
+                        // The Cancel below becomes a Discard with nothing pending; that
+                        // path must not hide this Failed pill.
+                        start_failed = true;
+                        hook.post(Event::Cancel)?;
+                        continue;
+                    };
+                    match queue.begin(format, app) {
                         Ok((id, spool)) => {
                             let a = MonoAudio::new();
-                            engine.begin(vec![spool, a.sink()])?;
+                            if engine.begin(vec![spool, a.sink()]).is_err() {
+                                // The microphone went away (or the engine is paused). Drop the
+                                // empty recording so it is not offered for recovery.
+                                if let Err(e) = queue.remove(&id, false) {
+                                    eprintln!("Cannot remove empty recording: {e}");
+                                }
+                                sync_tray(&tray, user_paused, &engine);
+                                fail(&overlay, NO_MIC, false);
+                                start_failed = true;
+                                hook.post(Event::Cancel)?;
+                                continue;
+                            }
                             recording = Some(id);
                             audio = Some(a);
                         }
@@ -260,10 +455,10 @@ pub fn run(
                         }
                     }
                 }
-                Action::Locked if engine.is_recording() => overlay.show(OverlayState::Recording {
-                    since: started,
-                    locked: true,
-                }),
+                Action::Locked if engine.is_recording() => {
+                    locked = true;
+                    overlay.show(OverlayState::Recording { since: started, locked, notice });
+                }
                 Action::Discard => {
                     // Esc after release cancels but keeps the recording (invariant 12). Only the
                     // Discard button or the tray ✕ deletes. Esc during recording discards that
@@ -300,13 +495,37 @@ pub fn run(
                     let id = recording.take().unwrap();
                     let mono = audio.take().unwrap().take();
                     timeline.mark(Stage::Resample);
-                    if !done.errors.is_empty() || done.dropped > 0 || queue.summary(&id)?.incomplete
-                    {
-                        let reason = format!(
-                            "Recording saved with errors ({} sink errors, {} dropped samples). Recover explicitly from tray.",
-                            done.errors.len(),
-                            done.dropped
-                        );
+                    let branch = take_branch(done.verdict, done.fault);
+                    if done.verdict != TakeVerdict::Ok || done.fault.is_some() {
+                        miclog::write("take", &describe_take(done.verdict, done.fault, &done.signal));
+                    }
+                    let damaged = !done.errors.is_empty() || done.dropped > 0 || queue.summary(&id)?.incomplete;
+                    if branch == TakeBranch::Silent && !damaged {
+                        // Silent on live samples: no automatic network call. But the spool's
+                        // pre-roll was not judged, so it may hold real speech (invariant 12).
+                        // The item stays a normal retryable Failed one: Retry sends it, X
+                        // discards it. Sink errors are reported first, by the branch below.
+                        queue.state(&id, Status::Failed, None, Some(SILENT_REASON))?;
+                        fail(&overlay, SILENT_MSG, true);
+                        gate.finish();
+                        held = Some(Held { generation: gate.generation(), accepts: false,
+                            id,
+                            text: None,
+                            target: target.take(),
+                            blocked: false,
+                        });
+                        continue;
+                    }
+                    if branch == TakeBranch::MicStopped || damaged {
+                        let reason = if branch == TakeBranch::MicStopped {
+                            MIC_STOPPED_REASON.to_string()
+                        } else {
+                            format!(
+                                "Recording saved with errors ({} sink errors, {} dropped samples). Recover explicitly from tray.",
+                                done.errors.len(),
+                                done.dropped
+                            )
+                        };
                         queue.state(&id, Status::Failed, None, Some(&reason))?;
                         fail(&overlay, &reason, true);
                         gate.finish();
@@ -366,10 +585,26 @@ pub fn run(
                 }
                 Action::CloseAudioStream => {
                     engine.pause()?;
+                    user_paused = true;
                     recording = None;
                     audio = None;
                 }
-                Action::OpenAudioStream => engine.resume()?,
+                Action::OpenAudioStream => {
+                    user_paused = false;
+                    // A failed resume is not fatal: the app keeps running and the pill says why.
+                    // The tray's Resume click already set Running, so reassert the real state.
+                    match engine.resume() {
+                        Err(e) => {
+                            miclog::write("resume", &format!("failed: {e}"));
+                            tray.set_status(tray::TrayStatus::NoMicrophone);
+                            fail(&overlay, NO_MIC_RESUME, false);
+                        }
+                        Ok(()) => {
+                            miclog::write("resume", "ok");
+                            tray.set_status(tray::TrayStatus::Running);
+                        }
+                    }
+                }
                 _ => (),
             }
         }
@@ -384,6 +619,7 @@ pub fn run(
                 }
                 TrayCommand::Pause | TrayCommand::Resume => {
                     let paused = command == TrayCommand::Pause;
+                    user_paused = paused;
                     hook.post(if paused { Event::Pause } else { Event::Resume })?;
                     tray.set_paused(paused);
                 }
@@ -589,7 +825,12 @@ pub fn run(
                             latencies.record_with(&t, refined);
                             println!("{}", t.summary());
                             if latencies.count().is_multiple_of(5) {
-                                println!("{}\n{}", latencies.report(), counters.report());
+                                println!(
+                                    "{}\n{}\n{}",
+                                    latencies.report(),
+                                    counters.report(),
+                                    engine.health().summary()
+                                );
                             }
                         }
                     } else {
@@ -1292,6 +1533,88 @@ mod tests {
         worker.send(stale).unwrap();
         assert!(result(&worker).result.is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+    #[test]
+    fn take_branch_fails_starved_and_dead_streams_but_not_harmless_faults() {
+        use FaultKind::*;
+        use TakeVerdict::*;
+        assert_eq!(take_branch(Ok, None), TakeBranch::Proceed);
+        assert_eq!(take_branch(Ok, Some(DeviceChanged)), TakeBranch::Proceed);
+        assert_eq!(take_branch(Ok, Some(Other)), TakeBranch::Proceed);
+        assert_eq!(take_branch(Ok, Some(DeviceLost)), TakeBranch::MicStopped);
+        assert_eq!(take_branch(Ok, Some(StreamInvalidated)), TakeBranch::MicStopped);
+        assert_eq!(take_branch(Starved, None), TakeBranch::MicStopped);
+        assert_eq!(take_branch(Starved, Some(DeviceChanged)), TakeBranch::MicStopped);
+        assert_eq!(take_branch(Silent, None), TakeBranch::Silent);
+        assert_eq!(take_branch(Silent, Some(Other)), TakeBranch::Silent);
+        // A dead stream is a stream fault, not a muted mic: keep it retryable.
+        assert_eq!(take_branch(Silent, Some(DeviceLost)), TakeBranch::MicStopped);
+    }
+    #[test]
+    fn tray_status_precedence_is_paused_then_no_microphone_then_running() {
+        use tray::TrayStatus::*;
+        assert_eq!(resolve_status(true, false), Paused);
+        assert_eq!(resolve_status(true, true), Paused);
+        assert_eq!(resolve_status(false, false), NoMicrophone);
+        assert_eq!(resolve_status(false, true), Running);
+    }
+    fn restored() -> MicEvent {
+        MicEvent::Restored {
+            format: DeviceFormat::new(48_000, 2),
+            device: Some("Desk Mic".into()),
+            took: Duration::from_millis(40),
+        }
+    }
+    #[test]
+    fn events_move_the_tray_status_with_paused_winning() {
+        use tray::TrayStatus::*;
+        let lost = MicEvent::Unavailable {
+            reason: capture_core::audio::ReopenReason::DeviceLost,
+            error: "gone".into(),
+        };
+        assert_eq!(status_after_event(&lost, false), Some(NoMicrophone));
+        assert_eq!(status_after_event(&lost, true), Some(Paused));
+        assert_eq!(status_after_event(&restored(), false), Some(Running));
+        assert_eq!(status_after_event(&restored(), true), Some(Paused));
+        assert_eq!(status_after_event(&MicEvent::SoundReturned, false), None);
+        assert_eq!(status_after_event(&MicEvent::DuringTake(TakeWarning::NoSound), false), None);
+    }
+    #[test]
+    fn events_set_and_clear_the_pill_notice() {
+        let none = None;
+        assert_eq!(
+            notice_after_event(&MicEvent::DuringTake(TakeWarning::NoSound), none),
+            Some(RecordingNotice::NoSound)
+        );
+        assert_eq!(
+            notice_after_event(&MicEvent::DuringTake(TakeWarning::Stopped), none),
+            Some(RecordingNotice::MicStopped)
+        );
+        assert_eq!(
+            notice_after_event(&MicEvent::SoundReturned, Some(RecordingNotice::NoSound)),
+            None
+        );
+        // An unrelated event keeps whatever the pill already shows.
+        assert_eq!(
+            notice_after_event(&restored(), Some(RecordingNotice::NoSound)),
+            Some(RecordingNotice::NoSound)
+        );
+    }
+    #[test]
+    fn log_lines_hold_reasons_and_numbers_never_audio() {
+        let (kind, detail) = describe_event(&restored());
+        assert_eq!(kind, "restored");
+        assert_eq!(detail, "device=\"Desk Mic\" rate=48000 channels=2 took_ms=40");
+        let signal = TakeSignal {
+            live_samples: 100,
+            expected_samples: 96_000,
+            live_peak: 0.0,
+            elapsed: Duration::from_millis(1_000),
+        };
+        assert_eq!(
+            describe_take(TakeVerdict::Starved, Some(FaultKind::DeviceLost), &signal),
+            "verdict=Starved fault=Some(DeviceLost) live_samples=100 expected_samples=96000 peak=0.000000 elapsed_ms=1000"
+        );
     }
     fn fake_target() -> TargetIdentity {
         TargetIdentity { hwnd: 1, pid: 2, exe: "notepad.exe".into(), title: "x".into() }

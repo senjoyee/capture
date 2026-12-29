@@ -69,6 +69,7 @@
 
 mod cli;
 mod console;
+mod miclog;
 mod session;
 mod single;
 mod startup;

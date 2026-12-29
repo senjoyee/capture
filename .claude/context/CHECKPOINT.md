@@ -1,7 +1,61 @@
 # Session checkpoint
-_Updated: 2026-11-29 (live transcription scrapped; wave plan) — main_
+_Updated: 2026-12-07 (mic-follow fix built, under review; live checks next) — main_
 
-_**2026-11-29 NEWEST — USER SAID "Yes, build the new wave now."** Answer to the questions: the wave
+_**2026-12-07 NEWEST — MIC-FOLLOW FIX APPROVED ("Yes, build it"), BUILDING.** User confirmed the
+Pause/Resume workaround worked (diagnosis confirmed). tier-opus plan saved:
+`.ai-workflow/MIC-FOLLOW-PLAN.md` (9 steps + 12 live checks). Build order: Steps 1, 6, 7 launched in
+parallel to tier-sonnet; then 2; then 3 + 4 parallel; then 5; then 8; then main session verifies
+(`cargo test --workspace`, clippy = 6 old warnings) and writes Step 9 notes (DECISIONS entry,
+CLAUDE.md structure lines). Then live checks ONE PER MESSAGE. Ask before committing. If a sonnet
+step fails twice -> back to tier-opus._
+_Progress: Steps 1 (health.rs), 6 (pill notice, amber dot, 12 DIP text), 7 (tray TrayStatus) DONE,
+tests green. Step 2 running. Notes to pass to Step 3 brief (from Step 1 author): stall measured from
+last_sample_at else opened_at; reopen priority Resumed > fault > Stalled > SilentStream; rate limit
+applies to Reopen only (blocked -> None) so engine must PEEK fault, not drain, until a reopen really
+happens; engine sets `silence_reopened` after an idle-silence reopen and clears when sound returns;
+take warnings latched via `take_warned` (NoSound may be followed by Stopped); wall_gap = wall time
+since previous maintain(); decide() never emits Startup/UserResume (engine supplies). For Step 8
+(from Step 7 author): Pause while NoMicrophone -> Paused; Resume sets Running even if mic still
+missing — Step 8 must reassert NoMicrophone after a failed/unavailable resume. Clippy baseline:
+pre-existing warnings only in capture-core transform/signals.rs + transform/validate.rs. Repo is NOT
+rustfmt-clean; never run cargo fmt._
+_Step 2 DONE (engine Mic enum, start lenient, NoMicrophone, non-fatal begin/resume in session.rs,
+NO_MIC const; tray NoMicrophone set on failed resume; startup-with-no-mic tray stays Running until
+Step 8). Steps 3 (engine.rs) + 4 (device.rs) launched in parallel._
+_Step 4 DONE (device.rs; fault_for maps cpal Xrun/BackendError/DeviceBusy -> FaultKind::Other;
+mic_check OK 48 kHz 4 ch 750 ms). REVIEW POINT for Step 8: an Xrun (buffer overrun, harmless) would
+become a fault -> do NOT fail a take on Other/DeviceChanged; fail only on Starved or
+DeviceLost/StreamInvalidated (a dead stream shows as Starved anyway). Consider also ignoring Xrun in
+device.rs fault_for (one-line change) so idle Xruns don't trigger reopens._
+_Step 3 DONE (engine.rs: maintain/maintain_at/ensure_open/health/live_signal, MicEvent,
+FinishedRecording{signal,verdict,fault}; 8 unit tests). Notes for Step 8: ensure_open stores its
+reopen/restore event and the NEXT maintain() returns it (so log it there); a `Stopped` warning alone
+doesn't change verdict — Starved only if < 50% samples. Step 5 (tests) + haiku Xrun-ignore in
+device.rs launched in parallel._
+_Step 5 DONE (11 new tests: audio_engine mod mic_follow 9, leaks mod reopen 2; no bugs found).
+Xrun now ignored in device.rs fault_for (DONE). Step 8 (miclog.rs, main.rs, session.rs) launched.
+Then: main session runs `cargo test --workspace` + clippy itself, optional code-reviewer pass, Step 9
+notes (DECISIONS + CLAUDE.md structure lines), then live checks one per message._
+_Step 8 DONE (miclog.rs new; session.rs helpers take_branch/resolve_status/status_after_event/
+notice_after_event/describe_*/sync_tray; local user_paused flag). Main session verified: tests all
+green (52+359+31+4+5+17+57), clippy = 6 old warnings. Step 9 notes WRITTEN (DECISIONS 2026-12-07
+entry; CLAUDE.md lines for miclog.rs, engine.rs, device.rs, health.rs, state.rs). code-reviewer
+running on the diff. Release build NOT done — user's capture.exe running (PID 67140); live check 0
+tells user to quit via tray first. NEXT: act on review, then live checks from MIC-FOLLOW-PLAN.md
+ONE PER MESSAGE. Ask before committing (suggest one commit; exclude status-out.txt, .claude/worktrees/)._
+
+_**2026-12-07 NEWEST — BUG REPORT, not yet fixed.** Wave committed as `a7f3663` (revert) + `b1802f4`
+(wave), not pushed. User (screenshot, dictating into Claude desktop): bars stay flat "dots", then
+Failed pill "empty transcript; saved audio remains available". Capture process running since
+2026-12-01 14:41 (6 days, sleeps/docking likely). overlay.log empty. DIAGNOSIS (from code, not yet
+confirmed live): `audio/device.rs` opens `default_input_device()` ONCE; never follows a default-mic
+change, sleep/resume or device loss; stream `on_error` only bumps a counter that nothing reads
+(invariant 17 gap). So it records silence. Workaround given: tray -> Pause dictation -> Resume
+dictation (`engine.pause/resume` reopens the current default mic; session.rs:368-372). NEXT: user
+tries workaround (one check); then tier-opus plan for a real fix (follow default device / reopen on
+error or resume / tell the user when the mic is silent), show plan, then tier-sonnet._
+
+_**2026-11-29 — USER SAID "Yes, build the new wave now."** Answer to the questions: the wave
 "sometimes, randomly" did not show; app was usually **Notepad** (not admin -> UIPI finding 5 unlikely;
 they did not say whether words were still typed or how many screens). **WAVE PLAN STEPS 1-8 ALL BUILT
 (UNCOMMITTED).** Main session verified: `cargo test --workspace` green (40+323+19+4+3+17+56), clippy
@@ -750,7 +804,68 @@ Full record: `DECISIONS.md`, 2026-08-10, "A microphone icon of its own". Short f
 
 ## Next action
 
-**OPEN QUESTION TO THE USER (2026-11-29): "Build the wave fixes and new look?"** (buttons: "Yes,
+**OPEN QUESTION TO THE USER (2026-12-07): "Have you quit Capture, or can't you find the icon?"**
+(buttons: "Done, it's quit" / "Can't find it"). Live check 0 of MIC-FOLLOW-PLAN.md: they were told
+to right-click the Capture tray icon (bottom-right, maybe under the ^ arrow) -> Quit.
+- **If "Done, it's quit":** confirm with `tasklist /FI "IMAGENAME eq capture.exe"` (was PID 67140),
+  then run `cargo build --release -p capture-app` in `C:\GenAI\capture` yourself, then tell them to
+  double-click `C:\GenAI\capture\target\release\capture.exe`. Then live check 1 (Notepad, hold key,
+  "testing one two three"). ONE check per message.
+- **If "Can't find it":** tell them to run `Stop-Process -Name capture` in PowerShell (their action;
+  ask first), or open Task Manager -> Capture -> End task.
+
+**REVIEW FIXES DONE 2026-12-07.** Both agents finished; main session ran `cargo test --workspace`
+twice green (55+362+37+4+5+17+57), clippy = 6 old warnings. DECISIONS 2026-12-07 entry + CLAUDE.md
+miclog line updated for the review changes. Accepted: pause() closes the mic via the reaper (returns
+before the device is closed). NEXT: live check 0 (user quits Capture PID 67140 from tray, then
+release build) — ONE check per message. Description of the in-flight fixes (now done):
+**REVIEW LANDED 2026-12-07; fixes in flight.** Reviewer: no data loss, no reopen while
+recording/paused. Real issues sent to two tier-sonnet agents in parallel: CORE (health.rs,
+engine.rs, device.rs, tests): (1) gated mics (Krisp etc.) caused endless idle-silence reopens ->
+only reopen for silence if the stream never produced sound, once per episode; (2) NoSound pill
+notice never cleared mid-take -> emit SoundReturned; (3) retiring an old stream joined the device
+thread inline (can hang on unplugged WASAPI) -> long-lived reaper thread; (4) retry errors dropped ->
+re-emit Unavailable on new error text / 60 s heartbeat; (5) `deferred` single slot -> queue;
+(6) wall_gap consumed during takes -> accumulate; (7) clearer "still pending" error text. APP
+(miclog.rs, session.rs): miclog 200-line cap -> per-kind 60 s rate limit + 2000 cap + periodic size
+rotation; Silent take now stays a normal retryable Failed item (invariant 12) — CHANGES the plan's
+"✕ deletes a silent take"; update DECISIONS 2026-12-07 Tradeoff line accordingly once done. Skipped:
+finding 10 (cpal Error string dropped on realtime thread, error paths only — accepted, documented);
+finding 8a (key-down reopen loses start, documented tradeoff). After both land: re-run tests,
+then live checks. OLDER NOTE BELOW:
+**NO OPEN QUESTION (2026-12-07).** Mic-follow fix is BUILT, UNCOMMITTED, tests green (see the
+2026-12-07 blocks at the top). In flight: a `code-reviewer` subagent reviewing the uncommitted diff
+(focus: session.rs loop wiring, stuck tray/locked/notice/held/gate state, silent-take audio loss,
+reopen while recording/paused, thread leaks on device open timeout, alloc/lock in cpal callback).
+1. When the review lands: check each finding against the code; send real bugs to tier-sonnet with
+   full briefs (files, why, done = `cargo test --workspace` green + clippy only the 6 old warnings);
+   re-run tests yourself.
+2. Then live checks from `.ai-workflow/MIC-FOLLOW-PLAN.md` "Verification", ONE PER MESSAGE, plain
+   words. Check 0 first: user quits Capture from the tray (PID 67140 was running and locks the
+   exe), then `cargo build --release -p capture-app` in `C:\GenAI\capture`, then double-click
+   `C:\GenAI\capture\target\release\capture.exe`. After any failing check ask them to run
+   `Get-Content $env:LOCALAPPDATA\Capture\mic.log -Tail 20` and paste it.
+3. Ask before committing (one commit suggested, e.g. "Microphone follows Windows and heals
+   itself"); exclude `status-out.txt` and `.claude/worktrees/`. Nothing pushed.
+- Also still unresolved: the Dec 7 Failed recording may still be in the queue (user may Discard).
+
+**ANSWERED 2026-12-07 (history): "Did Pause then Resume make the wave move again?"** — yes; user then
+said "happy for you to put in the comprehensive fix", saw the plan, said "Yes, build it".
+(buttons: "Yes, it works" / "Still dots"). Context: flat-dot wave + "empty transcript" Failed pill;
+diagnosis = `audio/device.rs` opens the default mic once and never follows changes (see the
+2026-12-07 block at the top).
+- **If "Yes, it works":** diagnosis confirmed. Send to tier-opus for a plan: follow the Windows
+  default input device (IMMNotificationClient OnDefaultDeviceChanged, in capture-core, no UI types),
+  reopen on cpal stream error and after sleep/resume, surface the dropped `errors` counter, and tell
+  the user in the pill when the mic is digitally silent (invariant 17). Also note `engine.resume()?`
+  in session.rs:372 may be fatal on failure. Show the plan before tier-sonnet builds it.
+- **If "Still dots":** check Windows mic privacy (Settings -> Privacy -> Microphone, desktop apps),
+  the mic mute/level in Sound settings, and whether another app holds the mic exclusively; then run
+  `target\release\capture.exe --console` to read device/level lines. One check per message.
+- Failed recording in the queue: user may Retry (probably empty again) or Discard.
+
+**ANSWERED 2026-11-29 (history): "Build the wave fixes and new look?"** — yes; built, live-checked,
+committed `a7f3663` + `b1802f4`. (buttons: "Yes,
 build it" / "Change the look"). Also asked, to confirm Job 1 covers their case: (1) "When the wave
 didn't show, did your words still get typed afterwards?" (yes -> display faults a/c/d; no -> key
 press not seen: start failure b, or admin window / hook removed); (2) "Which app were you typing
@@ -954,3 +1069,28 @@ regardless — the parent routes and holds the re-billed context.
 
 Pricing (per 1M tokens): Opus 5 $5/$25, Sonnet 5 **$2/$10 introductory only through 2026-08-31,
 then $3/$15**, Haiku 4.5 $1/$5. Cache reads ~0.1x, writes ~1.25x.
+
+---
+## Mechanical snapshot — 2026-12-07 13:42 UTC (auto compact)
+_Auto-extracted from the transcript. Facts only, no rationale._
+
+### Files touched
+- `C:\GenAI\capture\.ai-workflow\MIC-FOLLOW-PLAN.md`
+- `C:\GenAI\capture\.claude\context\CHECKPOINT.md`
+- `C:\GenAI\capture\CLAUDE.md`
+
+### Commands run
+- `head -c 9000 .claude/context/CHECKPOINT.md`
+- `cd /c/GenAI/capture && head -c 9000 .claude/context/CHECKPOINT.md`
+- `cargo test --workspace 2>&1 | grep -E "^test result|FAILED|panicked|error(\[|:)" ; echo "---CLIPPY---"; cargo clippy --workspace --all-targets 2>&1 | grep -E "^(warning|error)" | sort | uniq -c`
+- `cd /c/GenAI/capture && cargo test --workspace 2>&1 | grep -E "^test result|FAILED|panicked|error(\[|:)" ; echo "---CLIPPY---"; cargo clippy --workspace --all-targets 2>&1 | grep -E "^(warning|error)" | sort | uniq -c`
+- `grep -n "^## " .ai-workflow/DECISIONS.md | tail -3 && tail -40 .ai-workflow/DECISIONS.md && echo ---- && grep -n "audio/engine.rs\|audio/device.rs\|audio/preroll\|state.rs\|src/single.rs\|src/cli.rs\|hotkey/" CLAUDE.md`
+- `cd /c/GenAI/capture && grep -n "^## " .ai-workflow/DECISIONS.md | tail -3 && tail -40 .ai-workflow/DECISIONS.md && echo ---- && grep -n "audio/engine.rs\|audio/device.rs\|audio/preroll\|state.rs\|src/single.rs\|src/cli.rs\|hotkey/" CLAUDE.md`
+- `cat >> .ai-workflow/DECISIONS.md <<'EOF'`
+- `cd /c/GenAI/capture && cat >> .ai-workflow/DECISIONS.md <<'EOF'`
+- `wc -l .claude/context/CHECKPOINT.md && grep -n "^## " .claude/context/CHECKPOINT.md && grep -n -A3 "^## Next action" .claude/context/CHECKPOINT.md`
+- `cd /c/GenAI/capture && wc -l .claude/context/CHECKPOINT.md && grep -n "^## " .claude/context/CHECKPOINT.md && grep -n -A3 "^## Next action" .claude/context/CHECKPOINT.md`
+- `for i in 1 2; do echo "=== run $i"; cargo test --workspace 2>&1 | grep -E "^test result|FAILED|panicked|^error" ; done; echo "---CLIPPY---"; cargo clippy --workspace --all-targets 2>&1 | grep -E "^(warning|error)" | sort | uniq -c`
+- `cd /c/GenAI/capture && for i in 1 2; do echo "=== run $i"; cargo test --workspace 2>&1 | grep -E "^test result|FAILED|panicked|^error" ; done; echo "---CLIPPY---"; cargo clippy --workspace --all-targets 2>&1 | grep -E "^(warning|error)" | sort | uniq -c`
+- `python - <<'EOF'`
+- `cd /c/GenAI/capture && python - <<'EOF'`

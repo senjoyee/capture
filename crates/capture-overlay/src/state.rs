@@ -57,6 +57,29 @@ const _: () = assert!(DEFAULT_HEIGHT_DIP > 20.0 && DEFAULT_HEIGHT_DIP < 200.0);
 const _: () = assert!(BLOCKED_WIDTH_DIP > DEFAULT_WIDTH_DIP && BLOCKED_WIDTH_DIP < 900.0);
 const _: () = assert!(PREVIEW_HEIGHT_DIP > DEFAULT_HEIGHT_DIP && PREVIEW_HEIGHT_DIP < 400.0);
 
+/// What is wrong with the microphone while recording.
+///
+/// Overlay-owned display vocabulary, not a core type (invariant 15): the core reports what
+/// happened to the audio, and the caller maps that onto one of these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordingNotice {
+    /// The mic is open but sending no sound. Usually muted or switched off.
+    NoSound,
+    /// The mic went away mid-dictation. Whatever was captured so far is kept.
+    MicStopped,
+}
+
+impl RecordingNotice {
+    /// The one line shown in the pill. Short enough for the column left of the pill's edge
+    /// once the timer is placed; see `the_recording_notices_fit_the_pill`.
+    pub(crate) fn text(self) -> &'static str {
+        match self {
+            RecordingNotice::NoSound => "No sound from the mic. Is it muted?",
+            RecordingNotice::MicStopped => "Mic disconnected. Release to stop.",
+        }
+    }
+}
+
 /// Whether the overlay is showing, and as what.
 ///
 /// §8.1 lists eight rows; seven are implemented. The rest are named in this module's
@@ -83,6 +106,10 @@ pub enum OverlayState {
         /// Recording plus an indicator rather than as a separate layout, which is what the
         /// table describes ("Same, plus a lock indicator").
         locked: bool,
+        /// A problem with the microphone, shown in place of the level meter and the
+        /// "Esc to cancel" hint. `None` is the ordinary recording pill. Who decides a notice
+        /// is warranted is the caller's business; this crate only draws it.
+        notice: Option<RecordingNotice>,
     },
 
     /// §8.1's Transcribing row, **reduced**: the key is up and the request is in flight.
@@ -556,7 +583,7 @@ mod tests {
     fn recording_is_visible_and_animates() {
         // The level meter and the elapsed counter both change without the state changing,
         // so this is what starts the redraw timer.
-        let s = OverlayState::Recording { since: Instant::now(), locked: false };
+        let s = OverlayState::Recording { since: Instant::now(), locked: false, notice: None };
         assert!(s.is_visible());
         assert!(s.animates());
     }
@@ -565,8 +592,8 @@ mod tests {
     fn locking_does_not_change_the_layout_only_the_indicator() {
         // §8.1: the Locked row is "Same, plus a lock indicator".
         let since = Instant::now();
-        let unlocked = OverlayState::Recording { since, locked: false };
-        let locked = OverlayState::Recording { since, locked: true };
+        let unlocked = OverlayState::Recording { since, locked: false, notice: None };
+        let locked = OverlayState::Recording { since, locked: true, notice: None };
         assert_eq!(unlocked.is_visible(), locked.is_visible());
         assert_eq!(unlocked.animates(), locked.animates());
         assert_eq!(unlocked.click_through(), locked.click_through());
@@ -579,7 +606,7 @@ mod tests {
         // needs clicks must set this false rather than quietly inheriting true.
         assert!(OverlayState::Hidden.click_through());
         assert!(
-            OverlayState::Recording { since: Instant::now(), locked: true }.click_through(),
+            OverlayState::Recording { since: Instant::now(), locked: true, notice: None }.click_through(),
             "the overlay must never intercept a click meant for the app underneath"
         );
         assert!(OverlayState::Transcribing { since: Instant::now() }.click_through());
@@ -602,8 +629,8 @@ mod tests {
         // key-down to dismissal has something on screen.
         let since = Instant::now();
         for stage in [
-            OverlayState::Recording { since, locked: false },
-            OverlayState::Recording { since, locked: true },
+            OverlayState::Recording { since, locked: false, notice: None },
+            OverlayState::Recording { since, locked: true, notice: None },
             OverlayState::Transcribing { since },
             OverlayState::Refining { since },
             inserted(false),
@@ -620,7 +647,7 @@ mod tests {
         assert!(inserted(false).dwell().is_some());
         assert!(inserted(true).dwell().is_some());
         assert_eq!(OverlayState::Hidden.dwell(), None);
-        assert_eq!(OverlayState::Recording { since: Instant::now(), locked: false }.dwell(), None);
+        assert_eq!(OverlayState::Recording { since: Instant::now(), locked: false, notice: None }.dwell(), None);
         assert_eq!(OverlayState::Transcribing { since: Instant::now() }.dwell(), None);
         assert_eq!(OverlayState::Refining { since: Instant::now() }.dwell(), None);
     }
@@ -717,7 +744,7 @@ mod tests {
     fn only_preview_has_a_text_area() {
         for state in [
             OverlayState::Hidden,
-            OverlayState::Recording { since: Instant::now(), locked: false },
+            OverlayState::Recording { since: Instant::now(), locked: false, notice: None },
             OverlayState::Transcribing { since: Instant::now() },
             OverlayState::Refining { since: Instant::now() },
             inserted(false),
@@ -757,7 +784,7 @@ mod tests {
         // unpressable; hit targets on a state that does not draw them are dead regions.
         for state in [
             OverlayState::Hidden,
-            OverlayState::Recording { since: Instant::now(), locked: false },
+            OverlayState::Recording { since: Instant::now(), locked: false, notice: None },
             OverlayState::Transcribing { since: Instant::now() },
             OverlayState::Refining { since: Instant::now() },
             inserted(true),
@@ -863,7 +890,7 @@ mod tests {
 
     #[test]
     fn a_click_through_state_has_no_hit_test_result_anywhere() {
-        let state = OverlayState::Recording { since: Instant::now(), locked: false };
+        let state = OverlayState::Recording { since: Instant::now(), locked: false, notice: None };
         for (x, y) in [(0, 0), (100, 30), (379, 63)] {
             assert_eq!(state.hit_test(x, y, 96), None);
         }
@@ -938,6 +965,30 @@ mod tests {
             column >= 44.0 * 7.2,
             "failure message column is {column:.0} DIP, too narrow for a real error string"
         );
+    }
+
+    #[test]
+    fn the_recording_notices_fit_the_pill() {
+        // Same arithmetic as the failure column. The notice is drawn at 12 DIP, but is
+        // measured here at the 15 DIP body width (7.2 DIP a character) so a later move to
+        // the larger font still fits. Column: the meter's left edge to the right margin.
+        let (w, _) = OverlayState::Recording {
+            since: Instant::now(),
+            locked: false,
+            notice: None,
+        }
+        .size_dip();
+        assert_eq!(w, DEFAULT_WIDTH_DIP);
+        // Mirror `render`'s METER_LEFT_DIP and HINT_RIGHT_MARGIN_DIP, duplicated so the
+        // test asserts the two modules agree.
+        let column = w - 22.0 - 104.0;
+        for notice in [RecordingNotice::NoSound, RecordingNotice::MicStopped] {
+            let needed = notice.text().chars().count() as f32 * 7.2;
+            assert!(
+                needed <= column,
+                "{notice:?} needs {needed:.0} DIP against a column of {column:.0}"
+            );
+        }
     }
 
     #[test]

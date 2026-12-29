@@ -10,7 +10,10 @@ use capture_core::audio::{AudioEngine, DEFAULT_PREROLL, DefaultInputDevice, Outc
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut engine = AudioEngine::start(Box::new(DefaultInputDevice::new()), DEFAULT_PREROLL)?;
-    let format = engine.format();
+    let Some(format) = engine.format() else {
+        println!("no microphone");
+        return Ok(());
+    };
     println!("device opened: {} Hz, {} channels", format.sample_rate, format.channels);
 
     // Invariant 2: the stream is already filling the pre-roll before any hotkey.

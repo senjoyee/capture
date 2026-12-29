@@ -52,13 +52,15 @@ fn a_thousand_recordings_leak_no_threads() {
     let _guard = exclusive();
     let baseline = thread_count();
 
+    // The engine's threads are the consumer, the fake device, and the reaper that closes
+    // retired streams. All three live for the engine's lifetime and none is per-recording.
     let mut engine = engine();
     settle();
     let with_engine = thread_count();
     assert!(
-        with_engine > baseline,
-        "sanity check: the engine's threads must be visible to this counter, otherwise \
-         the assertion below proves nothing"
+        with_engine >= baseline + 3,
+        "sanity check: the engine's threads (consumer, device, reaper) must be visible to \
+         this counter, otherwise the assertion below proves nothing"
     );
 
     for i in 0..1_000 {
@@ -147,5 +149,146 @@ fn thread_count() -> usize {
     #[cfg(not(windows))]
     {
         std::fs::read_dir("/proc/self/task").map(|d| d.count()).unwrap_or(0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reopening the microphone must not leak (MIC-FOLLOW-PLAN step 5).
+//
+// The engine now replaces its stream whenever it faults, stalls or the machine wakes.
+// Every reopen starts and joins a device thread; none of it may accumulate.
+// ---------------------------------------------------------------------------
+
+mod reopen {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::SystemTime;
+
+    use capture_core::Millis;
+    use capture_core::audio::ring::Producer;
+    use capture_core::audio::{
+        CaptureSource, EngineError, FaultKind, HealthPolicy, MicEvent, OpenStream, StreamFault,
+    };
+
+    use super::*;
+
+    /// A fake device that keeps the latest fault mailbox and can be told to fail.
+    #[derive(Debug, Clone, Default)]
+    struct Remote {
+        last_fault: Arc<Mutex<Option<StreamFault>>>,
+        fail: Arc<AtomicBool>,
+        attempts: Arc<AtomicUsize>,
+    }
+
+    #[derive(Debug)]
+    struct Reopenable(Remote);
+
+    impl CaptureSource for Reopenable {
+        fn open(&mut self, producer: Producer) -> Result<OpenStream, EngineError> {
+            self.0.attempts.fetch_add(1, Ordering::SeqCst);
+            if self.0.fail.load(Ordering::SeqCst) {
+                return Err(EngineError::DeviceOpen("no microphone".into()));
+            }
+            let mut inner = FakeSource {
+                format: DeviceFormat::new(48_000, 2),
+                samples: vec![0.25; 2_048],
+                repeat: true,
+            };
+            let opened = inner.open(producer)?;
+            *self.0.last_fault.lock().unwrap() = Some(opened.fault.clone());
+            Ok(opened)
+        }
+    }
+
+    fn start(remote: &Remote) -> AudioEngine {
+        let policy = HealthPolicy {
+            min_reopen_interval: Duration::ZERO,
+            ..HealthPolicy::default()
+        };
+        AudioEngine::start_with(Box::new(Reopenable(remote.clone())), Duration::from_millis(750), policy)
+            .expect("the consumer thread always spawns")
+    }
+
+    #[test]
+    fn two_hundred_reopens_leak_no_threads() {
+        let _guard = exclusive();
+        let baseline = thread_count();
+        let remote = Remote::default();
+
+        let mut engine = start(&remote);
+        settle();
+        let with_engine = thread_count();
+        assert!(
+            with_engine > baseline,
+            "sanity check: the engine's threads must be visible to this counter"
+        );
+
+        for i in 0..200 {
+            let fault = remote.last_fault.lock().unwrap().clone().expect("a stream is open");
+            fault.report(FaultKind::DeviceLost);
+            let event = engine.maintain();
+            assert!(
+                matches!(event, Some(MicEvent::Reopened { .. })),
+                "reopen {i} did not happen: {event:?}"
+            );
+            // Takes in between must not disturb it either.
+            if i % 40 == 0 {
+                engine.begin(vec![SinkProbe::new().sink()]).unwrap();
+                engine.end(Outcome::Discard).unwrap();
+            }
+        }
+        assert_eq!(remote.attempts.load(Ordering::SeqCst), 201);
+
+        // Retired streams are closed by the reaper thread, a little after each reopen, so
+        // give it a bounded time to catch up before counting.
+        for _ in 0..300 {
+            if thread_count() == with_engine {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(thread_count(), with_engine, "200 reopens must not add a single thread");
+
+        engine.shutdown();
+        settle();
+        assert_eq!(thread_count(), baseline, "shutdown must join every thread it started");
+    }
+
+    #[test]
+    fn an_unavailable_engine_retrying_leaks_nothing() {
+        let _guard = exclusive();
+        let baseline = thread_count();
+        let remote = Remote::default();
+        remote.fail.store(true, Ordering::SeqCst);
+
+        let mut engine = start(&remote);
+        settle();
+        let with_engine = thread_count();
+        assert!(with_engine > baseline, "sanity check: the consumer thread is counted");
+        assert!(!engine.is_available());
+
+        // Synthetic time, five seconds apart: beyond even the slow retry cadence.
+        // The same error is repeated only as a once-a-minute heartbeat: 1,000 s of
+        // synthetic time is about sixteen of them, never one per attempt.
+        let mut heartbeats = 0;
+        for i in 1..=200u64 {
+            match engine.maintain_at(Millis(5_000 * i), SystemTime::now()) {
+                None => {}
+                Some(MicEvent::Unavailable { .. }) => heartbeats += 1,
+                Some(other) => panic!("unexpected event {other:?}"),
+            }
+        }
+        assert!((10..=20).contains(&heartbeats), "heartbeats: {heartbeats}");
+        assert_eq!(remote.attempts.load(Ordering::SeqCst), 201, "one attempt per retry");
+        assert_eq!(thread_count(), with_engine, "failed opens must not leave threads behind");
+
+        // And healing at the end is clean too.
+        remote.fail.store(false, Ordering::SeqCst);
+        let event = engine.maintain_at(Millis(5_000 * 201), SystemTime::now());
+        assert!(matches!(event, Some(MicEvent::Restored { .. })), "got {event:?}");
+
+        engine.shutdown();
+        settle();
+        assert_eq!(thread_count(), baseline, "shutdown must join every thread it started");
     }
 }
